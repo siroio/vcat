@@ -72,6 +72,7 @@ pub struct AudioStream {
     rate: u32,
     speed: f64,
     origin_us: i64,
+    leading_silence: usize,
     next_input: i128,
 }
 
@@ -85,6 +86,7 @@ impl AudioStream {
             rate,
             speed,
             origin_us: 0,
+            leading_silence: 0,
             next_input: 0,
         })
     }
@@ -93,16 +95,22 @@ impl AudioStream {
         self.decoder.track()
     }
 
+    /// A negative media position delays the track by inserting silence before zero.
     pub fn seek(&mut self, us: i64) -> Result<(), String> {
-        let us = us.max(0);
         // atempo retains overlapping windows. Rebuilding it prevents sound
         // from the previous position leaking into the new output.
         let filter = Tempo::new(self.rate, self.speed)?;
-        self.decoder.seek(us)?;
+        let source_us = us.max(0);
+        self.decoder.seek(source_us)?;
         self.filter = filter;
         self.pending = None;
         self.origin_us = us;
-        self.next_input = (i128::from(us) * i128::from(self.rate) + 999_999) / 1_000_000;
+        // Generate the delay at device rate so the first audio sample does
+        // not get mixed with silence inside atempo's overlapping windows.
+        self.leading_silence = (us.min(0).unsigned_abs() as f64 * f64::from(self.rate)
+            / (1_000_000. * self.speed))
+            .ceil() as usize;
+        self.next_input = (i128::from(source_us) * i128::from(self.rate) + 999_999) / 1_000_000;
         Ok(())
     }
 
@@ -144,6 +152,11 @@ impl AudioStream {
 
     /// Return interleaved f32 stereo blocks until the tempo filter is drained.
     pub fn next_block(&mut self) -> Result<Option<Vec<f32>>, String> {
+        if self.leading_silence > 0 {
+            let count = self.leading_silence.min(4096);
+            self.leading_silence -= count;
+            return Ok(Some(vec![0.; count * 2]));
+        }
         if self.filter.is_none() {
             return self.next_input_block();
         }

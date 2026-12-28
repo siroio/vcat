@@ -100,6 +100,33 @@ fn automatic_and_explicit_tracks_share_menu_numbering() {
 }
 
 #[test]
+fn negative_start_delays_audio_on_the_media_clock() {
+    let clip = Clip::new("offset");
+    for speed in [0.25, 1., 1.25, 4.] {
+        let mut stream = AudioStream::open(&clip.0, 48_000, Some(1), speed).unwrap();
+        stream.seek(-200_000).unwrap();
+        assert_eq!(stream.media_time_us(0), -200_000);
+        let expected = (9_600. / speed) as i64;
+        let mut frames = 0;
+        while frames < expected {
+            let silence = stream.next_block().unwrap().unwrap();
+            assert!(silence.iter().all(|&s| s == 0.));
+            frames += (silence.len() / 2) as i64;
+        }
+        assert_eq!(frames, expected);
+        assert_eq!(stream.media_time_us(frames), 0);
+        let audio = stream.next_block().unwrap().unwrap();
+        assert!(audio.iter().any(|s| s.abs() > 0.01));
+
+        stream.seek(-200_000).unwrap();
+        stream.seek(750_000).unwrap();
+        assert_eq!(stream.media_time_us(0), 750_000);
+        let audio = stream.next_block().unwrap().unwrap();
+        assert!(audio.iter().any(|s| s.abs() > 0.01));
+    }
+}
+
+#[test]
 fn tempo_preserves_pitch_across_seek_and_reports_media_time() {
     let clip = Clip::new("pitch");
     for speed in [0.25, 0.5, 0.75, 1.25, 1.5, 2., 3., 4.] {
