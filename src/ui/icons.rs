@@ -45,6 +45,7 @@ macro_rules! icons {
 }
 
 icons! {
+    SidePanel: line!("M3 4h18v16H3z M15 4v16"),
     Mark: r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><path d="M7 4 Q7.35 1.9 9.3 3 L13.9 5.5 L9.9 26.5 L4.2 29.4 Q2.25 30.35 2.7 28 Z M16.8 7 L22 9.85 L19.95 21.25 L13.15 24.85 Z M24.8 11.36 L30.35 14.4 Q32.3 15.55 30.25 16.7 L23.2 20.3 Z"/></svg>"#,
     File: line!("M5 3h9l5 5v13H5z M14 3v5h5 M10 11l5 3-5 3z"),
     Folder: line!("M3 8V5a1 1 0 0 1 1-1h6l2 2h7a1 1 0 0 1 1 1v2 M2 9h20l-1.8 10a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z"),
@@ -71,6 +72,7 @@ icons! {
     Queue: line!("M3 5h2 M9 5h12 M3 11h2 M9 11h12 M3 17h2 M9 17h5 M17 15l5 3-5 3z"),
     Up: line!("M6 14l6-6 6 6"),
     Down: line!("M6 10l6 6 6-6"),
+    Right: line!("M10 6l6 6-6 6"),
     Copy: line!("M8 8h12v13H8z M4 16V4h11"),
     Save: line!("M4 4h13l3 3v13H4z M8 4v6h8V4 M8 20v-6h8v6"),
     Plus: line!("M5 12h14 M12 5v14"),

@@ -23,8 +23,9 @@ use std::{
 use theme::*;
 use vcat_controls::{Command, Config, Dock, Review};
 
-const RULER: f32 = 38.;
-const TRANSPORT: f32 = 76.;
+const RULER: f32 = 18.;
+const REVIEW_RULER: f32 = 34.;
+const TRANSPORT: f32 = 50.;
 const HIDE_AFTER: Duration = Duration::from_millis(2300);
 
 struct View {
@@ -53,6 +54,8 @@ struct View {
     opening_media: bool,
     panel: Option<dock::Panel>,
     drawn_dock: Dock,
+    last_dock: Dock,
+    show_frames: bool,
     focus_field: Option<dock::Field>,
     drag_pan: Option<(f32, f32, i16, i16)>,
     drag_split: Option<u8>,
@@ -173,6 +176,8 @@ impl View {
             opening_media,
             panel: None,
             drawn_dock: Dock::Off,
+            last_dock: Dock::List,
+            show_frames: false,
             focus_field: None,
             drag_pan: None,
             drag_split: None,
@@ -374,7 +379,7 @@ impl View {
         let size = window.viewport_size();
         let (x, y): (f32, f32) = (event.position.x.into(), event.position.y.into());
         let w = f32::from(size.width);
-        let top = f32::from(size.height) - transport::height(w) - RULER;
+        let top = f32::from(size.height) - transport::height(w) - self.ruler_height();
         self.over_controls = y >= top;
         let old = (self.probe, self.scrub, self.volume_drag, self.hidden);
         self.hidden = false;
@@ -412,7 +417,7 @@ impl View {
         }
         self.probe = (self.volume_drag.is_none()
             && self.state.duration > 0
-            && (top..top + RULER).contains(&y))
+            && (top..top + self.ruler_height()).contains(&y))
         .then(position);
         if old != (self.probe, self.scrub, self.volume_drag, self.hidden) {
             cx.notify();
@@ -468,6 +473,8 @@ impl Render for View {
             if self.state.dock == Dock::Off {
                 self.focus_field = None;
                 self.panel = None;
+            } else {
+                self.last_dock = self.state.dock;
             }
         }
         self.display = window.display(cx).map(|d| d.id());
@@ -478,10 +485,11 @@ impl Render for View {
             self.over_controls = false;
         }
         let top = if self.fullscreen { 0. } else { HEADER };
-        let dock = if self.hidden {
+        let loaded = self.state.size.0 != 0;
+        let dock = if self.hidden || !loaded {
             0.
         } else {
-            RULER + transport::height(w)
+            self.ruler_height() + transport::height(w)
         };
         let content = (height - top - dock).max(0.);
         let side = self.dock_width(w);
@@ -496,7 +504,6 @@ impl Render for View {
             0.
         };
         let video = (content - caption).max(0.);
-        let loaded = self.state.size.0 != 0;
         // Snap both edges independently, exactly like GPUI. The D3D child is
         // a sibling of the title bar, subtitles and transport, never an overlay.
         let rect = if loaded {
@@ -628,7 +635,7 @@ impl Render for View {
                     )
                     .children(panel),
             )
-            .when(!self.hidden, |s| {
+            .when(loaded && !self.hidden, |s| {
                 s.child(self.timeline(w, cx)).child(self.transport(w, cx))
             })
     }

@@ -1,10 +1,11 @@
 //! An elapsed-time scale, including for variable frame rates. Seek requests
 //! are based on the exact pointer fraction, never on the nearest tick.
-use super::{RULER, View, icons::Icon, theme::*};
+use super::{REVIEW_RULER, RULER, View, icons::Icon, theme::*};
 use gpui::{
     Context, Div, MouseButton, MouseDownEvent, Role, bounds, canvas, div, fill, point, prelude::*,
     px, rgb, size,
 };
+use vcat_controls::Dock;
 
 const SECOND: i64 = 1_000_000;
 const MARGIN: f32 = 16.;
@@ -48,115 +49,89 @@ fn interval(duration: i64, width: f32) -> i64 {
 }
 
 impl View {
+    pub(super) fn ruler_height(&self) -> f32 {
+        if self.state.dock == Dock::Review {
+            REVIEW_RULER
+        } else {
+            RULER
+        }
+    }
     pub(super) fn timeline(&self, width: f32, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let duration = self.state.duration;
         let active = duration > 0;
         let span = width - 2. * MARGIN;
         let pos = self.scrub.unwrap_or(self.state.position);
         let playhead = x_at(pos, width, duration).round();
-        let major = interval(duration, width);
-        let step = if active {
-            (span as f64 * major as f64 / duration as f64) as f32
-        } else {
-            112.
-        };
+        let review = self.state.dock == Dock::Review;
+        let height = self.ruler_height();
+        let major = if review { interval(duration, width) } else { 1 };
         let probe = self.scrub.or(self.probe).filter(|_| active);
         let hours = duration >= 3600 * SECOND;
         let details = self.state.review.clone();
+        let rail = if review { height - 4. } else { 9. };
         let mut ruler = div()
             .relative()
             .flex_none()
             .w_full()
-            .h(px(RULER))
-            .bg(rgb(0x1a1c20))
+            .h(px(height))
+            .bg(rgb(if review { 0x232830 } else { BG }))
             .overflow_hidden()
             .child(
                 canvas(
                     |_, _, _| (),
                     move |area, _, window, _| {
-                        let paint = |window: &mut gpui::Window,
-                                     x: f32,
-                                     y: f32,
-                                     w: f32,
-                                     h: f32,
-                                     color: u32| {
+                        let mut paint = |x: f32, y: f32, w: f32, h: f32, c: u32| {
                             window.paint_quad(fill(
                                 bounds(area.origin + point(px(x), px(y)), size(px(w), px(h))),
-                                rgb(color),
+                                rgb(c),
                             ));
                         };
-                        let divisions = if step > 132. { 10 } else { 5 };
-                        let minor = step / divisions as f32;
-                        let ticks = (span / minor).round() as usize;
-                        for i in 0..=ticks {
-                            let x = (MARGIN + minor * i as f32).round();
-                            if x > width - MARGIN {
-                                break;
-                            }
-                            let (len, ink) = if i % divisions == 0 {
-                                (12., 0x767b83)
-                            } else if i % 5 == 0 {
-                                (8., 0x5c6169)
-                            } else {
-                                (5., 0x454950)
-                            };
-                            paint(
-                                window,
-                                x,
-                                RULER - 4. - len,
-                                1.,
-                                len,
-                                if active { ink } else { RULE },
-                            );
+                        paint(MARGIN, rail, span, 2., if review { EDGE } else { 0x161a20 });
+                        if !active {
+                            return;
                         }
-                        paint(window, MARGIN, RULER - 4., span, 3., 0x41454c);
-                        if active {
-                            paint(
-                                window,
-                                MARGIN,
-                                RULER - 4.,
-                                (playhead - MARGIN).max(0.),
-                                3.,
-                                ACCENT,
-                            );
-                            let range = details.span;
-                            let ink = if range.active { SIGNAL } else { MUTED };
-                            if let (Some(a), Some(b)) = (range.a, range.b) {
-                                let start = x_at(a, width, duration);
-                                let end = x_at(b, width, duration);
-                                paint(window, start, RULER - 9., (end - start).max(1.), 3., ink);
-                            }
-                            for (time, is_a) in [(range.a, true), (range.b, false)] {
-                                if let Some(time) = time {
-                                    let x = x_at(time, width, duration).round();
-                                    paint(window, x - 1., 17., 2., RULER - 18., ink);
-                                    paint(
-                                        window,
-                                        if is_a { x - 1. } else { x - 6. },
-                                        17.,
-                                        7.,
-                                        3.,
-                                        ink,
-                                    );
-                                }
+                        paint(MARGIN, rail, (playhead - MARGIN).max(0.), 2., ACCENT);
+                        let range = details.span;
+                        let ink = if range.active { SIGNAL } else { MUTED };
+                        if let (Some(a), Some(b)) = (range.a, range.b)
+                            && (review || range.active)
+                        {
+                            let start = x_at(a, width, duration);
+                            let end = x_at(b, width, duration);
+                            paint(start, rail - 3., (end - start).max(1.), 2., ink);
+                        }
+                        if review {
+                            let step = (span as f64 * major as f64 / duration as f64) as f32;
+                            let divisions = if step > 145. { 10 } else { 5 };
+                            let minor = step / divisions as f32;
+                            for i in 0..=(span / minor).floor() as usize {
+                                let x = (MARGIN + minor * i as f32).round();
+                                let len = if i % divisions == 0 { 9. } else { 4. };
+                                paint(x, rail - len, 1., len, if len > 5. { MUTED } else { EDGE });
                             }
                             for &(time, _) in details.chapters.iter() {
                                 let x = x_at(time, width, duration).round();
-                                paint(window, x - 1., 21., 2., 9., SUBTLE);
+                                paint(x, 20., 2., 9., SUBTLE);
                             }
                             for marker in details.markers.iter() {
                                 let x = x_at(marker.time, width, duration).round();
-                                paint(window, x - 1., 17., 2., 14., 0x78bcf7);
-                                paint(window, x - 1., 17., 7., 5., 0x78bcf7);
+                                paint(x - 1., 17., 2., 13., 0xf5c27d);
+                                paint(x - 1., 17., 6., 4., 0xf5c27d);
                             }
                         }
-                        paint(window, 0., RULER - 1., width, 1., OUTLINE);
+                        for (time, is_a) in [(range.a, true), (range.b, false)] {
+                            if let Some(t) = time {
+                                let x = x_at(t, width, duration).round();
+                                paint(x - 1., rail - 8., 2., 11., ink);
+                                paint(if is_a { x - 1. } else { x - 5. }, rail - 8., 6., 2., ink);
+                            }
+                        }
                     },
                 )
                 .absolute()
                 .size_full(),
             );
-        if active {
+        if active && review {
             for i in 0..=duration / major {
                 let us = major * i;
                 let x = x_at(us, width, duration).round();
@@ -167,13 +142,17 @@ impl View {
                 };
                 let tw = txt.len() as f32 * 7. + 5.;
                 let x = (x - tw / 2.).clamp(MARGIN, width - MARGIN - tw);
-                if playhead >= x - 7. && playhead <= x + tw + 7. {
+                if (x - 6. ..=x + tw + 6.).contains(&playhead)
+                    || probe.is_some_and(|p| {
+                        (x_at(p, width, duration) - x - tw / 2.).abs() < tw / 2. + 51.
+                    })
+                {
                     continue;
                 }
                 ruler = ruler.child(
-                    number(11.)
+                    number(12.)
                         .absolute()
-                        .top(px(3.))
+                        .top(px(2.))
                         .left(px(x))
                         .w(px(tw))
                         .text_center()
@@ -181,52 +160,44 @@ impl View {
                         .child(txt),
                 );
             }
-            ruler = ruler
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(playhead - 1.))
-                        .top(px(9.))
-                        .w(px(2.))
-                        .h(px(RULER - 10.))
-                        .bg(rgb(ACCENT)),
-                )
-                .child(
-                    Icon::Head
-                        .draw(14., ACCENT)
-                        .absolute()
-                        .top(px(2.))
-                        .left(px(playhead - 7.)),
-                );
-            if let Some(us) = probe {
-                let x = x_at(us, width, duration).round();
-                let label = clock(us, hours) + &milliseconds(us);
-                let tw = label.len() as f32 * 7.6 + 16.;
-                let left = (x - tw / 2.).clamp(4., width - 4. - tw);
-                ruler = ruler
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(x))
-                            .top(px(21.))
-                            .w(px(1.))
-                            .h(px(13.))
-                            .bg(rgb(TEXT)),
-                    )
-                    .child(
-                        number(12.)
-                            .absolute()
-                            .left(px(left))
-                            .top(px(1.))
-                            .w(px(tw))
-                            .line_height(px(21.))
-                            .text_center()
-                            .bg(rgb(0xedeff2))
-                            .text_color(rgb(0x141619))
-                            .rounded(px(3.))
-                            .child(label),
-                    );
-            }
+            ruler = ruler.child(
+                Icon::Head
+                    .draw(11., TEXT)
+                    .absolute()
+                    .top(px(3.))
+                    .left(px(playhead - 5.5)),
+            );
+        }
+        if active {
+            ruler = ruler.child(
+                div()
+                    .absolute()
+                    .left(px(playhead - if review { 0.5 } else { 2. }))
+                    .top(px(if review { 11. } else { 5. }))
+                    .w(px(if review { 1. } else { 4. }))
+                    .h(px(if review { 21. } else { 10. }))
+                    .rounded(px(1.))
+                    .bg(rgb(TEXT)),
+            );
+        }
+        if let Some(us) = probe {
+            let x = x_at(us, width, duration).round();
+            let text = clock(us, hours) + &milliseconds(us);
+            let tw = text.len() as f32 * 7.5 + 12.;
+            let left = (x - tw / 2.).clamp(4., width - 4. - tw);
+            ruler = ruler.child(
+                number(12.)
+                    .absolute()
+                    .left(px(left))
+                    .top(px(1.))
+                    .w(px(tw))
+                    .line_height(px(16.))
+                    .text_center()
+                    .bg(rgb(TEXT))
+                    .text_color(rgb(OUTLINE))
+                    .rounded(px(2.))
+                    .child(text),
+            );
         }
         div()
             .id("timeline")

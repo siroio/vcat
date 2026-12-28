@@ -19,7 +19,17 @@ pub(super) enum Field {
     Label,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Frames,
+    Region,
+    Comparison,
+    Markers,
+    Chapters,
+}
+
 pub(super) struct Panel {
+    expanded: Option<Section>,
     search: Entity<Entry>,
     frame: Entity<Entry>,
     label: Entity<Entry>,
@@ -32,6 +42,12 @@ pub(super) struct Panel {
     error: Option<&'static str>,
 }
 impl Panel {
+    fn reveal(&mut self, section: Section) {
+        self.expanded = Some(section);
+        // Each section is one scroll child. Keep the header and first control
+        // together when the window is too short for the whole inspector.
+        self.review_scroll.scroll_to_top_of_item(section as usize);
+    }
     fn new(cx: &mut Context<View>) -> Self {
         let mut entry = |kind, placeholder, limit| {
             let e = cx.new(|cx| Entry::new(placeholder, limit, cx));
@@ -64,6 +80,7 @@ impl Panel {
             e
         };
         Self {
+            expanded: Some(Section::Frames),
             search: entry(Field::Search, "ファイル名で検索", 140),
             frame: entry(Field::Frame, "コマ番号", 15),
             label: entry(Field::Label, "マーカー名（任意）", 100),
@@ -119,7 +136,7 @@ impl Panel {
 
 fn label(text: &'static str) -> Div {
     div()
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::NORMAL)
         .text_size(px(13.))
         .text_color(rgb(SUBTLE))
         .child(text)
@@ -130,10 +147,9 @@ fn group() -> Div {
         .flex_none()
         .flex()
         .flex_col()
-        .gap(px(8.))
-        .py(px(13.))
-        .border_b_1()
-        .border_color(rgb(RULE))
+        .pt(px(5.))
+        .pb(px(18.))
+        .gap(px(11.))
 }
 fn key(id: &'static str, text: &'static str) -> Stateful<Div> {
     button(id, text)
@@ -141,10 +157,10 @@ fn key(id: &'static str, text: &'static str) -> Stateful<Div> {
         .px(px(9.))
         .gap(px(5.))
         .border_1()
-        .border_color(rgb(0x464a52))
-        .bg(rgb(0x303339))
+        .border_color(rgb(EDGE))
+        .bg(rgb(CONTROL))
         .text_size(px(13.))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::NORMAL)
 }
 fn icon_button(id: impl Into<gpui::ElementId>, tip: &'static str, icon: Icon) -> Stateful<Div> {
     button(id, tip)
@@ -221,7 +237,13 @@ impl View {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let panel = self.panel.get_or_insert_with(|| Panel::new(cx));
+        let panel = self.panel.get_or_insert_with(|| {
+            let mut panel = Panel::new(cx);
+            if self.state.review.reference.is_some() {
+                panel.reveal(Section::Comparison);
+            }
+            panel
+        });
         if std::mem::take(&mut panel.return_focus) {
             self.focus.focus(window, cx);
         }
@@ -235,7 +257,7 @@ impl View {
             let edit = if field == Field::Search {
                 &panel.search
             } else {
-                panel.review_scroll.set_offset(Default::default());
+                panel.reveal(Section::Frames);
                 &panel.frame
             };
             edit.update(cx, |input, cx| input.focus(window, cx));
@@ -246,7 +268,7 @@ impl View {
             .h(px(44.))
             .gap(px(3.))
             .px(px(9.))
-            .bg(rgb(0x202227))
+            .bg(rgb(BG))
             .border_b_1()
             .border_color(rgb(OUTLINE));
         for (id, title, icon, target) in [
@@ -261,7 +283,7 @@ impl View {
                     .flex_1()
                     .gap(px(7.))
                     .text_color(rgb(color))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::NORMAL)
                     .text_size(px(13.))
                     .when(active, |s| s.bg(rgb(SELECTED)))
                     .child(icon.draw(16., color))
@@ -462,12 +484,6 @@ impl View {
         let panel = self.panel.as_ref().unwrap();
         let state = &self.state;
         let info = &state.review;
-        let key_cmd = |id: &'static str, title: &'static str, cmd: Review| {
-            key(id, title).on_click(cx.listener(move |v, _, win, cx| {
-                v.focus.focus(win, cx);
-                v.review(cmd.clone())
-            }))
-        };
         let mut body = div()
             .id("review-page")
             .track_scroll(&panel.review_scroll)
@@ -476,8 +492,9 @@ impl View {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(14.))
-            .pb(px(15.));
+            .px(px(13.))
+            .pt(px(7.))
+            .pb(px(14.));
         if state.size.0 == 0 {
             return body.child(label("動画を開くと操作できます").mt(px(18.)));
         }
@@ -490,29 +507,148 @@ impl View {
                 .frame
                 .map_or_else(|| "—".into(), |n| format!("#{n:06}"))
         };
-        body = body.child(
-            group()
+
+        use Section::*;
+        for (section, title, enabled) in [
+            (Frames, "フレーム", false),
+            (Region, "A–B リピート", info.span.active),
+            (
+                Comparison,
+                "コマ比較",
+                info.reference
+                    .is_some_and(|r| r.visible && !state.native_hdr_active),
+            ),
+            (Markers, "マーカー", false),
+            (Chapters, "チャプター", false),
+        ] {
+            if section == Chapters && info.chapters.is_empty() {
+                continue;
+            }
+            let open = panel.expanded == Some(section);
+            let arrow = if open { Icon::Down } else { Icon::Right };
+            let header = button(title, title)
+                .w_full()
+                .h(px(39.))
+                .justify_start()
+                .gap(px(8.))
+                .px(px(5.))
+                .child(arrow.draw(14., MUTED))
                 .child(
-                    row()
-                        .justify_between()
-                        .child(label("コマ番号へ移動"))
-                        .child(number(13.).text_color(rgb(ACCENT)).child(status)),
+                    div()
+                        .flex_1()
+                        .text_color(rgb(if open { TEXT } else { SUBTLE }))
+                        .child(title),
                 )
-                .child(
-                    row()
-                        .gap(px(7.))
-                        .child(div().flex_1().min_w_0().child(panel.frame.clone()))
-                        .child(
-                            key("goto", "移動")
-                                .w(px(59.))
-                                .child("移動")
-                                .on_click(cx.listener(|v, _, _, cx| v.submit(Field::Frame, cx))),
-                        ),
-                )
-                .when_some(panel.error, |s, error| {
-                    s.child(div().text_color(rgb(ERROR)).text_size(px(12.)).child(error))
-                }),
-        );
+                .when(section == Frames, |s| {
+                    s.child(number(14.).text_color(rgb(ACCENT)).child(status.clone()))
+                })
+                .when(enabled && !open, |s| {
+                    s.child(div().size(px(5.)).rounded_full().bg(rgb(SIGNAL)))
+                })
+                .on_click(cx.listener(move |v, _, w, cx| {
+                    v.focus.focus(w, cx);
+                    if let Some(p) = &mut v.panel {
+                        if open {
+                            p.expanded = None;
+                        } else {
+                            p.reveal(section);
+                        }
+                        p.error = None;
+                        cx.notify();
+                    }
+                }));
+            let mut item = div()
+                .w_full()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .border_b_1()
+                .border_color(rgb(RULE))
+                .child(header);
+            if open {
+                let content = match section {
+                    Frames => self.frame_controls(panel, cx),
+                    Region => self.loop_controls(cx),
+                    Comparison => self.compare_controls(cx),
+                    Markers => self.marker_controls(panel, cx),
+                    Chapters => self.chapter_controls(cx),
+                };
+                item = item.child(content.px(px(6.)));
+            }
+            body = body.child(item);
+        }
+        body
+    }
+
+    fn frame_controls(&self, panel: &Panel, cx: &Context<Self>) -> Div {
+        let info = &self.state.review;
+        let key_cmd = |id: &'static str, title: &'static str, cmd: Review| {
+            key(id, title).on_click(cx.listener(move |v, _, win, cx| {
+                v.focus.focus(win, cx);
+                v.review(cmd.clone())
+            }))
+        };
+
+        group()
+            .child(
+                row()
+                    .gap(px(7.))
+                    .child(div().flex_1().min_w_0().child(panel.frame.clone()))
+                    .child(
+                        key("goto", "移動")
+                            .w(px(59.))
+                            .child("移動")
+                            .on_click(cx.listener(|v, _, _, cx| v.submit(Field::Frame, cx))),
+                    ),
+            )
+            .when_some(panel.error, |s, error| {
+                s.child(div().text_color(rgb(ERROR)).text_size(px(12.)).child(error))
+            })
+            .child(
+                row()
+                    .gap(px(5.))
+                    .child(label("拡大率").flex_1())
+                    .child(
+                        icon_button("zoom-out", "縮小", Icon::Minus)
+                            .on_click(cx.listener(|v, _, _, _| v.review(Review::ZoomOut))),
+                    )
+                    .child(
+                        button("fit-video", "拡大を解除  Ctrl+0")
+                            .h(px(26.))
+                            .w(px(62.))
+                            .bg(rgb(INSET))
+                            .child(
+                                number(13.)
+                                    .text_color(rgb(if info.zoom > 100 { ACCENT } else { TEXT }))
+                                    .child(format!("{}%", info.zoom)),
+                            )
+                            .on_click(cx.listener(|v, _, _, _| v.review(Review::Zoom(100)))),
+                    )
+                    .child(
+                        icon_button("zoom-in", "拡大", Icon::Plus)
+                            .on_click(cx.listener(|v, _, _, _| v.review(Review::ZoomIn))),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(px(6.))
+                    .child(
+                        key_cmd("png", "元解像度で保存  F8", Review::SaveFrame(None))
+                            .flex_1()
+                            .child(Icon::Camera.draw(16., ACCENT))
+                            .child("PNG 保存"),
+                    )
+                    .child(
+                        key_cmd("copy", "画像コピー  Ctrl+C", Review::CopyFrame)
+                            .flex_1()
+                            .child(Icon::Copy.draw(15., SUBTLE))
+                            .child("コピー"),
+                    ),
+            )
+    }
+
+    fn loop_controls(&self, cx: &Context<Self>) -> Div {
+        let info = &self.state.review;
         let span = info.span;
         let mut points = row().w_full().gap(px(6.));
         for (which, letter, time, tooltip_text) in [
@@ -529,7 +665,7 @@ impl View {
                     .border_color(rgb(if time.is_some() { 0x477e6e } else { OUTLINE }))
                     .child(
                         number(13.)
-                            .font_weight(FontWeight::BOLD)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(SIGNAL))
                             .child(letter),
                     )
@@ -542,96 +678,50 @@ impl View {
                     .on_click(cx.listener(move |v, _, _, _| v.review(Review::Loop(which)))),
             );
         }
-        body = body.child(
-            group()
-                .child(
-                    row()
-                        .gap(px(6.))
-                        .child(label("区間リピート").flex_1())
-                        .child(
-                            button("toggle-region", "リピート切替  L")
-                                .h(px(25.))
-                                .px(px(9.))
-                                .gap(px(5.))
-                                .text_size(px(12.))
-                                .bg(rgb(if span.active { 0x253f38 } else { RULE }))
-                                .text_color(rgb(if span.active { SIGNAL } else { SUBTLE }))
-                                .child(
-                                    Icon::Loop.draw(14., if span.active { SIGNAL } else { SUBTLE }),
-                                )
-                                .child(if span.active { "オン" } else { "オフ" })
-                                .on_click(cx.listener(|v, _, _, _| {
-                                    v.review(Review::Loop(LoopAction::Toggle))
-                                })),
-                        )
-                        .child(
-                            icon_button("clear-region", "区間を解除  U", Icon::Close).on_click(
-                                cx.listener(|v, _, _, _| v.review(Review::Loop(LoopAction::Clear))),
-                            ),
-                        ),
-                )
-                .child(points),
-        );
-        body = body.child(
-            group()
-                .child(
-                    row()
-                        .gap(px(5.))
-                        .child(label("映像").flex_1())
-                        .child(
-                            icon_button("zoom-out", "縮小", Icon::Minus)
-                                .on_click(cx.listener(|v, _, _, _| v.review(Review::ZoomOut))),
-                        )
-                        .child(
-                            button("fit-video", "拡大を解除  Ctrl+0")
-                                .h(px(26.))
-                                .w(px(62.))
-                                .bg(rgb(INSET))
-                                .child(
-                                    number(13.)
-                                        .text_color(rgb(if info.zoom > 100 {
-                                            ACCENT
-                                        } else {
-                                            TEXT
-                                        }))
-                                        .child(format!("{}%", info.zoom)),
-                                )
-                                .on_click(cx.listener(|v, _, _, _| v.review(Review::Zoom(100)))),
-                        )
-                        .child(
-                            icon_button("zoom-in", "拡大", Icon::Plus)
-                                .on_click(cx.listener(|v, _, _, _| v.review(Review::ZoomIn))),
-                        ),
-                )
-                .when(info.zoom > 100, |s| {
-                    s.child(
-                        div()
+        group()
+            .child(
+                row()
+                    .gap(px(6.))
+                    .child(label("リピート").flex_1())
+                    .child(
+                        button("toggle-region", "リピート切替  L")
+                            .h(px(25.))
+                            .px(px(9.))
+                            .gap(px(5.))
                             .text_size(px(12.))
-                            .text_color(rgb(MUTED))
-                            .child("Ctrl ＋ ドラッグで表示位置を移動"),
+                            .bg(rgb(if span.active { 0x253f38 } else { RULE }))
+                            .text_color(rgb(if span.active { SIGNAL } else { SUBTLE }))
+                            .child(Icon::Loop.draw(14., if span.active { SIGNAL } else { SUBTLE }))
+                            .child(if span.active { "オン" } else { "オフ" })
+                            .on_click(
+                                cx.listener(|v, _, _, _| {
+                                    v.review(Review::Loop(LoopAction::Toggle))
+                                }),
+                            ),
                     )
-                })
-                .child(
-                    row()
-                        .gap(px(6.))
-                        .child(
-                            key_cmd("png", "元解像度で保存  F8", Review::SaveFrame(None))
-                                .flex_1()
-                                .child(Icon::Camera.draw(16., ACCENT))
-                                .child("PNG 保存"),
-                        )
-                        .child(
-                            key_cmd("copy", "画像コピー  Ctrl+C", Review::CopyFrame)
-                                .flex_1()
-                                .child(Icon::Copy.draw(15., SUBTLE))
-                                .child("コピー"),
+                    .child(
+                        icon_button("clear-region", "区間を解除  U", Icon::Close).on_click(
+                            cx.listener(|v, _, _, _| v.review(Review::Loop(LoopAction::Clear))),
                         ),
-                ),
-        );
+                    ),
+            )
+            .child(points)
+    }
+
+    fn compare_controls(&self, cx: &Context<Self>) -> Div {
+        let state = &self.state;
+        let info = &state.review;
+        let key_cmd = |id: &'static str, title: &'static str, cmd: Review| {
+            key(id, title).on_click(cx.listener(move |v, _, win, cx| {
+                v.focus.focus(win, cx);
+                v.review(cmd.clone())
+            }))
+        };
+
         let mut compare = group().child(
             row()
                 .gap(px(6.))
-                .child(label("コマ比較").flex_1())
+                .child(label("基準コマ").flex_1())
                 .when_some(info.reference, |r, pin| {
                     r.child(
                         number(12.).text_color(rgb(SIGNAL)).child(
@@ -645,7 +735,7 @@ impl View {
                         if info.reference.is_some() {
                             "再固定"
                         } else {
-                            "基準に固定"
+                            "固定"
                         },
                     ),
                 )
@@ -675,7 +765,7 @@ impl View {
                         .when(active, |b| {
                             b.bg(rgb(SELECTED))
                                 .text_color(rgb(ACCENT))
-                                .border_color(rgb(0x986334))
+                                .border_color(rgb(ACCENT))
                         })
                         .child(title),
                 );
@@ -691,18 +781,16 @@ impl View {
                 .child(modes)
                 .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(hint));
         }
-        body = body.child(compare);
+
+        compare
+    }
+    fn marker_controls(&self, panel: &Panel, cx: &Context<Self>) -> Div {
+        let info = &self.state.review;
         let mut marks = group()
             .child(
                 row()
                     .gap(px(7.))
-                    .child(label("マーカー"))
-                    .child(
-                        number(12.)
-                            .text_color(rgb(MUTED))
-                            .flex_1()
-                            .child(format!("{}", info.markers.len())),
-                    )
+                    .child(label("移動").flex_1())
                     .child(
                         icon_button("mark-prev", "前のマーカー", Icon::StepBack)
                             .on_click(cx.listener(|v, _, _, _| v.review(Review::PrevMark))),
@@ -743,7 +831,7 @@ impl View {
                             .justify_start()
                             .child(
                                 number(12.)
-                                    .text_color(rgb(0x78bcf7))
+                                    .text_color(rgb(ACCENT))
                                     .child(time_text(Some(m.time))),
                             )
                             .child(div().flex_1().text_size(px(13.)).truncate().child(title))
@@ -756,33 +844,35 @@ impl View {
                     ),
             );
         }
-        body = body.child(marks);
-        if !info.chapters.is_empty() {
-            let mut section = group().child(label("チャプター"));
-            for (i, (us, title)) in info.chapters.iter().enumerate() {
-                section = section.child(
-                    button(("chapter", i), "チャプターへ移動")
-                        .h(px(29.))
-                        .w_full()
-                        .gap(px(9.))
-                        .justify_start()
-                        .child(
-                            number(12.)
-                                .text_color(rgb(SUBTLE))
-                                .child(time_text(Some(*us))),
-                        )
-                        .child(div().flex_1().truncate().text_size(px(13.)).child(
-                            if title.is_empty() {
-                                format!("チャプター {}", i + 1)
-                            } else {
-                                title.clone()
-                            },
-                        ))
-                        .on_click(cx.listener(move |v, _, _, _| v.review(Review::Chapter(i + 1)))),
-                );
-            }
-            body = body.child(section);
+
+        marks
+    }
+    fn chapter_controls(&self, cx: &Context<Self>) -> Div {
+        let info = &self.state.review;
+        let mut section = group();
+        for (i, (us, title)) in info.chapters.iter().enumerate() {
+            section = section.child(
+                button(("chapter", i), "チャプターへ移動")
+                    .h(px(29.))
+                    .w_full()
+                    .gap(px(9.))
+                    .justify_start()
+                    .child(
+                        number(12.)
+                            .text_color(rgb(SUBTLE))
+                            .child(time_text(Some(*us))),
+                    )
+                    .child(div().flex_1().truncate().text_size(px(13.)).child(
+                        if title.is_empty() {
+                            format!("チャプター {}", i + 1)
+                        } else {
+                            title.clone()
+                        },
+                    ))
+                    .on_click(cx.listener(move |v, _, _, _| v.review(Review::Chapter(i + 1)))),
+            );
         }
-        body
+
+        section
     }
 }
