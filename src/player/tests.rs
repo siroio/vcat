@@ -141,6 +141,7 @@ impl Session {
         cfg.resume = false;
         cfg.audio_track = Track::Off;
         cfg.frame_limit_mib = 2;
+        cfg.plugins = vec!["compare".into()];
         let handle = Handle::start(parent.0 as isize, cfg, None, Some((0, 400, 300)));
         Self { parent, handle }
     }
@@ -216,6 +217,10 @@ fn exercise(dir: &Path) {
     let second = dir.join("第10話.mkv");
     clip(&first, false);
     clip(&second, true);
+    let plugins = dir.join("plugins");
+    fs::create_dir_all(&plugins).unwrap();
+    let script = plugins.join("compare.lua");
+    fs::write(&script, include_str!("../../examples/compare.lua")).unwrap();
     let p = Session::start();
     p.run(&format!("open {}", first.display()));
     p.frame(1, 0);
@@ -223,9 +228,26 @@ fn exercise(dir: &Path) {
     assert_eq!(p.run("get indexed-frames"), "0");
     assert_eq!(p.run("get audio"), "false");
     assert_eq!(p.run("get playlist").lines().count(), 2);
-    // A corrupt, optional local file must not prevent chapter queries.
+    // A corrupt, optional local file must not prevent plugins or chapter queries.
     let marker_path = dir.join("config.markers.toml");
     fs::write(&marker_path, "broken = [").unwrap();
+    assert_eq!(p.run("get plugin-commands"), "align\ndiffnext");
+    p.run("plugin diffnext 2");
+    assert_eq!(p.run("get compare-mode"), "diff");
+    assert_eq!(p.run("get compare-offset"), "2");
+    assert_eq!(p.run("get reference-frame"), "3");
+    fs::write(&script, "return { invalid").unwrap();
+    assert!(p.send("plugins reload").is_err());
+    p.run("plugin align -1");
+    assert_eq!(p.run("get compare-offset"), "1");
+    fs::write(
+        &script,
+        "return {commands={reset=function() return 'compare clear' end}}",
+    )
+    .unwrap();
+    assert_eq!(p.run("plugins reload"), "reset");
+    p.run("plugin reset");
+    assert!(p.run("get compare-file").is_empty());
     assert!(p.send("get markers").is_err());
     assert!(p.run("get chapters").is_empty());
     fs::write(&marker_path, "").unwrap();

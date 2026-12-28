@@ -567,7 +567,7 @@ impl Player {
         }
     }
     fn notify(&mut self, name: &str) {
-        if !self.config.plugins.is_empty() {
+        if self.plugins.listens_to(name) {
             self.refresh_reference();
             self.plugins.notify(name, &self.snapshot());
         }
@@ -830,6 +830,7 @@ impl Player {
             movie.configure_audio(list.current(), &cfg, self.has_com, explicit)?;
         }
         self.config = Arc::new(cfg);
+        self.notify("audio");
         Ok(())
     }
     fn execute(&mut self, cmd: Command) -> Answer {
@@ -877,6 +878,7 @@ impl Player {
                     self.subtitles.select(&track.to_string())?;
                 }
                 Arc::make_mut(&mut self.config).subtitle_track = track;
+                self.notify("subtitle");
             }
             NextSubtitle => {
                 let n = self.subtitles.index();
@@ -943,9 +945,21 @@ impl Player {
             Mute => self.volume(self.config.volume, !self.config.muted),
             Repeat(mode) => Arc::make_mut(&mut self.config).repeat = mode,
             Plugin(name) => {
-                if let Some(builtin) = self.plugins.run(&name, &self.snapshot())? {
-                    return self.execute(builtin);
+                self.complete_scan(true);
+                if self.movie.is_some()
+                    && let Err(e) = self.review_details()
+                {
+                    eprintln!("Plugin review metadata: {e}");
                 }
+                let mut answer = String::new();
+                for cmd in self.plugins.run(&name, &self.snapshot())? {
+                    answer = self.execute(cmd)?;
+                }
+                return Ok(answer);
+            }
+            ReloadPlugins => {
+                self.plugins.reload(&self.config)?;
+                return Ok(self.plugins.names());
             }
             Review(action) => return self.review_command(action),
             Get(key) => {
@@ -965,6 +979,7 @@ impl Player {
                     }
                 }
                 match key.as_str() {
+                    "plugin-commands" => return Ok(self.plugins.names()),
                     "markers" => self.load_markers()?,
                     "chapters" => self.load_chapters()?,
                     "playlist" => self.complete_scan(true),

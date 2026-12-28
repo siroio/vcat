@@ -38,7 +38,7 @@ vcat ctl playlist-select N | playlist-move FROM TO | playlist-remove N
 vcat ctl playlist-sort | playlist-reverse | panel list|review|off
 vcat ctl seek SECONDS        absolute position
 vcat ctl status
-vcat ctl plugin NAME
+vcat ctl plugin NAME [TEXT] | plugins reload | get plugin-commands
 vcat ctl get NAME            file state position duration frame resolution
                              decoder audio cache-bytes cache-hits refills index count
                              volume muted repeat gpu-bytes gpu-budget skipped error

@@ -172,6 +172,7 @@ pub enum Command {
     Status,
     Get(String),
     Plugin(String),
+    ReloadPlugins,
     Quit,
 }
 
@@ -194,7 +195,7 @@ pub fn parse_cli(mut args: impl Iterator<Item = OsString>) -> Result<Cli, String
             let mut arg = args.next();
             if matches!(
                 name.to_str(),
-                Some("playlist-move" | "pan" | "loop" | "compare")
+                Some("playlist-move" | "pan" | "loop" | "compare" | "plugin")
             ) && let Some(extra) = args.next()
             {
                 let a = arg.as_mut().ok_or("missing first argument")?;
@@ -252,6 +253,14 @@ pub(crate) fn plugin_name(name: &str) -> Result<&str, &'static str> {
         );
     }
     Ok(name)
+}
+
+fn plugin_invocation(text: &str) -> Result<&str, &'static str> {
+    if text.len() > 4096 || text.chars().any(char::is_control) {
+        return Err("plugin call must be a single line of at most 4096 bytes");
+    }
+    plugin_name(text.split_once(' ').map_or(text, |(key, _)| key))?;
+    Ok(text)
 }
 
 fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
@@ -313,7 +322,8 @@ fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
         ("prev", None) => Prev,
         ("status", None) => Status,
         ("quit", None) => Quit,
-        ("plugin", Some(name)) => Plugin(plugin_name(name)?.into()),
+        ("plugin", Some(text)) => Plugin(plugin_invocation(text)?.into()),
+        ("plugins", Some("reload")) => ReloadPlugins,
         ("get", Some(key)) if !key.is_empty() && !key.contains(char::is_whitespace) => {
             Get(key.into())
         }
@@ -398,7 +408,8 @@ impl Command {
             Seek(t) if *t >= 0 => format!("seek {}.{:06}", t / 1_000_000, t % 1_000_000),
             Seek(_) => return Err("negative seek".into()),
             Get(key) => format!("get {key}"),
-            Plugin(name) => format!("plugin {}", plugin_name(name)?),
+            Plugin(name) => format!("plugin {}", plugin_invocation(name)?),
+            ReloadPlugins => "plugins reload".into(),
             Open(path) | SubtitleAdd(path) => {
                 // The caller and the player need not have the same working directory.
                 let path = std::path::absolute(path).map_err(|e| e.to_string())?;
@@ -474,6 +485,9 @@ mod tests {
             "speed-up",
             "speed-down",
             "audio-track auto",
+            "plugin align -3",
+            "plugin show ラベル 2",
+            "plugins reload",
             "audio-layout stereo",
             "audio-layout 5.1",
             "audio-layout 7.1",

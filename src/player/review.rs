@@ -356,6 +356,7 @@ impl Player {
         let file = self.playlist.as_ref().unwrap().current();
         Marker::save(file, &list)?;
         Arc::make_mut(&mut self.review.info).markers = list.into();
+        self.notify("markers");
         Ok(())
     }
 
