@@ -137,6 +137,7 @@ impl Player {
         movie.audio = self.movie.as_mut().and_then(|old| old.audio.take());
         self.movie = Some(movie);
         self.display = Some(output);
+        self.subtitles.invalidate_overlay();
         self.refresh_memory();
         if self.recovery.resume {
             self.movie.as_mut().unwrap().play();
