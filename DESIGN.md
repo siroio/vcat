@@ -1,6 +1,6 @@
 # vcat 設計メモ
 
-2026-12-27 更新 · 設計中 · 実装・性能測定前
+2026-12-27 初期設計 · 2026-12-28 Windows の描画方式を追記
 
 **vcat は、普段の動画視聴にも、1コマずつ前後に動かして映像を確認する作業にも使えるデスクトッププレイヤー。** Rust と GPUI で UI を作り、Rust から FFmpeg のライブラリを直接呼び出して再生を制御する。GUI、CLI、Lua から同じ操作を呼び出せるようにする。
 
@@ -167,6 +167,25 @@ NV12 は画素数の1.5倍、P010 は3倍のバイト数で試算。実際の確
 - 設定上限と [OS が示す GPU メモリ予算](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_4/ns-dxgi1_4-dxgi_query_video_memory_info) を考慮し、逼迫時は先読みと履歴を縮める。ハードウェア非対応時の CPU デコード経路も用意する。
 
 **効果を測るまで保留する最適化**　複数デコーダ、縮小プレビュー、非参照フレームの処理省略、同一映像の共有、タイル差分保存、SSD 上の可逆キャッシュ。追加の処理負荷、保存容量、精度への影響を個別に評価する。
+
+### Windows で FFmpeg の映像と GPUI をどう表示するか
+
+**初版は子ウィンドウ（HWND）に Direct3D 11 で映像を描き、GPUI の操作パネルは映像の外に置く。** CPU への毎コマの読み戻しを避け、GPUI 本体を変更せずに済む。GPUI 0.3.0 の [`surface()`](https://github.com/zed-industries/gpui/blob/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9/crates/gpui/src/elements/surface.rs#L11-L35) は macOS・iOS 向けで、Windows の [`draw_surfaces`](https://github.com/zed-industries/gpui/blob/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9/crates/gpui_renderer_d3d11/src/directx_renderer.rs#L903-L908) には描画処理がない。
+
+比較条件は D3D11VA でデコードした 3840×2160 の P010 を、同じ解像度の SDR・BGRA8 で表示する場合。**容量と転送量は画素数からの試算で、4方式の速度差は未測定。** [DXGI の画素形式](https://learn.microsoft.com/en-us/windows/win32/api/dxgiformat/ne-dxgiformat-dxgi_format)から、P010 は 3 バイト/画素で 23.73 MiB、BGRA8 は 4 バイト/画素で 31.64 MiB になる。
+
+| 方式 | 速度に影響する処理 | 主な追加メモリの目安 | 実装難度・制約 |
+| --- | --- | --- | --- |
+| CPU で色変換して GPUI に画像を渡す | 読み戻しと再転送で 55.37 MiB/コマ（60 fps で計 3.24 GiB/s）。CPU での変換と転送待ちが発生 | RAM に入力と出力を各1枚で 55.37 MiB、GPU に画像1枚で 31.64 MiB | 低。画像の更新と解放を毎コマ管理する |
+| **子 HWND ＋ D3D11（初版）** | GPU 内で P010 を1回コピーし、シェーダーで色変換。映像だけを更新できる | GPU に P010 1枚 23.73 MiB ＋ 映像用 BGRA8 2枚 63.28 MiB | 中。子ウィンドウの位置とサイズを追従させる。GPUI の部品を映像に重ねにくい |
+| DirectComposition で映像と透過 UI を合成 | 映像側は子 HWND 案と同じ。UI を独立して更新でき、合成と表示の同期が加わる | GPU に P010 1枚 23.73 MiB ＋ 映像用 BGRA8 2枚 63.28 MiB | 高。GPUI の合成ツリーに映像を組み込み、透明度と重なり順を管理する |
+| GPUI の D3D11 レンダラーに YUV シェーダーを追加 | GPU 内で P010 を1回コピー。UI と同じ描画先で色変換するため、映像更新時の UI 再描画量が負荷を左右する | GPU に P010 1枚 23.73 MiB。映像専用の表示バッファは不要 | 高。デバイス共有、描画完了までの寿命管理、GPUI 更新への追従が必要 |
+
+CPU 案の転送量は P010 の読み戻しと BGRA8 のアップロードを合計した論理データ量。ソフトウェアデコード時は読み戻しが不要で、同じ解像度ならアップロードは 31.64 MiB/コマになる。
+
+[FFmpeg の D3D11VA](https://ffmpeg.org/doxygen/trunk/hwcontext__d3d11va_8h_source.html)はデコードにテクスチャ配列を使う。[デコーダー用の配列からはシェーダーの読み取りビュー（SRV）を作れない](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_bind_flag)ため、GPU の3案では対象の1コマを[独立したテクスチャへコピー](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-copysubresourceregion)する。この1枚を L1 と共有するときは二重計上しない。表では各案に共通する GPUI の描画先、デコーダーの参照面、行の余白、ドライバー内部の確保を除いた。
+
+映像の上に操作パネルを重ねる必要が出たら、[GPUI の DirectComposition 実装](https://github.com/zed-industries/gpui/blob/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9/crates/gpui_renderer_d3d11/src/directx_renderer.rs#L1082-L1103)を拡張する案を先に試す。[同じ HWND の同じ層には合成先を1つしか作れない](https://learn.microsoft.com/en-us/windows/win32/api/dcomp/nf-dcomp-idcompositiondevice-createtargetforhwnd)ため、既存の合成ツリーを使う。比較時は 4K・60 fps でのコマ落ち、入力から表示までの95パーセンタイル、RAM と GPU メモリのピークを同じ PC・素材で測る。
 
 ## 5. 性能と正しさの検証案
 
