@@ -45,6 +45,7 @@ unsafe extern "C" {
         name: *mut *const c_char,
     ) -> c_int;
     fn vcat_hardware(decoder: *mut c_void) -> c_int;
+    fn vcat_rewind_slots(decoder: *mut c_void) -> c_int;
     fn vcat_video(decoder: *mut c_void, frame: *mut Frame, output: VideoOutput) -> c_int;
     fn vcat_thumbnail(decoder: *mut c_void, frame: *mut Frame, target_us: i64) -> c_int;
     fn vcat_audio(decoder: *mut c_void, pts_us: *mut i64, samples: *mut *const f32) -> c_int;
@@ -307,6 +308,12 @@ impl Decoder {
     /// After that, reports the actual most recent frame format.
     pub fn hardware(&self) -> bool {
         unsafe { vcat_hardware(self.input.raw) != 0 }
+    }
+
+    /// How many earlier D3D11 output slices may be retained across decodes,
+    /// in addition to one candidate. No extra surfaces are allocated.
+    pub fn rewind_slots(&self) -> usize {
+        unsafe { vcat_rewind_slots(self.input.raw) as usize }
     }
 }
 

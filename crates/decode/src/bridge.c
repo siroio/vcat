@@ -22,6 +22,7 @@ typedef struct Input {
     int64_t next_us;
 
     int hardware;
+    int rewind_slots;
     AVRational frame_period;
     SwsContext *scale;
 
@@ -275,6 +276,10 @@ int vcat_hardware(const Input *d) {
     return d->hardware;
 }
 
+int vcat_rewind_slots(const Input *d) {
+    return d->rewind_slots;
+}
+
 int vcat_seek(Input *d, int64_t time_us) {
     int64_t target = av_rescale_q_rnd(av_sat_add64(time_us, d->origin_us),
                                       AV_TIME_BASE_Q, d->stream->time_base, AV_ROUND_DOWN);
@@ -466,6 +471,18 @@ static int read_video(Input *d, VideoFrame *out) {
     out->duration_us = av_rescale_q(duration, time_base, AV_TIME_BASE_Q);
     d->next_us = av_add_stable(AV_TIME_BASE_Q, out->pts_us, time_base, duration);
     d->hardware = src->format == AV_PIX_FMT_D3D11;
+    // FFmpeg already allocates a fixed D3D11 array. On progressive, low
+    // delay H.264, leave all reference pictures plus six working slices
+    // available. Do not enlarge the pool or hold extra CPU frames. Other
+    // streams retain just the original lead and the scan candidate.
+    d->rewind_slots = d->hardware;
+    if (d->hardware && src->hw_frames_ctx && d->codec->codec_id == AV_CODEC_ID_H264 &&
+        d->codec->refs > 0 && d->codec->refs <= 16 && !d->codec->has_b_frames &&
+        !d->stream->codecpar->video_delay && !(src->flags & AV_FRAME_FLAG_INTERLACED)) {
+        AVHWFramesContext *pool = (AVHWFramesContext *)src->hw_frames_ctx->data;
+        int spare = pool->initial_pool_size - FFMAX(d->codec->refs, 4) - 6;
+        d->rewind_slots = av_clip(spare, 1, 6);
+    }
     return 1;
 }
 

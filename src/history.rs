@@ -122,10 +122,6 @@ impl<T> History<T> {
         self.cursor == 0 || self.cursor + self.earlier.len() + 1 < self.capacity()
     }
 
-    pub fn stage_empty(&self) -> bool {
-        self.earlier.is_empty()
-    }
-
     pub fn extend_front(&mut self, frame: T, bytes: usize) {
         debug_assert!(self.earlier.is_empty());
         if self.stage(frame, bytes)
@@ -271,7 +267,7 @@ mod tests {
         assert_eq!(h.current(), Some(&6));
         assert_eq!(h.next(), Some(&7));
         assert_eq!(h.extra_bytes(), 6);
-        assert!(h.stage_empty());
+        assert!(h.earlier.is_empty());
     }
 
     #[test]
