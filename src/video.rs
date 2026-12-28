@@ -72,12 +72,7 @@ pub struct Movie {
 }
 
 impl Movie {
-    pub fn open(
-        path: &Path,
-        config: &Config,
-        display: &mut Presenter,
-        audio_enabled: bool,
-    ) -> Result<Self, String> {
+    pub fn open(path: &Path, config: &Config, display: &mut Presenter) -> Result<Self, String> {
         let open = |device| -> Result<_, String> {
             // SAFETY: The presenter outlives the decoder; both run on this thread.
             let mut decoder = unsafe { Decoder::open(path, device)? };
@@ -114,9 +109,6 @@ impl Movie {
         };
         movie.append(first, display)?;
         movie.show(display)?;
-        if let Err(err) = movie.configure_audio(path, config, audio_enabled, false) {
-            eprintln!("Audio unavailable: {err}");
-        }
         Ok(movie)
     }
 

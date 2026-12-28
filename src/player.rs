@@ -579,16 +579,7 @@ impl Player {
         }
         display.set_tone_mapping(self.config.tone_mapping)?;
         display.set_native_hdr(self.config.native_hdr)?;
-        let movie = self
-            .movie
-            .insert(Movie::open(path, &self.config, display, self.has_com)?);
-        self.subtitles = Subtitles::open(path);
-        if let Err(e) = self
-            .subtitles
-            .select(&self.config.subtitle_track.to_string())
-        {
-            eprintln!("Subtitles: {e}");
-        }
+        let movie = self.movie.insert(Movie::open(path, &self.config, display)?);
         if !auto
             && self.config.resume
             && let Some(pos) = self.positions.lookup(path)
@@ -602,6 +593,18 @@ impl Player {
         // Its exact caption/layout bounds will be reconciled in View::render.
         if let Some((top, w, h)) = self.initial_rect.take() {
             display.resize(0, top, w, h)?;
+        }
+        // Open the audio stream before subtitle discovery starts reading the
+        // same file. Movie::play starts both clocks at the selected frame.
+        if let Err(e) = movie.configure_audio(path, &self.config, self.has_com, false) {
+            eprintln!("Audio unavailable: {e}");
+        }
+        self.subtitles = Subtitles::open(path);
+        if let Err(e) = self
+            .subtitles
+            .select(&self.config.subtitle_track.to_string())
+        {
+            eprintln!("Subtitles: {e}");
         }
         if auto || self.config.autoplay {
             movie.play();

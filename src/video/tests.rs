@@ -126,7 +126,7 @@ fn duplicate_pts_seek_and_reverse_with_and_without_history() -> Result<(), Strin
     let parent = Hidden::new()?;
     let display = &mut parent.presenter()?;
     for slots in [0, 5] {
-        let movie = &mut Movie::open(&clip.0, &Config::default(), display, false)?;
+        let movie = &mut Movie::open(&clip.0, &Config::default(), display)?;
         let bytes = movie.current().unwrap().image.bytes();
         movie.set_history_budget(bytes * slots);
         assert_eq!(movie.known_time(0), None);
@@ -203,7 +203,7 @@ fn repeated_pts_spanning_random_access_points() -> Result<(), String> {
             ],
         );
         for slots in [0, 4] {
-            let movie = &mut Movie::open(&clip.0, &Config::default(), display, false)?;
+            let movie = &mut Movie::open(&clip.0, &Config::default(), display)?;
             movie.set_history_budget(movie.current().unwrap().image.bytes() * slots);
             movie.step(2, display)?;
             movie.seek(160_000, display)?;
@@ -226,7 +226,7 @@ fn b_frames_reverse_at_partial_and_full_idle_boundaries() -> Result<(), String> 
     let clip = Clip::generate("reordered", &["-c:v", "mpeg4", "-bf", "2", "-g", "80"]);
     let parent = Hidden::new()?;
     let display = &mut parent.presenter()?;
-    let movie = &mut Movie::open(&clip.0, &Config::default(), display, false)?;
+    let movie = &mut Movie::open(&clip.0, &Config::default(), display)?;
     let bytes = movie.current().unwrap().image.bytes();
     for turns in [0, 1, 50, 53, 60, 200] {
         movie.set_history_budget(6 * bytes);
@@ -281,7 +281,7 @@ fn sparse_vfr_preroll_preserves_nearest_predecessor() -> Result<(), String> {
     let parent = Hidden::new()?;
     let display = &mut parent.presenter()?;
     for slots in [0, 2] {
-        let movie = &mut Movie::open(&clip.0, &Config::default(), display, false)?;
+        let movie = &mut Movie::open(&clip.0, &Config::default(), display)?;
         movie.set_history_budget(movie.current().unwrap().image.bytes() * slots);
         movie.step(3, display)?;
         for n in [3, 2, 1] {
@@ -301,7 +301,7 @@ fn small_history_keeps_exact_neighbors_across_idle_scans_and_direction_changes()
     let clip = Clip::generate("narrow", &["-c:v", "libopenh264", "-b:v", "1M", "-g", "80"]);
     let parent = Hidden::new()?;
     let display = &mut parent.presenter()?;
-    let movie = &mut Movie::open(&clip.0, &Config::default(), display, false)?;
+    let movie = &mut Movie::open(&clip.0, &Config::default(), display)?;
     let bytes = movie.current().unwrap().image.bytes();
     for slots in [2, 6] {
         movie.set_history_budget(slots * bytes);
@@ -347,7 +347,7 @@ fn measure_rewind() -> Result<(), String> {
     });
     let mut config = Config::default();
     config.frame_limit_mib = 128;
-    let movie = &mut Movie::open(&path, &config, display, false)?;
+    let movie = &mut Movie::open(&path, &config, display)?;
     let start = Instant::now();
     movie.step(170, display)?;
     let forward = start.elapsed();
