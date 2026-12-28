@@ -24,7 +24,8 @@ vcat.exe -- 'C:\動画 1\第2話.mkv'
 | `seek 12.5` | 先頭から12.5秒に移動。小数点以下は6桁まで |
 | `prev` / `next` | 前後のファイルに移動 |
 | `status` / `get frame` | `名前=値` の一覧、または指定した値だけを取得 |
-| `plugin NAME` | 有効な Lua プラグインが登録したコマンドを呼び出す |
+| `plugin NAME [TEXT]` | 有効な Lua コマンドを実行する。名前以降は1つの文字列として渡す |
+| `plugins reload` | 現在有効なスクリプトを再読み込みし、登録コマンド名を返す。失敗時は直前の状態を維持 |
 | `quit` | プレイヤーを終了 |
 
 ### コマを比較して保存する
@@ -43,13 +44,28 @@ vcat.exe ctl snapshot
 | 引数 | 動作 |
 | --- | --- |
 | `compare pin` / `compare 35` | 現在のコマを固定し、左半分に表示。数値は基準コマの表示割合（0～100%） |
-| `compare off` / `compare toggle` / `compare clear` | 非表示、表示切替、基準コマの解放。非表示の間も基準コマを保持する |
+| `compare open PATH` | 参照動画を左側に表示。時刻に合わせて同期し、音声はメインの動画だけを再生 |
+| `compare offset -2` | 参照側を実際のコマ順で2コマ戻す。−1000～1000の整数で指定。正で進め、0で解除 |
+| `compare diff` / `compare diff 4` / `compare diff 16` | RGB 絶対差をそのまま、4倍、16倍で表示。白を超えた成分は切り詰める。固定コマと同期動画の両方で使える |
+| `compare wipe` | 左右50%ずつの比較に戻す |
+| `compare off` / `compare toggle` / `compare clear` | 比較を隠す、表示を切り替える、参照とデコーダーを解放する。隠している間は参照動画の更新を停止 |
 | `zoom 200` / `zoom in` / `zoom out` / `zoom fit` | 100～800% の整数で指定。増減は25ポイント。全体表示に戻すと位置も中央に戻る |
 | `pan -25 40` | 拡大時の横と縦の位置。各軸 −100～100、中央は `0 0` |
 | `snapshot` / `snapshot 'C:\画像\確認.png'` | 元の画素数で PNG を保存しパスを返す。既存ファイルの上書きはしない。省略時は動画の隣の `vcat-frames` に自動採番 |
 | `copy-frame` | 現在のコマを Windows のクリップボードに画像としてコピー |
 
 保存・コピーするのは現在のコマの SDR 画像。字幕、比較用の基準コマ、拡大やパンの効果は含まない。比較には1コマ分以上の履歴予算が必要。HDR10 出力中は比較を使えない。
+
+```powershell
+vcat.exe ctl compare open 'C:\素材\第2版 1080p.mkv'
+if ($LASTEXITCODE -ne 0) { throw '参照動画を開けません' }
+vcat.exe ctl compare offset -2
+vcat.exe ctl compare diff
+vcat.exe ctl get reference
+vcat.exe ctl compare clear
+```
+
+同期の基準はメインの表示時刻。参照側でその時刻に表示されるコマを選び、時刻が同じコマが並ぶ場合は同時刻内の順序も照合する。そこから補正分だけ進めるか戻す。範囲外では先頭または末尾のコマを保持する。
 
 ### 区間と目印を操作する
 
@@ -84,14 +100,15 @@ vcat.exe ctl snapshot
 | 引数 | 動作 |
 | --- | --- |
 | `audio-device default` / `audio-device ID` | Windows 既定の出力、または `get audio-devices` が返す ID に切り替える。設定の保存先は `audio.device` |
+| `audio-layout stereo` / `5.1` / `7.1` / `native` | 先頭3種類は48 kHz。native は Windows の共有ミックスに合わせる。TOML は `audio.layout` |
 | `audio-track auto` / `audio-track off` / `audio-track 2` | 音声トラックを選ぶ |
-| `subtitle auto` / `subtitle off` / `subtitle 1` | 内蔵または外付けのテキスト字幕を選ぶ |
+| `subtitle auto` / `subtitle off` / `subtitle 1` | 内蔵または外付けの字幕を選ぶ |
 | `audio-next` / `subtitle-next` | 対象の次のトラックへ移る。末尾の次はオフ、その次は1番 |
 | `subtitle-add PATH` | 外付け字幕を追加して表示する |
 | `audio-delay -100` / `subtitle-delay 200` | 音声または字幕のずれを整数ミリ秒で指定（−600000～600000）。正で遅らせ、負で早める |
-| `subtitle-size 28` | 字幕の文字サイズを12～64 px で指定 |
+| `subtitle-size 28` | 下欄の字幕の文字サイズを12～64 px で指定 |
 
-動画と同じフォルダにある同名・言語付きの SRT、WebVTT、ASS/SSA 字幕（例 `第2話.srt`、`第2話.ja.vtt`）は自動で見つかる。別の場所にある字幕はパスを指定する。
+動画と同じフォルダにある同名・言語付きの字幕を自動検出する。SRT・WebVTT は下欄、ASS・SSA と画像字幕は映像上に表示する。PGS は `.sup`、VobSub は同名の `.idx` と `.sub` を揃え、`.idx` を指定する。
 
 ```powershell
 vcat.exe ctl speed 1.25
@@ -107,12 +124,19 @@ vcat.exe ctl get subtitle-text
 | 引数 | 動作 |
 | --- | --- |
 | `autoplay on` / `autoplay off` | 手動で動画を開いたときに再生を始めるかを指定 |
-| `auto-next on` / `auto-next off` | 動画の末尾で次のファイルに自動で移るかを指定 |
+| `auto-next on` / `auto-next off` | 自動送りのオン・オフ。オンならフォルダの先頭や自動送りで読み込めないファイルを最大1周まで飛ばす |
 | `resume on` / `resume off` | 再生位置を記録し、手動で開き直したときに続きから再生するかを指定 |
-| `save-settings` | 現在の再生・音声・字幕・映像・キャッシュ設定を TOML に保存 |
-| `settings playback` / `settings video` / `settings audio` / `settings subtitle` / `settings keys` | 設定ウィンドウで再生・映像・音声・字幕・キー操作の各ページを開く。引数を省略すると再生設定を開き、`settings off` で閉じる |
+| `save-settings` | 選択中のプロファイルに再生、音声、字幕、映像、キャッシュ、キーとマウスの設定を保存 |
+| `bind Ctrl+J frame-step -12` / `unbind Ctrl+J` | キーの割り当て・解除。既定の割り当ても変更できる |
+| `mouse-bind middle fullscreen` / `mouse-unbind middle` | マウスの割り当て・解除。ホイール、前後ボタンや修飾キーも使用可 |
+| `profile-save 編集` | 現在の設定を「編集」として保存して選択。使用中の名前は上書き、ほかの既存名は拒否 |
+| `profile 編集` / `profile default` | 保存済みの設定へ切り替え、選択を記録する。未保存の変更は破棄 |
+| `profile-delete 編集` | 選択中の設定と標準設定を除く、指定したプロファイルを削除 |
+| `settings playback` / `settings video` / `settings audio` / `settings subtitle` / `settings keys` / `settings profiles` | 設定ウィンドウで再生・映像・音声・字幕・操作・プロファイルの各ページを開く。引数を省略すると再生設定を開き、`settings off` で閉じる |
 
-`resume` は既定でオン。一時停止、ファイル切り替え、終了時などに再生位置を自動で記録し、最後まで再生した動画の位置は消去する。設定の変更を次回の起動にも反映するには `save-settings` を実行する。
+`resume` は既定でオン。一時停止、ファイル切り替え、終了時などに再生位置を自動で記録し、最後まで再生した動画の位置は消去する。設定の変更を次回の起動にも反映するには `save-settings` を実行する。 コマ番号の照合結果は必要な範囲だけ `config.frame-index` に保存し、開き直す際に再利用する。`resume off` で索引の読み書きも停止する。
+
+割り当ては即時に反映される。次回も使う場合は `save-settings` を実行する。単独の組み込み操作に加え、`open-file`、`open-folder`、`fullscreen`、`toggle-settings`、`toggle-list`、`toggle-review`、`search`、`go-to-frame` を割り当てられる。左ボタンには `drag-pan` と `drag-split` も指定できる。
 
 既定の保存先は設定が `%APPDATA%\vcat\config.toml`、履歴が同じフォルダの `config.positions.toml`（最大200件）。プレイヤー起動時に `VCAT_CONFIG` で既存の設定ファイルを指定すると、その拡張子を `.positions.toml` に置き換えたファイルに履歴を記録する。
 
@@ -154,19 +178,26 @@ vcat.exe ctl get gpu-bytes
 | `frame` / `index` / `count` | コマ番号と再生リスト内の番号（1始まり）、ファイル数 |
 | `indexing` / `indexed-frames` / `pending-frame` | 追加索引の作成中か、照合したコマ数、移動待ちのコマ番号（なしは `0`） |
 | `playlist` | 番号とファイルパスをタブで区切った一覧 |
+| `skipped` | 直近のファイル切替で自動的に飛ばしたファイル数 |
+| `profile` / `profiles` | 現在のプロファイル名、保存されている名前の一覧 |
+| `keybinds` / `mouse` | 入力名と割り当てをタブで区切った一覧 |
+| `plugin-commands` | 現在使える [Lua コマンド](LUA.md) の一覧 |
 | `markers` / `chapters` | 番号、秒、名前をタブで区切った一覧 |
 | `loop` / `loop-a` / `loop-b` | 区間リピートの有効・無効、両端の秒数。未設定の時刻は空 |
 | `zoom` / `pan` | 拡大率（%）、横と縦の位置を空白で区切った値 |
 | `reference` / `reference-frame` / `reference-bytes` | 基準コマの秒数、コマ番号、確保した予算（バイト）。未確定の番号は空 |
-| `compare` | 基準コマが占める左側の割合（%）。非表示時は `off` |
+| `compare` | 左側の割合（%）、差分なら `diff`、非表示なら `off` |
+| `compare-file` / `compare-offset` / `compare-mode` | 参照動画のパス、補正コマ数、表示方法（`wipe` / `diff` / `off`） |
+| `compare-gain` | 差分を表示しているときは `1` / `4` / `16`、それ以外は `0` |
 | `speed` / `repeat` | 再生倍率（例 `1.25`）、繰り返し設定（`off` / `one` / `all`） |
 | `autoplay` / `auto-next` / `resume` | 自動再生、自動送り、再生位置の記録と復元の有効・無効 |
 | `audio` / `volume` / `muted` | 音声出力の有効・無効、音量、ミュート状態 |
 | `audio-devices` / `audio-device` | 利用可能な出力の ID と名前をタブで区切った一覧、設定中の ID または `default` |
+| `audio-layout` / `audio-channels` / `audio-rate` | 選択した形式、WASAPI に渡すチャンネル数とサンプルレート（Hz）。出力停止時は数値が0 |
 | `audio-tracks` / `subtitle-tracks` | トラック一覧。1行ごとに番号と名前をタブで区切る |
 | `audio-track` / `subtitle` | 選択中の番号。未選択は `0` |
 | `audio-delay` / `subtitle-delay` | 音声と字幕の遅延（ミリ秒） |
-| `subtitle-size` / `subtitle-text` | 字幕サイズ（px）、現在の字幕本文（改行を含む） |
+| `subtitle-size` / `subtitle-text` | 下欄の文字サイズ（px）、現在の字幕本文（改行を含む）。ASS は本文のみ、画像字幕は空 |
 | `hwdec` / `decoder` | 設定（`auto` / `no`）、使用中のデコーダー（`d3d11va` / `cpu`） |
 | `hdr` / `tone-mapping` | 入力映像の種別（`pq` / `hlg` / `sdr`、表示前は `none`）、変換設定（`auto` / `off`） |
 | `native-hdr` / `output` | HDR10 出力の設定値（真偽値）と実際の出力形式（`hdr10` / `sdr`） |
