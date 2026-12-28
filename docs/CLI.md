@@ -14,6 +14,10 @@ vcat.exe -- 'C:\動画 1\第2話.mkv'
 | --- | --- |
 | `open 'C:\動画 1'` | ファイルかフォルダを開く。フォルダは直下の動画を自然順で再生 |
 | `play` / `pause` / `toggle` | 再生、一時停止、切り替え |
+| `volume 50` | vcat の音量を 0～100 の整数で指定。既定値は 100 |
+| `volume-up` / `volume-down` | 音量を5ずつ増減。既定キーは ↑ / ↓ |
+| `mute` | ミュートのオン・オフを切り替え。既定キーは M |
+| `repeat off` / `repeat one` / `repeat all` | 繰り返しなし、現在の動画を繰り返す、再生リスト全体を繰り返す |
 | `frame-step -1` / `frame-step 1` | 1コマ戻す、進める。符号付きで1～1000コマを指定できる |
 | `seek 12.5` | 先頭から12.5秒に移動。小数点以下は6桁まで |
 | `prev` / `next` | 前後のファイルに移動 |
@@ -21,7 +25,9 @@ vcat.exe -- 'C:\動画 1\第2話.mkv'
 | `plugin NAME` | 有効な Lua プラグインが登録したコマンドを呼び出す |
 | `quit` | プレイヤーを終了 |
 
-`get` の項目は `file`、`state`、`position`・`duration`（秒）、`frame`・`index`（1始まり）、`count`、`resolution`、`decoder`、`audio`、`cache-bytes`、`cache-hits`、`refills`、`gpu-bytes`、`gpu-budget`、`error`。
+`get volume` は音量、`get muted` は `true` / `false`、`get repeat` は `off` / `one` / `all` を返す。音量とミュートは vcat のみに適用される。
+
+ほかに `get` で指定できる項目は `file`、`state`、`position`・`duration`（秒）、`frame`・`index`（1始まり）、`count`、`resolution`、`decoder`、`audio`、`cache-bytes`、`cache-hits`、`refills`、`gpu-bytes`、`gpu-budget`、`error`。
 
 シーク後などでコマ番号が未確定なら `status` は `frame=?` を返す。`get frame` は標準エラーに理由を出して失敗するため、スクリプトでは[終了コード](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_automatic_variables#lastexitcode)を確認する。
 

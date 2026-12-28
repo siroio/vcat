@@ -157,7 +157,7 @@ fn create(sid: &str) -> io::Result<File> {
     }
 }
 
-fn connect() -> io::Result<File> {
+fn connect() -> io::Result<Option<File>> {
     let sid = user_sid()?;
     let path = name(&sid)?;
     let mut options = OpenOptions::new();
@@ -166,6 +166,8 @@ fn connect() -> io::Result<File> {
         .write(true)
         .security_qos_flags(SECURITY_IDENTIFICATION);
     let pipe = match options.open(&path) {
+        // Only absence at first contact permits launching a new player.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
             if unsafe { WaitNamedPipeW(wide(&path).as_ptr(), 1500) } == 0 {
                 return Err(io::Error::last_os_error());
@@ -198,7 +200,7 @@ fn connect() -> io::Result<File> {
     if owner != sid {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    Ok(pipe)
+    Ok(Some(pipe))
 }
 
 fn write_message(pipe: &mut File, text: &str) -> io::Result<()> {
@@ -223,12 +225,19 @@ fn read_message(pipe: &mut File) -> io::Result<String> {
 
 /// Send a command to the player's per-user pipe. Return only the handler's payload.
 pub fn send(cmd: &Command) -> Result<String, String> {
+    try_send(cmd)?.ok_or_else(|| "cannot connect to vcat: player is not running".into())
+}
+
+/// Return None only when the selected player's pipe is absent. A rejected command is an error.
+pub fn try_send(cmd: &Command) -> Result<Option<String>, String> {
     let request = cmd.request()?;
-    let mut pipe = connect().map_err(|e| format!("cannot connect to vcat: {e}"))?;
+    let Some(mut pipe) = connect().map_err(|e| format!("cannot connect to vcat: {e}"))? else {
+        return Ok(None);
+    };
     write_message(&mut pipe, &request).map_err(|e| e.to_string())?;
     let response = read_message(&mut pipe).map_err(|e| e.to_string())?;
     match response.split_at_checked(1) {
-        Some(("+", value)) => Ok(value.into()),
+        Some(("+", value)) => Ok(Some(value.into())),
         Some(("-", msg)) => Err(msg.into()),
         _ => Err("invalid vcat response".into()),
     }
@@ -311,6 +320,7 @@ mod tests {
                 assert_eq!(send(&Command::Status).unwrap(), "default");
             }
             Ok("named") => {
+                assert_eq!(try_send(&Command::Status), Ok(None));
                 assert!(send(&Command::Status).is_err());
                 serve(|_| Ok("named".into())).unwrap();
                 for other in ["Review_1-test", "other", &"x".repeat(40)] {
@@ -326,6 +336,7 @@ mod tests {
                 assert_eq!(send(&Command::Status).unwrap(), "other");
             }
             Ok("invalid") => {
+                assert!(try_send(&Command::Status).is_err());
                 assert!(
                     send(&Command::Status)
                         .unwrap_err()
@@ -356,13 +367,32 @@ mod tests {
                 send(&Command::Plugin("review-2".into())).unwrap(),
                 "review-2"
             );
+            for text in [
+                "volume 50",
+                "volume-up",
+                "volume-down",
+                "mute",
+                "repeat off",
+                "repeat one",
+                "repeat all",
+            ] {
+                let cmd = crate::parse_command(text).unwrap();
+                assert_eq!(send(&cmd).unwrap(), text);
+            }
             return;
         }
         serve(|cmd| match cmd {
             Command::Get(name) if name == "frame" => Ok("42".into()),
+            Command::Open(p) if p.ends_with("missing.mkv") => Err("file not found".into()),
             Command::Open(p) => Ok(p.to_string_lossy().into_owned()),
             Command::Seek(t) => Ok(t.to_string()),
             Command::Plugin(name) => Ok(name),
+            Command::Play => Ok(String::new()),
+            Command::Volume(n) => Ok(format!("volume {n}")),
+            Command::VolumeUp => Ok("volume-up".into()),
+            Command::VolumeDown => Ok("volume-down".into()),
+            Command::Mute => Ok("mute".into()),
+            Command::Repeat(mode) => Ok(format!("repeat {mode}")),
             _ => Err("unsupported".into()),
         })
         .unwrap();
@@ -370,6 +400,13 @@ mod tests {
         assert_eq!(send(&Command::Get("frame".into())).unwrap(), "42");
         assert_eq!(send(&Command::Seek(1_020_003)).unwrap(), "1020003");
         assert_eq!(send(&Command::Pause).unwrap_err(), "unsupported");
+        assert_eq!(try_send(&Command::Pause).unwrap_err(), "unsupported");
+        assert_eq!(
+            try_send(&Command::Open("missing.mkv".into())).unwrap_err(),
+            "file not found"
+        );
+        assert_eq!(try_send(&Command::Play), Ok(Some(String::new())));
+        assert!(try_send(&Command::Volume(101)).is_err());
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .env("VCAT_PIPE_TEST_PID", std::process::id().to_string())
             .current_dir(std::env::temp_dir())
