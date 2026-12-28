@@ -15,6 +15,7 @@ use windows::{
     core::{Error, Interface, Result},
 };
 
+mod preview;
 mod readback;
 pub(crate) use readback::Readback;
 
@@ -134,6 +135,20 @@ struct Surface {
 }
 
 impl Surface {
+    fn update_rgb(&self, context: &ID3D11DeviceContext, bytes: &[u8]) {
+        assert_eq!(bytes.len(), (self.width * self.height * 4) as usize);
+        unsafe {
+            context.UpdateSubresource(
+                &self.texture,
+                0,
+                None,
+                bytes.as_ptr().cast(),
+                self.width * 4,
+                0,
+            );
+        }
+    }
+
     fn bytes(&self) -> usize {
         let (w, h) = (self.width as usize, self.height as usize);
         let (pitch, rows) = match self.format {
@@ -331,6 +346,7 @@ pub(crate) struct Gpu {
     hdr: ID3D11PixelShader,
     pub tone_mapping: bool,
     pub view: View,
+    preview: Option<preview::Preview>,
     sampler: ID3D11SamplerState,
     constants: ID3D11Buffer,
     spare: Rc<Cell<Option<Surface>>>,
@@ -382,6 +398,7 @@ impl Gpu {
             hdr,
             tone_mapping: true,
             view: View::FULL,
+            preview: None,
             sampler,
             constants,
             spare: Rc::default(),
@@ -501,6 +518,13 @@ impl Gpu {
     }
 
     fn upload_rgb(&self, bytes: &[u8], w: u32, h: u32, format: DXGI_FORMAT) -> Result<Picture> {
+        Self::validate_rgb(bytes, w, h)?;
+        let frame = self.acquire(w, h, format, w, h)?;
+        frame.0.surface.update_rgb(&self.context, bytes);
+        Ok(frame)
+    }
+
+    fn validate_rgb(bytes: &[u8], w: u32, h: u32) -> Result<()> {
         if w == 0
             || h == 0
             || w.max(h) > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
@@ -511,18 +535,7 @@ impl Gpu {
                 "Expected tightly packed 32-bit RGB pixels",
             ));
         }
-        let frame = self.acquire(w, h, format, w, h)?;
-        unsafe {
-            self.context.UpdateSubresource(
-                &frame.0.surface.texture,
-                0,
-                None,
-                bytes.as_ptr().cast(),
-                w * 4,
-                0,
-            );
-        }
-        Ok(frame)
+        Ok(())
     }
 
     pub fn draw(
@@ -545,6 +558,9 @@ impl Gpu {
             self.view,
             !native_hdr && self.tone_mapping,
         );
+        if !native_hdr && let Some(preview) = &self.preview {
+            preview.draw(self, target, w, h);
+        }
     }
 
     fn draw_frame(
@@ -566,14 +582,27 @@ impl Gpu {
         };
         unsafe {
             ctx.UpdateSubresource(&self.constants, 0, None, params.as_ptr().cast(), 0, 0);
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+        }
+        self.draw_surface(target, &frame.surface, bounds, pixel);
+    }
+
+    fn draw_surface(
+        &self,
+        target: &ID3D11RenderTargetView,
+        surface: &Surface,
+        bounds: D3D11_VIEWPORT,
+        pixel: &ID3D11PixelShader,
+    ) {
+        let ctx = &self.context;
+        unsafe {
             ctx.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
             ctx.RSSetViewports(Some(&[bounds]));
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.VSSetShader(&self.vertex, None);
             ctx.PSSetShader(pixel, None);
-            ctx.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            ctx.PSSetShaderResources(0, Some(&frame.surface.views));
+            ctx.PSSetShaderResources(0, Some(&surface.views));
             ctx.Draw(3, 0);
             ctx.PSSetShaderResources(0, Some(&[None, None]));
             ctx.OMSetRenderTargets(None, None);

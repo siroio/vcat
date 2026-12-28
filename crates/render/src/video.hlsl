@@ -48,6 +48,20 @@ float4 pixel(Vertex v) : SV_TARGET {
     return float4(sampleVideo(v), 1);
 }
 
+// Only the thumbnail uses this shader. Keep the 1 px amber outline and
+// 2 px matte crisp regardless of the thumbnail's scale or aspect ratio.
+float4 preview(Vertex v) : SV_TARGET {
+    float2 stepUV = fwidth(v.uv);
+    float2 edge = min(v.uv, 1 - v.uv);
+    if (any(edge < stepUV))
+        return float4(1, 171.0 / 255.0, 85.0 / 255.0, 1);
+    float2 border = 3 * stepUV;
+    if (any(edge < border))
+        return float4(0, 0, 0, 1);
+    float2 uv = (v.uv - border) / (1 - 2 * border);
+    return float4(source.SampleLevel(bilinear, uv, 0).rgb, 1);
+}
+
 // BT.2100 PQ (SMPTE ST 2084). Absolute luminance is in cd/m^2.
 static const float m1 = 2610.0 / 16384.0;
 static const float m2 = 2523.0 / 32.0;

@@ -64,13 +64,19 @@ fn paused_redraw_and_source_png_preserve_display_and_pixels() -> Result<(), Stri
     p.set_view(2.0, -1.0, 1.0)?;
     assert!(p.set_view(f32::NAN, 0.0, 0.0).is_err());
     assert!(p.set_view(1.0, 0.0, f32::INFINITY).is_err());
+    assert_eq!(count(&p), before + 1);
+    p.set_preview(&[255; 4], 1, 1, 0.5)?;
+    assert_eq!(count(&p), before + 2);
     p.save_png(&path)?;
     let collision = p.save_png(&path);
     let bytes = std::fs::read(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     assert!(collision.is_err());
     assert_eq!(p.gpu.view, View::new(2.0, -1.0, 1.0));
-    assert_eq!(count(&p), before + 1);
+    assert_eq!(count(&p), before + 2);
+    p.clear_preview()?;
+    p.clear_preview()?;
+    assert_eq!(count(&p), before + 3);
     let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
         .read_info()
         .unwrap();
