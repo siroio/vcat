@@ -3,10 +3,11 @@
 autoplay = true
 auto_next = true
 repeat = "off"          # off / one / all
-resume = true           # 前回の位置から再開
+resume = true           # 前回位置と必要な範囲のコマ索引を保存して再利用
 speed = 1.0             # 0.25..4.00
 
 [audio]
+layout = "stereo"       # stereo / 5.1 / 7.1 / native（出力先に合わせる）
 device = "default"      # Windows 既定の出力。vcat ctl get audio-devices で ID を確認
 volume = 100            # 0..100
 muted = false
@@ -16,7 +17,7 @@ delay_ms = 0            # 正の値で音声を遅らせる
 [subtitle]
 track = "auto"          # auto / off / 1始まりの番号
 delay_ms = 0            # 正の値で字幕を遅らせる
-size = 24               # 12..64
+size = 24               # 下欄の文字サイズ 12..64。ASS・画像字幕は映像内に合成
 
 [video]
 hwdec = "auto"          # auto / no
@@ -57,6 +58,28 @@ f8 = "snapshot"
 esc = "quit"
 # b = "plugin mark"
 # j = "plugin jump"
+# "ctrl+j" = "plugin diffnext -2"
+# "ctrl+o" = "open-file"
+# "f4" = "toggle-review"
+
+[mouse]
+left = "toggle"
+right = "toggle-review"
+wheel-up = "volume-up"
+wheel-down = "volume-down"
+"ctrl+wheel-up" = "zoom in"
+"ctrl+wheel-down" = "zoom out"
+"ctrl+left" = "drag-pan"
+"shift+left" = "drag-split"
+# middle = "fullscreen"
+# back = "prev"
+# forward = "next"
 
 [plugins]
-enabled = []            # plugins/review.lua を置いたら ["review"] に変更
+enabled = []            # 例 ["review", "compare"]。同じ場所の plugins/ に .lua を置く
+
+# 名前を付けて保存すると以下の節が作成される。標準設定の名前は default。
+# [profile]
+# active = "編集"
+# [profiles."編集".playback]
+# autoplay = false

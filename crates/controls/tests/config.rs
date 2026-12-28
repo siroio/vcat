@@ -97,15 +97,15 @@ fn plugins_are_opt_in_and_share_the_control_parser() {
 }
 
 #[test]
-fn plugin_names_reject_duplicates_paths_and_extra_arguments() {
-    for value in ["42", "['a', 42]", "['a','a']", "['a','A']"] {
+fn plugin_names_reject_duplicates_and_paths_while_calls_accept_text() {
+    for value in ["42", "['a', 42]", "['a','a']", "['a','A']", "['a b']"] {
         assert!(
             format!("plugins.enabled={value}")
                 .parse::<Config>()
                 .is_err()
         );
     }
-    for name in ["", "a b", "動画", "a.lua", "../a", r"folder\a", "a:b"] {
+    for name in ["", "動画", "a.lua", "../a", r"folder\a", "a:b"] {
         assert!(
             format!("plugins.enabled=['{name}']")
                 .parse::<Config>()
@@ -120,6 +120,21 @@ fn plugin_names_reject_duplicates_paths_and_extra_arguments() {
         assert!(parse_cli(["ctl", "plugin", name].into_iter().map(Into::into)).is_err());
     }
     assert!(parse_command("plugin").is_err());
+    assert!(parse_command("plugin a bad\ntext").is_err());
+    assert!(parse_command(&format!("plugin a {}", "x".repeat(4096))).is_err());
+    let expected = Command::Plugin("a b 参照".to_string());
+    assert_eq!(parse_command("plugin a b 参照").unwrap(), expected);
+    let cfg = "keybinds.r='plugin a b 参照'".parse::<Config>().unwrap();
+    assert_eq!(cfg.binding("r"), Some(expected.clone()));
+    assert_eq!(
+        parse_cli(
+            ["ctl", "plugin", "a", "b", "参照"]
+                .into_iter()
+                .map(Into::into)
+        )
+        .unwrap(),
+        Cli::Ctl(expected)
+    );
 }
 
 #[test]
