@@ -82,7 +82,7 @@ fn user_sid() -> io::Result<String> {
     }
 }
 
-fn name(sid: &str) -> String {
+fn name(sid: &str) -> io::Result<String> {
     let name = format!(r"\\.\pipe\vcat-{sid}");
     #[cfg(test)]
     let name = {
@@ -90,11 +90,35 @@ fn name(sid: &str) -> String {
             std::env::var("VCAT_PIPE_TEST_PID").unwrap_or_else(|_| std::process::id().to_string());
         format!("{name}-test-{pid}")
     };
-    name
+    let Some(value) = std::env::var_os("VCAT_INSTANCE") else {
+        return Ok(name);
+    };
+    let instance = value
+        .to_str()
+        .filter(|s| (1..=40).contains(&s.len()))
+        .filter(|s| {
+            s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "VCAT_INSTANCE must be 1-40 ASCII letters, digits, '_' or '-'",
+            )
+        })?;
+    // Windows pipe names ignore case. Escape uppercase letters with a reserved character.
+    let mut path = format!("{name}-instance-");
+    for c in instance.chars() {
+        if c.is_ascii_uppercase() {
+            path.push('.');
+        }
+        path.push(c);
+    }
+    Ok(path)
 }
 
 fn create(sid: &str) -> io::Result<File> {
-    let pipe_name = wide(&name(sid));
+    let pipe_name = wide(&name(sid)?);
     // Grant access only to this SID, including for elevated players, and reject network clients.
     let sddl = CString::new(format!("O:{sid}D:P(A;;GA;;;{sid})")).unwrap();
     unsafe {
@@ -135,7 +159,7 @@ fn create(sid: &str) -> io::Result<File> {
 
 fn connect() -> io::Result<File> {
     let sid = user_sid()?;
-    let path = name(&sid);
+    let path = name(&sid)?;
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -250,6 +274,72 @@ pub fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_pipes_isolate_instances_and_reject_invalid_names() {
+        // All child processes share a test-only prefix. Only VCAT_INSTANCE selects the player.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.arg("named_pipes_isolate_instances_and_reject_invalid_names");
+        let run = |child: &mut std::process::Command| {
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        };
+        match std::env::var("VCAT_TEST_ROLE").as_deref() {
+            Err(_) => {
+                child.env(
+                    "VCAT_PIPE_TEST_PID",
+                    format!("instances-{}", std::process::id()),
+                );
+                run(child
+                    .env("VCAT_TEST_ROLE", "default")
+                    .env_remove("VCAT_INSTANCE"));
+            }
+            Ok("default") => {
+                serve(|_| Ok("default".into())).unwrap();
+                run(child
+                    .env("VCAT_TEST_ROLE", "named")
+                    .env("VCAT_INSTANCE", "review_1-test"));
+                for bad in ["", "bad/name", "a b", "動画", &"x".repeat(41)] {
+                    run(child
+                        .env("VCAT_TEST_ROLE", "invalid")
+                        .env("VCAT_INSTANCE", bad));
+                }
+                assert_eq!(send(&Command::Status).unwrap(), "default");
+            }
+            Ok("named") => {
+                assert!(send(&Command::Status).is_err());
+                serve(|_| Ok("named".into())).unwrap();
+                for other in ["Review_1-test", "other", &"x".repeat(40)] {
+                    run(child
+                        .env("VCAT_TEST_ROLE", "other")
+                        .env("VCAT_INSTANCE", other));
+                }
+                assert_eq!(send(&Command::Status).unwrap(), "named");
+            }
+            Ok("other") => {
+                assert!(send(&Command::Status).is_err());
+                serve(|_| Ok("other".into())).unwrap();
+                assert_eq!(send(&Command::Status).unwrap(), "other");
+            }
+            Ok("invalid") => {
+                assert!(
+                    send(&Command::Status)
+                        .unwrap_err()
+                        .contains("VCAT_INSTANCE")
+                );
+                assert!(
+                    serve(|_| unreachable!())
+                        .unwrap_err()
+                        .contains("VCAT_INSTANCE")
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
 
     #[test]
     fn pipe_is_exclusive_and_preserves_values_and_errors() {
