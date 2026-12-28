@@ -42,6 +42,48 @@ fn hidden_parent() -> Result<VideoWindow, String> {
 }
 
 #[test]
+fn pin_retains_exactly_one_cached_picture_until_replaced_or_cleared() -> Result<(), String> {
+    let parent = hidden_parent()?;
+    let mut p = unsafe { Presenter::new(parent.0.0 as isize)? };
+    assert!(p.pin_reference().is_err());
+    assert!(p.set_comparison(Some(0.5)).is_err());
+    p.set_comparison(None)?;
+    p.clear_reference()?;
+    p.resize(0, 0, 320, 180)?;
+    let first = p.upload_bgra(&[20; 4], 1, 1)?;
+    let weak = Rc::downgrade(&first.0);
+    p.show(&first)?;
+    let count = |p: &Presenter| unsafe { p.swap.GetLastPresentCount() }.unwrap();
+    let before = count(&p);
+    assert_eq!(p.pin_reference()?, first.bytes());
+    assert_eq!(count(&p), before + 1);
+    assert_eq!(weak.strong_count(), 2);
+    assert_eq!(p.gpu.reference.as_ref().unwrap().split, Some(0.5));
+    let second = p.upload_bgra(&[40; 8], 2, 1)?;
+    p.show(&second)?;
+    drop(first);
+    p.set_comparison(None)?;
+    assert_eq!(weak.strong_count(), 1);
+    assert_eq!(count(&p), before + 3);
+    p.set_comparison(Some(0.75))?;
+    p.set_comparison(Some(0.75))?;
+    for invalid in [f32::NAN, f32::INFINITY, -0.01, 1.01] {
+        assert!(p.set_comparison(Some(invalid)).is_err());
+    }
+    assert_eq!(count(&p), before + 4);
+    assert_eq!(p.gpu.reference.as_ref().unwrap().split, Some(0.75));
+    assert_eq!(p.pin_reference()?, second.bytes());
+    assert_eq!(p.gpu.reference.as_ref().unwrap().split, Some(0.5));
+    assert_eq!(weak.strong_count(), 0);
+    assert_eq!(Rc::strong_count(&second.0), 2);
+    p.clear_reference()?;
+    p.clear_reference()?;
+    assert_eq!(Rc::strong_count(&second.0), 1);
+    assert_eq!(count(&p), before + 6);
+    Ok(())
+}
+
+#[test]
 fn paused_redraw_and_source_png_preserve_display_and_pixels() -> Result<(), String> {
     let parent = hidden_parent()?;
     let mut p = unsafe { Presenter::new(parent.0.0 as isize)? };
@@ -49,6 +91,10 @@ fn paused_redraw_and_source_png_preserve_display_and_pixels() -> Result<(), Stri
     assert!(p.save_png(&path).is_err());
     assert!(!path.exists());
     p.resize(0, 0, 240, 100)?;
+    let pinned = p.upload_bgra(&[255; 4], 1, 1)?;
+    p.show(&pinned)?;
+    p.pin_reference()?;
+    drop(pinned);
     // Odd stride, wider than the PNG stream buffer and the display.
     let (w, h) = (4093u32, 7);
     let bgra: Vec<_> = (0..w * h)

@@ -48,13 +48,17 @@ float4 pixel(Vertex v) : SV_TARGET {
     return float4(sampleVideo(v), 1);
 }
 
+float4 divider() : SV_TARGET {
+    return float4(1, 171.0 / 255.0, 85.0 / 255.0, 1);
+}
+
 // Only the thumbnail uses this shader. Keep the 1 px amber outline and
 // 2 px matte crisp regardless of the thumbnail's scale or aspect ratio.
 float4 preview(Vertex v) : SV_TARGET {
     float2 stepUV = fwidth(v.uv);
     float2 edge = min(v.uv, 1 - v.uv);
     if (any(edge < stepUV))
-        return float4(1, 171.0 / 255.0, 85.0 / 255.0, 1);
+        return divider();
     float2 border = 3 * stepUV;
     if (any(edge < border))
         return float4(0, 0, 0, 1);

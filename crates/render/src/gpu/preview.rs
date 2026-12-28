@@ -52,9 +52,7 @@ impl Preview {
         let mut bounds = viewport(
             (w - inset).min(224),
             (h - inset).min(126),
-            self.surface.width,
-            self.surface.height,
-            1.0,
+            self.surface.width as f32 / self.surface.height as f32,
         );
         bounds.Width += (2 * BORDER) as f32;
         bounds.Height += (2 * BORDER) as f32;
