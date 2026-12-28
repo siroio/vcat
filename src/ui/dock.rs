@@ -168,6 +168,19 @@ fn icon_button(id: impl Into<gpui::ElementId>, tip: &'static str, icon: Icon) ->
         .child(icon.draw(14., SUBTLE))
         .tooltip(tooltip(tip))
 }
+fn review_button(
+    cx: &Context<View>,
+    id: &'static str,
+    title: &'static str,
+    action: Review,
+) -> Stateful<Div> {
+    key(id, title)
+        .tooltip(tooltip(title))
+        .on_click(cx.listener(move |v, _, w, cx| {
+            v.focus.focus(w, cx);
+            v.review(action.clone())
+        }))
+}
 fn time_text(t: Option<i64>) -> String {
     t.map_or_else(
         || "--:--.---".into(),
@@ -260,7 +273,7 @@ impl View {
                 panel.reveal(Section::Frames);
                 &panel.frame
             };
-            edit.update(cx, |input, cx| input.focus(window, cx));
+            edit.update(cx, |input, cx| input.focus_for_edit(window, cx));
             self.focus_field = None;
         }
         let mut tabs = row()
@@ -378,7 +391,7 @@ impl View {
                 .w_full(),
             );
         }
-        queue.when(h > 214., |s| {
+        queue.when(h > 214. && list.len() > 1, |s| {
             s.child(
                 row()
                     .w_full()
@@ -419,8 +432,9 @@ impl View {
             .file_name()?
             .to_string_lossy()
             .into_owned();
-        let ink = if active { ACCENT } else { MUTED };
+        let title = gpui::SharedString::from(title);
         let mut item = row()
+            .group("playlist-row")
             .w_full()
             .h(px(42.))
             .pr(px(7.))
@@ -433,15 +447,12 @@ impl View {
                     .h_full()
                     .min_w_0()
                     .justify_start()
+                    .pl(px(15.))
                     .pr(px(5.))
-                    .child(
-                        number(11.)
-                            .flex_none()
-                            .w(px(39.))
-                            .text_center()
-                            .text_color(rgb(ink))
-                            .child(format!("{n:02}")),
-                    )
+                    .aria_label(title.clone())
+                    .when(title.chars().count() > 14, |s| {
+                        s.tooltip(tooltip(title.clone()))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -455,7 +466,7 @@ impl View {
                         v.review(Review::Select(n))
                     })),
             );
-        if panel.matches.is_none() {
+        if panel.matches.is_none() && list.len() > 1 {
             for (can, id, label, icon, to) in [
                 (index > 0, "up-item", "前に移動", Icon::Up, n - 1),
                 (n < list.len(), "down-item", "後ろに移動", Icon::Down, n + 1),
@@ -463,6 +474,8 @@ impl View {
                 item = if can {
                     item.child(
                         icon_button((id, index), label, icon)
+                            .invisible()
+                            .group_hover("playlist-row", |s| s.visible())
                             .on_click(cx.listener(move |v, _, _, _| v.review(Review::Move(n, to)))),
                     )
                 } else {
@@ -475,6 +488,8 @@ impl View {
         } else {
             item.child(
                 icon_button(("remove", index), "リストから外す", Icon::Close)
+                    .invisible()
+                    .group_hover("playlist-row", |s| s.visible())
                     .on_click(cx.listener(move |v, _, _, _| v.review(Review::Remove(n)))),
             )
         })
@@ -582,12 +597,6 @@ impl View {
 
     fn frame_controls(&self, panel: &Panel, cx: &Context<Self>) -> Div {
         let info = &self.state.review;
-        let key_cmd = |id: &'static str, title: &'static str, cmd: Review| {
-            key(id, title).on_click(cx.listener(move |v, _, win, cx| {
-                v.focus.focus(win, cx);
-                v.review(cmd.clone())
-            }))
-        };
 
         group()
             .child(
@@ -633,13 +642,13 @@ impl View {
                 row()
                     .gap(px(6.))
                     .child(
-                        key_cmd("png", "元解像度で保存  F8", Review::SaveFrame(None))
+                        review_button(cx, "png", "元解像度で保存  F8", Review::SaveFrame(None))
                             .flex_1()
                             .child(Icon::Camera.draw(16., ACCENT))
                             .child("PNG 保存"),
                     )
                     .child(
-                        key_cmd("copy", "画像コピー  Ctrl+C", Review::CopyFrame)
+                        review_button(cx, "copy", "画像コピー  Ctrl+C", Review::CopyFrame)
                             .flex_1()
                             .child(Icon::Copy.draw(15., SUBTLE))
                             .child("コピー"),
@@ -711,12 +720,6 @@ impl View {
     fn compare_controls(&self, cx: &Context<Self>) -> Div {
         let state = &self.state;
         let info = &state.review;
-        let key_cmd = |id: &'static str, title: &'static str, cmd: Review| {
-            key(id, title).on_click(cx.listener(move |v, _, win, cx| {
-                v.focus.focus(win, cx);
-                v.review(cmd.clone())
-            }))
-        };
 
         let mut compare = group().child(
             row()
@@ -731,7 +734,7 @@ impl View {
                     )
                 })
                 .child(
-                    key_cmd("pin", "現在のコマを基準にする  R", Review::Pin).child(
+                    review_button(cx, "pin", "現在のコマを基準にする  R", Review::Pin).child(
                         if info.reference.is_some() {
                             "再固定"
                         } else {
@@ -760,7 +763,7 @@ impl View {
                     Review::Compare(n)
                 };
                 modes = modes.child(
-                    key_cmd(title, title, cmd)
+                    review_button(cx, title, title, cmd)
                         .flex_1()
                         .when(active, |b| {
                             b.bg(rgb(SELECTED))
@@ -787,19 +790,21 @@ impl View {
     fn marker_controls(&self, panel: &Panel, cx: &Context<Self>) -> Div {
         let info = &self.state.review;
         let mut marks = group()
-            .child(
-                row()
-                    .gap(px(7.))
-                    .child(label("移動").flex_1())
-                    .child(
-                        icon_button("mark-prev", "前のマーカー", Icon::StepBack)
-                            .on_click(cx.listener(|v, _, _, _| v.review(Review::PrevMark))),
-                    )
-                    .child(
-                        icon_button("mark-next", "次のマーカー", Icon::StepForward)
-                            .on_click(cx.listener(|v, _, _, _| v.review(Review::NextMark))),
-                    ),
-            )
+            .when(!info.markers.is_empty(), |s| {
+                s.child(
+                    row()
+                        .gap(px(7.))
+                        .child(label("移動").flex_1())
+                        .child(
+                            icon_button("mark-prev", "前のマーカー", Icon::StepBack)
+                                .on_click(cx.listener(|v, _, _, _| v.review(Review::PrevMark))),
+                        )
+                        .child(
+                            icon_button("mark-next", "次のマーカー", Icon::StepForward)
+                                .on_click(cx.listener(|v, _, _, _| v.review(Review::NextMark))),
+                        ),
+                )
+            })
             .child(
                 row()
                     .gap(px(7.))
@@ -821,6 +826,7 @@ impl View {
             };
             marks = marks.child(
                 row()
+                    .group("marker-row")
                     .gap(px(3.))
                     .child(
                         button(("mark", i), "記録したコマへ移動")
@@ -838,9 +844,12 @@ impl View {
                             .on_click(cx.listener(move |v, _, _, _| v.review(Review::GoMark(n)))),
                     )
                     .child(
-                        icon_button(("delete-mark", i), "マーカーを削除", Icon::Close).on_click(
-                            cx.listener(move |v, _, _, _| v.review(Review::DeleteMark(n))),
-                        ),
+                        icon_button(("delete-mark", i), "マーカーを削除", Icon::Close)
+                            .invisible()
+                            .group_hover("marker-row", |s| s.visible())
+                            .on_click(
+                                cx.listener(move |v, _, _, _| v.review(Review::DeleteMark(n))),
+                            ),
                     ),
             );
         }

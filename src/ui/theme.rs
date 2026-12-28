@@ -183,10 +183,13 @@ pub(super) fn window_buttons(window: &Window) -> Div {
     controls
 }
 
-struct Tip(&'static str);
+struct Tip(gpui::SharedString);
 
-pub(super) fn tooltip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView {
-    move |_, cx| cx.new(|_| Tip(text)).into()
+pub(super) fn tooltip(
+    text: impl Into<gpui::SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Tip(text.clone())).into()
 }
 
 impl Render for Tip {
@@ -203,6 +206,7 @@ impl Render for Tip {
             .text_color(rgb(TEXT))
             .px(px(10.))
             .py(px(5.))
-            .child(self.0)
+            .max_w(px(460.))
+            .child(self.0.clone())
     }
 }

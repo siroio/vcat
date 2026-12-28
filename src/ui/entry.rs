@@ -166,8 +166,9 @@ impl Entry {
         cx.notify();
     }
 
-    pub(super) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_for_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
+        self.select_all(window, cx);
     }
 
     fn select(&mut self, pos: usize, extend: bool, window: &Window, cx: &mut Context<Self>) {
@@ -193,7 +194,7 @@ impl Entry {
     }
 
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus(window, cx);
+        self.focus.focus(window, cx);
         window.request_virtual_keyboard();
         cx.stop_propagation();
         self.dragging = event.click_count == 1;

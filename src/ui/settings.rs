@@ -28,6 +28,8 @@ pub(super) struct Settings {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
+    Speed,
+    VideoInfo,
     Output,
     Audio,
     Subtitle,
@@ -169,7 +171,8 @@ impl Settings {
         self.owner.read(cx).player.command(cmd);
     }
 
-    fn select(&self, page: usize, cx: &mut Context<Self>) {
+    fn select(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.expanded = None;
         self.owner.update(cx, |v, cx| {
             v.page = Some(page);
             cx.notify();
@@ -183,6 +186,7 @@ impl Settings {
         let page = self.owner.read(cx).page.unwrap_or(0);
         let count = PAGES.len();
         match event.keystroke.key.as_str() {
+            "esc" | "escape" if self.expanded.take().is_some() => cx.notify(),
             "f2" | "esc" | "escape" => window.remove_window(),
             "f1" => self.select(KEYS, cx),
             "," | "comma" if event.keystroke.modifiers.control => window.remove_window(),
@@ -320,6 +324,28 @@ fn stepper(
     up: Command,
     cx: &Context<Settings>,
 ) -> AnyElement {
+    let font = if value.len() > 12 { 11. } else { 14. };
+    stepper_with_value(
+        title,
+        number(font)
+            .min_w(px(105.))
+            .px(px(5.))
+            .text_color(rgb(TEXT))
+            .text_center()
+            .child(value),
+        down,
+        up,
+        cx,
+    )
+}
+
+fn stepper_with_value(
+    title: &'static str,
+    value: impl IntoElement,
+    down: Command,
+    up: Command,
+    cx: &Context<Settings>,
+) -> AnyElement {
     let key = |id: usize, icon: Icon, command: Command| {
         button_base((title, id), if id == 0 { "減らす" } else { "増やす" })
             .size(px(32.))
@@ -329,7 +355,6 @@ fn stepper(
             .child(icon.draw(17., TEXT))
             .on_click(cx.listener(move |s, _, _, cx| s.command(command.clone(), cx)))
     };
-    let font = if value.len() > 12 { 11. } else { 14. };
     setting(
         title,
         row()
@@ -339,14 +364,7 @@ fn stepper(
             .rounded(px(4.))
             .p(px(1.))
             .child(key(0, Icon::Minus, down))
-            .child(
-                number(font)
-                    .min_w(px(105.))
-                    .px(px(5.))
-                    .text_color(rgb(TEXT))
-                    .text_center()
-                    .child(value),
-            )
+            .child(value)
             .child(key(1, Icon::Plus, up)),
     )
 }
@@ -375,13 +393,19 @@ fn segment(
                 .text_color(rgb(if on { ACCENT } else { SUBTLE }))
                 .hover(move |s| s.bg(rgb(if on { 0x3f5a6f } else { HOVER })))
                 .child(label)
-                .on_click(cx.listener(move |s, _, _, cx| s.command(cmd.clone(), cx))),
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if matches!(cmd, Command::Speed(_)) {
+                        s.expanded = None;
+                        cx.notify();
+                    }
+                    s.command(cmd.clone(), cx)
+                })),
         );
     }
     segment
 }
 
-fn playback(cfg: &Config, cx: &Context<Settings>) -> Vec<AnyElement> {
+fn playback(cfg: &Config, open: bool, cx: &Context<Settings>) -> Vec<AnyElement> {
     let speeds = [
         ("0.5×", 50),
         ("0.75×", 75),
@@ -395,24 +419,37 @@ fn playback(cfg: &Config, cx: &Context<Settings>) -> Vec<AnyElement> {
         ("1 本", Repeat::One),
         ("リスト", Repeat::All),
     ];
-    vec![
-        stepper(
-            "再生速度",
-            format!("{:.2}×", f64::from(cfg.speed) / 100.),
-            Command::SpeedDown,
-            Command::SpeedUp,
-            cx,
-        ),
-        segment(
-            "preset",
-            speeds.map(|(name, n)| (name, cfg.speed == n, Command::Speed(n))),
-            cx,
-        )
-        .w_full()
-        .mt(px(6.))
-        .mb(px(10.))
-        .font_family(MONO)
-        .into_any_element(),
+    let mut items = vec![stepper_with_value(
+        "再生速度",
+        button("speed-choices", "再生速度を選択")
+            .w(px(105.))
+            .h(px(32.))
+            .gap(px(6.))
+            .child(number(14.).child(format!("{:.2}×", f64::from(cfg.speed) / 100.)))
+            .child(if open { Icon::Up } else { Icon::Down }.draw(14., MUTED))
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.expanded = (!open).then_some(Choice::Speed);
+                cx.notify();
+            })),
+        Command::SpeedDown,
+        Command::SpeedUp,
+        cx,
+    )];
+    if open {
+        items.push(
+            segment(
+                "preset",
+                speeds.map(|(name, n)| (name, cfg.speed == n, Command::Speed(n))),
+                cx,
+            )
+            .w_full()
+            .mt(px(6.))
+            .mb(px(10.))
+            .font_family(MONO)
+            .into_any_element(),
+        );
+    }
+    items.extend([
         rule(),
         switch(
             "開いたら再生する",
@@ -443,7 +480,8 @@ fn playback(cfg: &Config, cx: &Context<Settings>) -> Vec<AnyElement> {
             cx,
         ),
         note("オンにすると、動画のパスと再生位置を最大200件までこの PC に記録します。"),
-    ]
+    ]);
+    items
 }
 
 fn info(name: &'static str, value: impl Into<String>) -> Div {
@@ -457,7 +495,7 @@ fn info(name: &'static str, value: impl Into<String>) -> Div {
         .child(number(13.).text_color(rgb(SUBTLE)).child(value.into()))
 }
 
-fn video(owner: &View, cx: &Context<Settings>) -> Vec<AnyElement> {
+fn video(owner: &View, open: bool, cx: &Context<Settings>) -> Vec<AnyElement> {
     let cfg = owner.cfg();
     let state = &owner.state;
     let limit = cfg.frame_limit_mib;
@@ -498,6 +536,24 @@ fn video(owner: &View, cx: &Context<Settings>) -> Vec<AnyElement> {
         note("0 MiB ではコマを戻すたびに再デコードします。"),
     ];
     if state.size.0 > 0 {
+        items.push(rule());
+        items.push(
+            button("video-details", "映像と GPU の情報")
+                .w_full()
+                .h(px(36.))
+                .gap(px(7.))
+                .justify_start()
+                .child(if open { Icon::Down } else { Icon::Right }.draw(15., MUTED))
+                .child("映像情報")
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.expanded = (!open).then_some(Choice::VideoInfo);
+                    cx.notify();
+                }))
+                .into_any_element(),
+        );
+        if !open {
+            return items;
+        }
         let gpu = state.gpu.map_or("—".to_owned(), |m| {
             format!(
                 "{} / {} MiB",
@@ -513,7 +569,7 @@ fn video(owner: &View, cx: &Context<Settings>) -> Vec<AnyElement> {
         };
         items.push(
             div()
-                .mt(px(14.))
+                .mt(px(2.))
                 .w_full()
                 .px(px(14.))
                 .py(px(9.))
@@ -944,8 +1000,8 @@ impl Render for Settings {
         let scroll = self.scroll[page].clone();
         // Build handlers after taking a snapshot of the owner's UI settings.
         let items = match page {
-            0 => playback(cfg, cx),
-            1 => video(owner, cx),
+            0 => playback(cfg, self.expanded == Some(Choice::Speed), cx),
+            1 => video(owner, self.expanded == Some(Choice::VideoInfo), cx),
             2 | 3 => tracks(owner, page == 3, self, cx),
             _ => shortcuts(cfg),
         };
