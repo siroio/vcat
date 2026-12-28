@@ -8,7 +8,7 @@ use gpui::{
     Window, WindowBounds, WindowControlArea, WindowOptions, div, point, prelude::*, px, rgb, size,
 };
 use inputs::Editor;
-use vcat_controls::{Command, Config, Repeat, Track};
+use vcat_controls::{AudioLayout, Command, Config, Repeat, Track};
 use vcat_controls::{Device, InputAction};
 
 const KEYS: usize = 4;
@@ -679,6 +679,53 @@ fn output_choices(
     items
 }
 
+fn output_layout(owner: &View, cx: &Context<Settings>) -> AnyElement {
+    use AudioLayout::*;
+    let mut choices = row()
+        .flex_1()
+        .h(px(23.))
+        .gap(px(1.))
+        .rounded(px(2.))
+        .bg(rgb(INSET));
+    for (label, layout) in [
+        ("ステレオ", Stereo),
+        ("5.1", Surround51),
+        ("7.1", Surround71),
+        ("出力先に合わせる", Native),
+    ] {
+        let active = owner.cfg().audio_layout == layout;
+        let mut tip = if layout == Native {
+            "出力先のチャンネル数とサンプルレートを使用".to_owned()
+        } else {
+            format!("{label} / 48 kHz")
+        };
+        if active && owner.state.audio {
+            let (channels, rate) = owner.state.audio_format;
+            tip.push_str(&format!(
+                "　現在 {channels} ch / {} kHz",
+                rate as f64 / 1000.
+            ));
+        }
+        choices = choices.child(
+            button(layout.name(), label)
+                .role(Role::RadioButton)
+                .aria_toggled(active.into())
+                .flex_grow(1.)
+                .h_full()
+                .px(px(4.))
+                .when(active, |s| s.bg(rgb(SELECTED)).text_color(rgb(ACCENT)))
+                .child(label)
+                .tooltip(tooltip(tip))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if !active {
+                        s.command(Command::AudioLayout(layout), cx);
+                    }
+                })),
+        );
+    }
+    setting("出力形式", choices)
+}
+
 fn tracks(owner: &View, sub: bool, settings: &Settings, cx: &Context<Settings>) -> Vec<AnyElement> {
     let cfg = owner.cfg();
     let state = &owner.state;
@@ -707,14 +754,22 @@ fn tracks(owner: &View, sub: bool, settings: &Settings, cx: &Context<Settings>) 
         )]
     } else {
         vec![
-            stepper(
-                "音量",
-                format!("{} %", cfg.volume),
-                Command::VolumeDown,
-                Command::VolumeUp,
-                cx,
-            ),
-            checkbox("ミュート", cfg.muted, Command::Mute, cx),
+            row()
+                .w_full()
+                .h(px(28.))
+                .child(div().flex_1().child(stepper(
+                    "音量",
+                    format!("{} %", cfg.volume),
+                    Command::VolumeDown,
+                    Command::VolumeUp,
+                    cx,
+                )))
+                .child(
+                    div()
+                        .w(px(92.))
+                        .child(checkbox("ミュート", cfg.muted, Command::Mute, cx)),
+                )
+                .into_any_element(),
         ]
     };
     if !sub && state.audio {
@@ -765,6 +820,7 @@ fn tracks(owner: &View, sub: bool, settings: &Settings, cx: &Context<Settings>) 
     items.push(rule());
     if !sub {
         items.extend(output_choices(settings, cfg.audio_device.as_deref(), cx));
+        items.push(output_layout(owner, cx));
     }
     let (choice, title) = if sub {
         (Choice::Subtitle, "字幕トラック")

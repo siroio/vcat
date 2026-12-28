@@ -38,7 +38,8 @@ impl Player {
         if self.config.native_hdr != next.native_hdr {
             self.execute(Command::NativeHdr(next.native_hdr))?;
         }
-        let output_changed = self.config.audio_device != next.audio_device;
+        let output_changed = self.config.audio_device != next.audio_device
+            || self.config.audio_layout != next.audio_layout;
         let cache_changed = self.config.frame_limit_mib != next.frame_limit_mib;
         let limit = next.frame_limit_mib;
         // Replace the audio stream at most once, including when the speed

@@ -355,6 +355,7 @@ fn exercise_profiles(p: &Session) {
     p.run("volume 23");
     p.run("mute");
     p.run("speed 1.50");
+    p.run("audio-layout native");
     p.run("subtitle-delay 400");
     p.run("cache-limit 0");
     assert!(p.handle.snapshot().dirty);
@@ -377,6 +378,7 @@ fn exercise_profiles(p: &Session) {
     assert_eq!(p.run("get volume"), "100");
     assert_eq!(p.run("get muted"), "false");
     assert_eq!(p.run("get speed"), "1.00");
+    assert_eq!(p.run("get audio-layout"), "stereo");
     assert_eq!(p.run("get subtitle-delay"), "0");
     assert_eq!(p.run("get cache-limit"), "2");
     assert!(p.run("get keybinds").lines().any(|s| s == "n\tnext"));
@@ -390,6 +392,7 @@ fn exercise_profiles(p: &Session) {
     assert_eq!(p.run("get volume"), "23");
     assert_eq!(p.run("get muted"), "true");
     assert_eq!(p.run("get speed"), "1.50");
+    assert_eq!(p.run("get audio-layout"), "native");
     assert_eq!(p.run("get subtitle-delay"), "400");
     assert_eq!(p.run("get cache-limit"), "0");
     assert!(!p.run("get keybinds").lines().any(|s| s.starts_with("n\t")));
