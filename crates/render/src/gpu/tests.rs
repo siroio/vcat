@@ -3,18 +3,34 @@ use super::*;
 // These tests exercise the real shaders, without creating a visible window.
 // Readback is confined to tests. Normal playback never maps a decoder surface.
 fn render(gpu: &Gpu, pic: &Picture, width: u32, height: u32) -> Result<Vec<[u8; 4]>> {
+    render_to(gpu, pic, width, height, false)
+}
+
+fn render_to(
+    gpu: &Gpu,
+    pic: &Picture,
+    width: u32,
+    height: u32,
+    native_hdr: bool,
+) -> Result<Vec<[u8; 4]>> {
     let mut desc = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: BGRA,
+        Format: if native_hdr { RGB10 } else { BGRA },
         SampleDesc: SAMPLE,
         BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
         ..Default::default()
     };
     let output = create(|out| unsafe { gpu.device.CreateTexture2D(&desc, None, Some(out)) })?;
-    gpu.draw(&gpu.target(&output)?, width, height, Some(&pic.0));
+    gpu.draw(
+        &gpu.target(&output)?,
+        width,
+        height,
+        Some(&pic.0),
+        native_hdr,
+    );
 
     desc.BindFlags = 0;
     desc.Usage = D3D11_USAGE_STAGING;
@@ -232,5 +248,43 @@ fn cpu_rgb10_and_gpu_p010_match_after_gamut_compression() -> Result<()> {
     let mut bgra = gpu.upload_bgra(&[109, 121, 128, 0], 1, 1)?;
     bgra.set_hdr_info(16, 9, f32::NAN);
     assert_pixel(&gpu, &bgra, [153, 195, 242, 255])?;
+    Ok(())
+}
+
+#[test]
+fn native_hdr10_preserves_pq_in_rgb10_and_rejects_other_transfers() -> Result<()> {
+    let gpu = Gpu::new()?;
+    // Full-range ten-bit RGB reference values for limited BT.2020 NCL P010.
+    for (yuv, expected) in [
+        ([64, 512, 512], [0, 0, 0]),
+        ([509, 512, 512], [520, 520, 520]),
+        ([723, 512, 512], [770, 770, 770]),
+        ([440, 490, 530], [469, 431, 392]),
+        ([440, 440, 630], [638, 376, 284]),
+        ([940, 512, 512], [1023, 1023, 1023]),
+    ] {
+        let mut pic = p010(&gpu, yuv)?;
+        pic.set_hdr_info(16, 9, 1000.0);
+        assert!(pic.0.is_hdr10());
+        let texel = u32::from_le_bytes(render_to(&gpu, &pic, 1, 1, true)?[0]);
+        let rgb = [texel & 1023, (texel >> 10) & 1023, (texel >> 20) & 1023];
+        assert_eq!(rgb, expected);
+    }
+    let rgb10 = (637_u32 | (376 << 10) | (285 << 20)).to_le_bytes();
+    let mut pic = gpu.upload_rgb10(&rgb10, 1, 1)?;
+    pic.set_hdr_info(16, 9, 1000.0);
+    assert!(pic.0.is_hdr10());
+    let texel = render_to(&gpu, &pic, 1, 1, true)?[0];
+    assert_eq!(
+        u32::from_le_bytes(texel) & 0x3fffffff,
+        u32::from_le_bytes(rgb10)
+    );
+    for (trc, primaries) in [(1, 9), (18, 9), (16, 12), (16, 1), (16, 2)] {
+        pic.set_hdr_info(trc, primaries, 1000.0);
+        assert!(!pic.0.is_hdr10());
+    }
+    let mut bgra = gpu.upload_bgra(&[127; 4], 1, 1)?;
+    bgra.set_hdr_info(16, 9, 1000.0);
+    assert!(!bgra.0.is_hdr10());
     Ok(())
 }

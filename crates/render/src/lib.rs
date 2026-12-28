@@ -4,6 +4,7 @@
 //! decoded surfaces or CPU buffers are retained after an upload returns.
 
 mod gpu;
+mod output;
 mod window;
 
 #[cfg(test)]
@@ -14,6 +15,7 @@ use std::rc::{Rc, Weak};
 
 pub use gpu::Picture;
 use gpu::{Frame, Gpu};
+use output::HdrMonitor;
 use window::VideoWindow;
 use windows::{
     Win32::{
@@ -55,6 +57,8 @@ pub struct Presenter {
     window: VideoWindow,
     rect: (i32, i32, u32, u32),
     last: Weak<Frame>,
+    hdr_monitor: Option<HdrMonitor>,
+    hdr_active: bool,
 }
 
 impl Presenter {
@@ -78,6 +82,8 @@ impl Presenter {
             window,
             rect: (0, 0, 0, 0),
             last: Weak::new(),
+            hdr_monitor: None,
+            hdr_active: false,
         })
     }
 
@@ -104,6 +110,14 @@ impl Presenter {
     /// Drain pending child-window messages, also when playback is paused.
     pub fn pump(&mut self) {
         self.window.pump();
+        // A paused video can be moved to another display without a resize.
+        if self.hdr_monitor.is_some() && self.target.is_some() {
+            let frame = self.last.upgrade();
+            if self.wants_hdr(frame.as_deref()) != self.hdr_active {
+                // The next explicit show/resize also reports device loss.
+                let _ = self.redraw();
+            }
+        }
     }
 
     /// Coordinates are in the parent client area. Zero size hides the child.
@@ -111,31 +125,38 @@ impl Presenter {
         if w.max(h) > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION {
             return Err(format!("Invalid video window size {w}x{h}"));
         }
-        if self.rect == (x, y, w, h) {
+        if self.rect == (x, y, w, h) && self.target.is_some() {
             return Ok(());
         }
         self.window
             .position(x, y, w, h)
             .map_err(|e| format!("SetWindowPos: {e}"))?;
-        if w != 0 && h != 0 && (self.rect.2 != w || self.rect.3 != h) {
+        if self.rect.2 != w || self.rect.3 != h {
             // draw() unbinds the render target; this is its last reference.
             self.target = None;
-            self.rect = (0, 0, 0, 0);
-            self.target = Some(
-                self.resize_buffers(w, h)
-                    .map_err(|e| self.device_error("DXGI resize", e))?,
-            );
         }
         self.rect = (x, y, w, h);
         self.redraw()
     }
 
-    fn resize_buffers(&self, w: u32, h: u32) -> windows::core::Result<ID3D11RenderTargetView> {
+    fn resize_buffers(&mut self, w: u32, h: u32, hdr: bool) -> windows::core::Result<()> {
+        self.target = None;
+        let format = if hdr {
+            DXGI_FORMAT_R10G10B10A2_UNORM
+        } else {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        };
         unsafe {
             self.swap
-                .ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+                .ResizeBuffers(0, w, h, format, DXGI_SWAP_CHAIN_FLAG(0))?;
             let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
-            self.gpu.target(&back)
+            let target = self.gpu.target(&back)?;
+            if hdr || self.hdr_active {
+                output::set_color_space(&self.swap, hdr)?;
+            }
+            self.hdr_active = hdr;
+            self.target = Some(target);
+            Ok(())
         }
     }
 
@@ -184,13 +205,37 @@ impl Presenter {
     }
 
     /// When enabled (default), tone map PQ and HLG onto the SDR swap chain.
-    /// Disabling this bypasses HDR processing. It does not enable HDR output.
+    /// Independent of optional native HDR10 presentation.
     pub fn set_tone_mapping(&mut self, enabled: bool) -> Result<(), String> {
         if self.gpu.tone_mapping == enabled {
             return Ok(());
         }
         self.gpu.tone_mapping = enabled;
         self.redraw()
+    }
+
+    /// Opt into native HDR10 for 10-bit PQ BT.2020 input. The default is off.
+    /// Windows must already have HDR enabled on the current monitor. If native
+    /// presentation is unavailable the SDR tone mapping preference applies.
+    pub fn set_native_hdr(&mut self, enabled: bool) -> Result<(), String> {
+        if self.hdr_monitor.is_some() == enabled {
+            return Ok(());
+        }
+        self.hdr_monitor = enabled.then(HdrMonitor::default);
+        self.redraw()
+    }
+
+    /// True only while the video surface is configured for PQ BT.2020 output.
+    pub fn native_hdr_active(&self) -> bool {
+        self.hdr_active && self.target.is_some()
+    }
+
+    fn wants_hdr(&mut self, frame: Option<&Frame>) -> bool {
+        frame.is_some_and(Frame::is_hdr10)
+            && self
+                .hdr_monitor
+                .as_mut()
+                .is_some_and(|m| m.supports_hdr10(self.window.0))
     }
 
     /// Present a cached frame. Keep it alive for repaint while paused.
@@ -202,17 +247,41 @@ impl Presenter {
         self.redraw()
     }
 
-    fn redraw(&self) -> Result<(), String> {
+    fn redraw(&mut self) -> Result<(), String> {
         let (_, _, w, h) = self.rect;
         if w == 0 || h == 0 {
             return Ok(());
         }
+        let frame = self.last.upgrade();
+        if self.wants_hdr(frame.as_deref()) {
+            if self.present(w, h, frame.as_deref(), true).is_ok() {
+                return Ok(());
+            }
+            // A monitor can report HDR while the swap chain rejects RGB10
+            // or its color space. Retry this same frame in SDR.
+            if let Some(monitor) = &mut self.hdr_monitor {
+                monitor.reject();
+            }
+        }
+        self.present(w, h, frame.as_deref(), false)
+            .map_err(|e| self.device_error("DXGI resize/present", e))
+    }
+
+    fn present(
+        &mut self,
+        w: u32,
+        h: u32,
+        frame: Option<&Frame>,
+        hdr: bool,
+    ) -> windows::core::Result<()> {
+        if self.target.is_none() || self.hdr_active != hdr {
+            self.resize_buffers(w, h, hdr)?;
+        }
         if let Some(target) = &self.target {
-            self.gpu.draw(target, w, h, self.last.upgrade().as_deref());
+            self.gpu.draw(target, w, h, frame, hdr);
             // Playback timing comes from the player clock. Keep no extra
             // refresh interval queued for interactive frame stepping.
-            unsafe { self.swap.Present(0, DXGI_PRESENT(0)).ok() }
-                .map_err(|e| self.device_error("DXGI present", e))?;
+            unsafe { self.swap.Present(0, DXGI_PRESENT(0)).ok() }?;
         }
         Ok(())
     }
