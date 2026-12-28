@@ -78,7 +78,10 @@ impl Drop for Input {
     }
 }
 
-pub struct Decoder(Input);
+pub struct Decoder {
+    input: Input,
+    seek_target: Option<i64>,
+}
 
 impl Decoder {
     /// Open the best video stream. Pass null to force CPU decoding.
@@ -88,34 +91,53 @@ impl Decoder {
     /// this call. The decoder enables multithread protection on its immediate
     /// context and retains its own COM reference when using D3D11VA.
     pub unsafe fn open(path: &Path, device: *mut c_void) -> Result<Self, String> {
-        unsafe { Input::open(path, device, 0) }.map(Self)
+        let input = unsafe { Input::open(path, device, 0) }?;
+        Ok(Self {
+            input,
+            seek_target: None,
+        })
     }
 
     /// Decode one frame in presentation order, including delayed frames at EOF.
     pub fn next_frame(&mut self) -> Result<Option<Frame>, String> {
-        let mut frame = Frame::default();
-        let status = unsafe { vcat_video(self.0.raw, &mut frame) };
-        Ok((check(status, "Decode video")? > 0).then_some(frame))
+        let target = self.seek_target.take().unwrap_or(0);
+        let mut probe = target;
+        let mut rewind = 125_000_i64;
+        loop {
+            let mut frame = Frame::default();
+            let status = unsafe { vcat_video(self.input.raw, &mut frame) };
+            let found = check(status, "Decode video")? > 0;
+            if probe == 0 || (found && frame.pts_us <= target) {
+                return Ok(found.then_some(frame));
+            }
+            // Some MP4 indexes use DTS. After B-frame reordering, the first
+            // presentation time can still be later than a backward seek.
+            probe = (target - rewind).max(0);
+            self.input.seek(probe)?;
+            rewind = rewind.saturating_mul(2);
+        }
     }
 
     /// Seek to a keyframe at or before the target. Decode forward for an exact position.
     pub fn seek(&mut self, time_us: i64) -> Result<(), String> {
-        self.0.seek(time_us)
+        self.input.seek(time_us)?;
+        self.seek_target = Some(time_us.max(0));
+        Ok(())
     }
 
     pub fn duration_us(&self) -> Option<i64> {
-        (self.0.duration_us > 0).then_some(self.0.duration_us)
+        (self.input.duration_us > 0).then_some(self.input.duration_us)
     }
 
     /// Nominal rate for timing estimates. Frame identity comes from decode order and PTS.
     pub fn fps(&self) -> f64 {
-        self.0.fps
+        self.input.fps
     }
 
     /// Before the first frame, reports whether D3D11VA was requested successfully.
     /// After that, reports the actual most recent frame format.
     pub fn hardware(&self) -> bool {
-        unsafe { vcat_hardware(self.0.raw) != 0 }
+        unsafe { vcat_hardware(self.input.raw) != 0 }
     }
 }
 
