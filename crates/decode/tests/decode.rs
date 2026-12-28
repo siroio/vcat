@@ -105,8 +105,45 @@ fn reordered_video_seek_drain_and_frame_lifetime() {
             "mismatch at {index}"
         );
     }
+    // The source already fits within the preview. Compare every pixel to
+    // verify B-frame ordering and fallback to the last frame past EOF.
+    for (target, index) in [(401_000, 11), (1_999_999, 49), (i64::MAX, 49), (-1, 0)] {
+        let (w, h, pixels) = d.thumbnail(target).unwrap();
+        assert_eq!((w, h), (162, 90));
+        assert!(pixels == reference[index].bgra().unwrap(), "{target}");
+    }
     drop(d);
     assert_ne!(reference[0].bgra(), reference[49].bgra());
+}
+
+#[test]
+fn thumbnails_fit_the_display_aspect_and_use_tightly_packed_bgra() {
+    for (name, source, expected) in [
+        ("anamorphic.mkv", "320x240,setsar=4/3", (224, 126)),
+        ("portrait.mkv", "200x400", (63, 126)),
+        ("wide.mkv", "640x240", (224, 84)),
+    ] {
+        let graph = format!("color=red:r=5:d=1:s={source}");
+        let clip = Clip::generate(name, &["-i", &graph, "-c:v", "ffv1"]);
+        let mut d = unsafe { Decoder::open(&clip.0, ptr::null_mut()) }.unwrap();
+        let (w, h, pixels) = d.thumbnail(400_000).unwrap();
+        assert_eq!((w, h), expected, "{name}");
+        assert_eq!(pixels.len(), (w * h * 4) as usize);
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[0] < 5 && p[1] < 5 && p[2] > 245 && p[3] == 255)
+        );
+        assert_eq!(d.next_timestamp().unwrap(), Some(600_000));
+        let original = d.next_frame().unwrap().unwrap();
+        assert!(original.width > w || original.height > h);
+        assert_eq!(
+            original.bgra().unwrap().len(),
+            (original.width * original.height * 4) as usize
+        );
+    }
 }
 
 #[test]
@@ -181,6 +218,8 @@ fn variable_frame_spacing_uses_pts() {
         assert_eq!(d.next_frame().unwrap().unwrap().pts_us, tick * 100_000);
     }
     assert!(d.next_frame().unwrap().is_none());
+    assert!(d.thumbnail(500_000).unwrap() == d.thumbnail(700_000).unwrap());
+    assert_eq!(d.next_timestamp().unwrap(), Some(800_000));
     assert!(AudioDecoder::open(&clip.0, 48_000).is_err());
 }
 
@@ -249,6 +288,15 @@ fn raw_video_without_timestamps_uses_frame_durations() {
         assert!(d.next_frame().unwrap().is_none());
         d.seek(1_000_000).unwrap();
         assert_eq!(d.next_frame().unwrap().unwrap().pts_us, 0);
+        for &expected in &timestamps[1..] {
+            assert_eq!(d.next_timestamp().unwrap(), Some(expected));
+        }
+        assert!(d.next_timestamp().unwrap().is_none());
+        assert_eq!(d.thumbnail(1_000_000).unwrap().2.len(), 160 * 96 * 4);
+        assert_eq!(
+            d.next_timestamp().unwrap(),
+            Some(timestamps[timestamps.partition_point(|&t| t < 1_000_000) + 1])
+        );
     }
 }
 
@@ -486,6 +534,7 @@ fn hardware_surfaces_outlive_decoder() {
     drop(device);
     let first = d.next_frame().unwrap().unwrap();
     assert!(d.hardware());
+    assert!(d.thumbnail(400_000).is_err());
     assert!(first.bgra().is_none());
     for i in 1..75 {
         let f = d.next_frame().unwrap().unwrap();

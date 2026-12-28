@@ -49,6 +49,16 @@ fn decode(trc: &str, metadata: &str, value: &str, device: Option<&ID3D11Device>)
     let raw = device.map_or(ptr::null_mut(), Interface::as_raw);
     let mut decoder = unsafe { Decoder::open(&path, raw) }.unwrap();
     let frame = decoder.next_frame().unwrap().unwrap();
+    if device.is_none() {
+        let (w, h, bgra) = decoder.thumbnail(0).unwrap();
+        assert_eq!((w, h), (224, 126));
+        assert_eq!(bgra.len(), 224 * 126 * 4);
+        assert!(
+            bgra[2] > bgra[1] && bgra[1] > bgra[0] && bgra[3] == 255,
+            "{trc} {:?}",
+            &bgra[..4]
+        );
+    }
     drop(decoder);
     std::fs::remove_file(path).unwrap();
     frame
