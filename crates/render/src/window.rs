@@ -65,6 +65,12 @@ impl VideoWindow {
         }
     }
 
+    pub fn visible(&self) -> bool {
+        unsafe {
+            IsWindowVisible(self.0).as_bool() && !IsIconic(GetAncestor(self.0, GA_ROOT)).as_bool()
+        }
+    }
+
     pub fn pump(&self) {
         unsafe {
             let mut msg = MSG::default();

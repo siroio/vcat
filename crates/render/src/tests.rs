@@ -54,6 +54,36 @@ fn finish_pending(p: &mut Presenter) -> Result<(), String> {
 }
 
 #[test]
+fn consecutive_inspection_frames_each_advance_the_dxgi_flip_count() -> Result<(), String> {
+    let parent = hidden_parent()?;
+    let mut p = unsafe { Presenter::new(parent.0.0 as isize)? };
+    p.resize(0, 0, 1120, 630)?;
+    finish_pending(&mut p)?;
+    let a = p.upload_bgra(&[0, 10, 20, 255], 1, 1)?;
+    let b = p.upload_bgra(&[120, 130, 140, 255], 1, 1)?;
+    p.show(&b)?;
+    finish_pending(&mut p)?;
+    assert!(
+        p.gpu.inspection.is_none(),
+        "no inspection query on initial playback"
+    );
+    let before = p.present_count()?;
+    for step in 1..=48 {
+        let picture = if step % 2 == 1 { &a } else { &b };
+        p.show_ordered(picture)?;
+        assert_eq!(
+            p.present_count()?,
+            before + step,
+            "flip {step} not accepted"
+        );
+    }
+    p.pump()?;
+    assert_eq!(p.present_count()?, before + 48);
+    assert!(p.gpu.inspection.is_some());
+    Ok(())
+}
+
+#[test]
 fn final_paused_frame_reaches_dxgi_after_a_burst() -> Result<(), String> {
     let parent = hidden_parent()?;
     let mut p = unsafe { Presenter::new(parent.0.0 as isize)? };

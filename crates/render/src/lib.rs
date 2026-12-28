@@ -48,6 +48,12 @@ impl MemoryBudget {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Delivery {
+    Latest,
+    Ordered,
+}
+
 /// Keep the presenter, pictures and the child HWND on the playback thread.
 pub struct Presenter {
     // Release all back-buffer references before destroying the HWND.
@@ -132,6 +138,18 @@ impl Presenter {
                 .map_err(|e| self.device_error("DXGI present", e))?;
         }
         Ok(())
+    }
+
+    /// Submit staged GPU work or poll the previous batch without waiting.
+    /// Any device error will be handled by the next actual draw.
+    pub fn preroll_ready(&self, submit: bool) -> bool {
+        self.gpu.inspection_complete(submit).unwrap_or(true)
+    }
+
+    /// DXGI's accepted presentation count for this swap chain.
+    pub fn present_count(&self) -> Result<u32, String> {
+        unsafe { self.swap.GetLastPresentCount() }
+            .map_err(|e| self.device_error("DXGI presentation count", e))
     }
 
     /// The most recent draw still needs a slot in the flip queue.
@@ -423,21 +441,34 @@ impl Presenter {
 
     /// Present a cached frame. Keep it alive for repaint while paused.
     pub fn show(&mut self, image: &Picture) -> Result<(), String> {
+        self.draw(image, Delivery::Latest)
+    }
+
+    /// A frame inspection must own a flip before a later image can replace it.
+    pub fn show_ordered(&mut self, image: &Picture) -> Result<(), String> {
+        self.draw(image, Delivery::Ordered)
+    }
+
+    fn draw(&mut self, image: &Picture, delivery: Delivery) -> Result<(), String> {
         if !self.gpu.owns(image) {
             return Err("Picture belongs to a different D3D11 device".into());
         }
         self.last = Rc::downgrade(&image.0);
-        self.redraw()
+        self.render(delivery)
     }
 
     fn redraw(&mut self) -> Result<(), String> {
+        self.render(Delivery::Latest)
+    }
+
+    fn render(&mut self, delivery: Delivery) -> Result<(), String> {
         let (_, _, w, h) = self.rect;
         if w == 0 || h == 0 {
             return Ok(());
         }
         let frame = self.last.upgrade();
         if self.wants_hdr(frame.as_deref()) {
-            if self.present(w, h, frame.as_deref(), true).is_ok() {
+            if self.present(w, h, frame.as_deref(), true, delivery).is_ok() {
                 return Ok(());
             }
             // A monitor can report HDR while the swap chain rejects RGB10
@@ -446,7 +477,7 @@ impl Presenter {
                 monitor.reject();
             }
         }
-        self.present(w, h, frame.as_deref(), false)
+        self.present(w, h, frame.as_deref(), false, delivery)
             .map_err(|e| self.device_error("DXGI resize/present", e))
     }
 
@@ -456,13 +487,25 @@ impl Presenter {
         h: u32,
         frame: Option<&Frame>,
         hdr: bool,
+        delivery: Delivery,
     ) -> windows::core::Result<()> {
         if self.target.is_none() || self.hdr_active != hdr {
             self.resize_buffers(w, h, hdr)?;
         }
         if let Some(target) = &self.target {
             self.gpu.draw(target, w, h, frame, hdr);
-            self.submit()?;
+            match delivery {
+                Delivery::Latest => self.submit()?,
+                Delivery::Ordered => {
+                    // Protect each visible picture for one refresh. A hidden
+                    // or minimized parent may have no usable refresh clock.
+                    // Still submit every step, without queuing extra images.
+                    self.gpu.finish_inspection()?;
+                    let sync = u32::from(self.window.visible());
+                    self.pending = false;
+                    unsafe { self.swap.Present(sync, DXGI_PRESENT(0)).ok()? };
+                }
+            }
         }
         Ok(())
     }

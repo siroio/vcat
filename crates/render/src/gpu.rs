@@ -358,6 +358,7 @@ fn viewport(w: u32, h: u32, aspect: f32) -> D3D11_VIEWPORT {
 pub(crate) struct Gpu {
     pub device: ID3D11Device,
     context: ID3D11DeviceContext,
+    pub(super) inspection: Option<ID3D11Query>,
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
     hdr: ID3D11PixelShader,
@@ -412,6 +413,7 @@ impl Gpu {
         Ok(Self {
             device,
             context,
+            inspection: None,
             vertex,
             pixel,
             hdr,
@@ -557,6 +559,51 @@ impl Gpu {
             ));
         }
         Ok(())
+    }
+
+    /// A long decode queue can make a flip block unpredictably. Let the
+    /// GPU finish drawing this back buffer first. One reusable event query
+    /// is created on the first inspection, never on the playback path.
+    pub fn finish_inspection(&mut self) -> Result<()> {
+        use std::time::{Duration, Instant};
+        if self.inspection.is_none() {
+            let desc = D3D11_QUERY_DESC {
+                Query: D3D11_QUERY_EVENT,
+                MiscFlags: 0,
+            };
+            self.inspection = Some(create(|out| unsafe {
+                self.device.CreateQuery(&desc, Some(out))
+            })?);
+        }
+        // Leave most of a 30-fps interval for work that the GPU can
+        // overlap. Present still enforces delivery order.
+        let start = Instant::now();
+        let mut submit = true;
+        while !self.inspection_complete(submit)? && start.elapsed() < Duration::from_millis(8) {
+            submit = false;
+            std::thread::sleep(Duration::from_micros(350));
+        }
+        Ok(())
+    }
+
+    pub fn inspection_complete(&self, submit: bool) -> Result<bool> {
+        let Some(event) = &self.inspection else {
+            return Ok(true);
+        };
+        let mut ready = 0i32;
+        unsafe {
+            if submit {
+                self.context.End(event);
+                self.context.Flush();
+            }
+            self.context.GetData(
+                event,
+                Some((&mut ready as *mut i32).cast()),
+                size_of_val(&ready) as u32,
+                0,
+            )?;
+        }
+        Ok(ready != 0)
     }
 
     pub fn draw(

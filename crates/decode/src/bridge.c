@@ -23,6 +23,8 @@ typedef struct Input {
 
     int hardware;
     int rewind_slots;
+    int may_discard;
+    int pruned;
     AVRational frame_period;
     SwsContext *scale;
 
@@ -39,6 +41,7 @@ typedef struct VideoFrame {
     uint32_t index;
     uint32_t width;
     uint32_t height;
+    int pruned;
     int64_t pts_us;
     int64_t duration_us;
     int color_space;
@@ -298,6 +301,8 @@ int vcat_seek(Input *d, int64_t time_us) {
     if (ret < 0)
         return ret;
     avcodec_flush_buffers(d->codec);
+    d->may_discard = 1;
+    d->pruned = 0;
     av_packet_unref(d->packet);
     av_frame_unref(d->frame);
     if (d->resample)
@@ -310,7 +315,7 @@ int vcat_seek(Input *d, int64_t time_us) {
 
 // Receive before sending. EAGAIN on receive guarantees that input is
 // accepted. At demux EOF, send a null packet and drain reordered frames.
-static int receive(Input *d) {
+static int receive(Input *d, int64_t before_us) {
     for (;;) {
         int ret = avcodec_receive_frame(d->codec, d->frame);
         if (ret == 0)
@@ -327,7 +332,23 @@ static int receive(Input *d) {
         }
         if (ret < 0 && ret != AVERROR_EOF)
             return ret;
+        // FFmpeg snapshots skip_frame per packet. Stop at the first packet
+        // that reaches the guard, even when later B pictures have lower PTS.
+        enum AVDiscard saved = d->codec->skip_frame;
+        if (before_us > 0 && ret >= 0 && d->may_discard && d->hardware &&
+            d->codec->has_b_frames && !(d->file->iformat->flags & AVFMT_NOTIMESTAMPS) &&
+            (d->codec->codec_id == AV_CODEC_ID_H264 || d->codec->codec_id == AV_CODEC_ID_HEVC)) {
+            if (d->packet->pts == AV_NOPTS_VALUE ||
+                av_compare_ts(d->packet->pts, d->stream->time_base,
+                              av_sat_add64(d->origin_us, before_us), AV_TIME_BASE_Q) >= 0) {
+                d->may_discard = 0;
+            } else if (!(d->packet->flags & AV_PKT_FLAG_KEY)) {
+                d->codec->skip_frame = AVDISCARD_NONREF;
+                d->pruned = 1;
+            }
+        }
         ret = avcodec_send_packet(d->codec, ret == AVERROR_EOF ? NULL : d->packet);
+        d->codec->skip_frame = saved;
         av_packet_unref(d->packet);
         if (ret < 0)
             return ret;
@@ -450,11 +471,18 @@ static int to_rgb(Input *d, AVFrame *dst, enum AVPixelFormat format, int thumbna
     return sws_scale_frame(d->scale, dst, d->frame);
 }
 
-static int read_video(Input *d, VideoFrame *out) {
-    int ret = receive(d);
+static int read_video(Input *d, VideoFrame *out, int64_t before_us) {
+    int ret = receive(d, before_us);
     if (ret <= 0)
         return ret;
     AVFrame *src = d->frame;
+    out->pruned = before_us > 0 && d->pruned;
+    if (out->pruned && (src->pts == AV_NOPTS_VALUE ||
+        (src->best_effort_timestamp != AV_NOPTS_VALUE && src->best_effort_timestamp != src->pts))) {
+        // Never accept a synthetic timestamp across a discarded dependency.
+        av_frame_unref(src);
+        return AVERROR_INVALIDDATA;
+    }
     out->pts_us = frame_pts(d);
     if (out->pts_us == AV_NOPTS_VALUE) {
         av_frame_unref(src);
@@ -471,25 +499,34 @@ static int read_video(Input *d, VideoFrame *out) {
     out->duration_us = av_rescale_q(duration, time_base, AV_TIME_BASE_Q);
     d->next_us = av_add_stable(AV_TIME_BASE_Q, out->pts_us, time_base, duration);
     d->hardware = src->format == AV_PIX_FMT_D3D11;
-    // FFmpeg already allocates a fixed D3D11 array. On progressive, low
-    // delay H.264, leave all reference pictures plus six working slices
-    // available. Do not enlarge the pool or hold extra CPU frames. Other
-    // streams retain just the original lead and the scan candidate.
+    // Only borrow from the existing array. Allow for the DPB, reordering,
+    // the current output, one scan candidate and decoder working surfaces.
     d->rewind_slots = d->hardware;
-    if (d->hardware && src->hw_frames_ctx && d->codec->codec_id == AV_CODEC_ID_H264 &&
-        d->codec->refs > 0 && d->codec->refs <= 16 && !d->codec->has_b_frames &&
-        !d->stream->codecpar->video_delay && !(src->flags & AV_FRAME_FLAG_INTERLACED)) {
-        AVHWFramesContext *pool = (AVHWFramesContext *)src->hw_frames_ctx->data;
-        int spare = pool->initial_pool_size - FFMAX(d->codec->refs, 4) - 6;
-        d->rewind_slots = av_clip(spare, 1, 6);
+    if (d->hardware && src->hw_frames_ctx && !(src->flags & AV_FRAME_FLAG_INTERLACED)) {
+        const AVCodecContext *c = d->codec;
+        const AVHWFramesContext *pool = (const AVHWFramesContext *)src->hw_frames_ctx->data;
+        int reorder = FFMAX(c->has_b_frames, d->stream->codecpar->video_delay);
+        int reserved = 0;
+        if (c->codec_id == AV_CODEC_ID_H264 && c->refs > 0 && c->refs <= 16 && reorder <= 16) {
+            reserved = FFMAX(4, c->refs + reorder);
+        } else if (c->codec_id == AV_CODEC_ID_HEVC &&
+                   (c->profile == AV_PROFILE_HEVC_MAIN || c->profile == AV_PROFILE_HEVC_MAIN_10) &&
+                   (c->level == 150 || c->level == 153 || c->level == 156) &&
+                   (int64_t)src->width * src->height > 8912896 * 3 / 4 && reorder <= 6) {
+            // H.265 A.4.2, levels 5 to 5.2: above 3/4 MaxLumaPs the DPB
+            // of a conforming Main or Main 10 stream holds at most six.
+            reserved = 6;
+        }
+        if (reserved)
+            d->rewind_slots = av_clip(pool->initial_pool_size - reserved - 4, 1, 12);
     }
     return 1;
 }
 
 enum VideoOutput { TIMESTAMP_ONLY, DISPLAY_FRAME, THUMBNAIL_START };
 
-int vcat_video(Input *d, VideoFrame *out, enum VideoOutput output) {
-    int ret = read_video(d, out);
+int vcat_video(Input *d, VideoFrame *out, enum VideoOutput output, int64_t before_us) {
+    int ret = read_video(d, out, before_us);
     if (ret <= 0)
         return ret;
     AVFrame *src = d->frame;
@@ -545,7 +582,7 @@ int vcat_thumbnail(Input *d, VideoFrame *out, int64_t target_us) {
     while (out->pts_us < target_us) {
         av_frame_unref(owner);
         av_frame_move_ref(owner, d->frame);
-        int ret = read_video(d, out);
+        int ret = read_video(d, out, 0);
         if (ret < 0)
             return ret;
         if (!ret) {
@@ -568,7 +605,7 @@ int vcat_thumbnail(Input *d, VideoFrame *out, int64_t target_us) {
 
 int vcat_audio(Input *d, unsigned mask, int64_t *pts_us, const float **data) {
     for (;;) {
-        int got = receive(d);
+        int got = receive(d, 0);
         if (got < 0)
             return got;
         if (!got && !swr_is_initialized(d->resample))

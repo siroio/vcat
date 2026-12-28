@@ -46,7 +46,12 @@ unsafe extern "C" {
     ) -> c_int;
     fn vcat_hardware(decoder: *mut c_void) -> c_int;
     fn vcat_rewind_slots(decoder: *mut c_void) -> c_int;
-    fn vcat_video(decoder: *mut c_void, frame: *mut Frame, output: VideoOutput) -> c_int;
+    fn vcat_video(
+        decoder: *mut c_void,
+        frame: *mut Frame,
+        output: VideoOutput,
+        before_us: i64,
+    ) -> c_int;
     fn vcat_thumbnail(decoder: *mut c_void, frame: *mut Frame, target_us: i64) -> c_int;
     fn vcat_audio(
         decoder: *mut c_void,
@@ -190,14 +195,20 @@ impl Decoder {
 
     /// Decode one frame in presentation order, including delayed frames at EOF.
     pub fn next_frame(&mut self) -> Result<Option<Frame>, String> {
-        self.next_video(VideoOutput::DisplayFrame)
+        self.next_video(VideoOutput::DisplayFrame, 0)
+    }
+
+    /// Only for dependency scans that verify the retained sequence.
+    /// Non-reference packets earlier than the cutoff may yield no picture.
+    pub fn next_dependency(&mut self, before_us: i64) -> Result<Option<Frame>, String> {
+        self.next_video(VideoOutput::DisplayFrame, before_us)
     }
 
     /// Advance one frame in the same order as `next_frame`, returning only its
     /// presentation time in microseconds. No pixel conversion or copy is made.
     pub fn next_timestamp(&mut self) -> Result<Option<i64>, String> {
         Ok(self
-            .next_video(VideoOutput::TimestampOnly)?
+            .next_video(VideoOutput::TimestampOnly, 0)?
             .map(|frame| frame.pts_us))
     }
 
@@ -212,7 +223,7 @@ impl Decoder {
         let target = time_us.clamp(0, end);
         self.seek(target)?;
         let mut frame = self
-            .next_video(VideoOutput::ThumbnailStart)?
+            .next_video(VideoOutput::ThumbnailStart, 0)?
             .ok_or("No video frames")?;
         check(
             unsafe { vcat_thumbnail(self.input.raw, &mut frame, target) },
@@ -222,13 +233,13 @@ impl Decoder {
         Ok((frame.width, frame.height, pixels.to_vec()))
     }
 
-    fn next_video(&mut self, output: VideoOutput) -> Result<Option<Frame>, String> {
+    fn next_video(&mut self, output: VideoOutput, before_us: i64) -> Result<Option<Frame>, String> {
         let target = self.seek_target.take().unwrap_or(0);
         let mut probe = target;
         let mut rewind = 125_000_i64;
         loop {
             let mut frame = Frame::default();
-            let status = unsafe { vcat_video(self.input.raw, &mut frame, output) };
+            let status = unsafe { vcat_video(self.input.raw, &mut frame, output, before_us) };
             let found = check(status, "Decode video")? > 0;
             if probe == 0 || (found && frame.pts_us <= target) {
                 return Ok(found.then_some(frame));
@@ -334,6 +345,7 @@ pub struct Frame {
     index: u32,
     pub width: u32,
     pub height: u32,
+    pruned: c_int,
     pub pts_us: i64,
     pub duration_us: i64,
     /// FFmpeg AVColorSpace and AVColorRange for the original video.
@@ -351,6 +363,11 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Non-reference pictures were eligible for discard before the guard.
+    pub fn pruned_prefix(&self) -> bool {
+        self.pruned != 0
+    }
+
     /// Borrow the ID3D11Texture2D and array slice until this frame is dropped.
     pub fn d3d11(&self) -> Option<(*mut c_void, u32)> {
         (!self.texture.is_null()).then_some((self.texture, self.index))
