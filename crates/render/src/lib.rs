@@ -3,6 +3,7 @@
 //! The decoder and renderer share a device and its immediate context. No
 //! decoded surfaces or CPU buffers are retained after an upload returns.
 
+mod export;
 mod gpu;
 mod output;
 mod window;
@@ -14,7 +15,7 @@ use std::ffi::c_void;
 use std::rc::{Rc, Weak};
 
 pub use gpu::Picture;
-use gpu::{Frame, Gpu};
+use gpu::{Frame, Gpu, View};
 use output::HdrMonitor;
 use window::VideoWindow;
 use windows::{
@@ -211,6 +212,20 @@ impl Presenter {
             return Ok(());
         }
         self.gpu.tone_mapping = enabled;
+        self.redraw()
+    }
+
+    /// Zoom within the aspect-fit video area, also while paused. Zoom is clamped
+    /// to 1..=8. Pan runs from -1 (left/top) to +1 (right/bottom), centered at 0.
+    pub fn set_view(&mut self, zoom: f32, x: f32, y: f32) -> Result<(), String> {
+        if ![zoom, x, y].into_iter().all(f32::is_finite) {
+            return Err("Zoom and pan must be finite".into());
+        }
+        let view = View::new(zoom, x, y);
+        if self.gpu.view == view {
+            return Ok(());
+        }
+        self.gpu.view = view;
         self.redraw()
     }
 

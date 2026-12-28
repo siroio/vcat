@@ -21,11 +21,8 @@ fn memory_budget_preserves_overcommit_and_rejects_missing_limits() {
     assert_eq!(MemoryBudget::from_dxgi(info), None);
 }
 
-#[test]
-fn dedicated_thread_presents_and_resizes_under_hidden_parent() -> Result<(), String> {
-    // Match the real split between the GPUI and playback threads. The parent
-    // stays hidden for the whole test, including when the child gets WS_VISIBLE.
-    let parent = VideoWindow(unsafe {
+fn hidden_parent() -> Result<VideoWindow, String> {
+    Ok(VideoWindow(unsafe {
         CreateWindowExW(
             WS_EX_NOACTIVATE,
             w!("STATIC"),
@@ -41,7 +38,70 @@ fn dedicated_thread_presents_and_resizes_under_hidden_parent() -> Result<(), Str
             None,
         )
         .map_err(|e| e.to_string())?
-    });
+    }))
+}
+
+#[test]
+fn paused_redraw_and_source_png_preserve_display_and_pixels() -> Result<(), String> {
+    let parent = hidden_parent()?;
+    let mut p = unsafe { Presenter::new(parent.0.0 as isize)? };
+    let path = std::env::temp_dir().join(format!("vcat-frame-{}.png", std::process::id()));
+    assert!(p.save_png(&path).is_err());
+    assert!(!path.exists());
+    p.resize(0, 0, 240, 100)?;
+    // Odd stride, wider than the PNG stream buffer and the display.
+    let (w, h) = (4093u32, 7);
+    let bgra: Vec<_> = (0..w * h)
+        .map(|i| [i as u8, (i >> 8) as u8, (i * 89) as u8, 0])
+        .collect();
+    let mut pic = p.upload_bgra(bgra.as_flattened(), w, h)?;
+    pic.set_video_info(1, 2, 16, 15);
+    p.show(&pic)?;
+    let count = |p: &Presenter| unsafe { p.swap.GetLastPresentCount() }.unwrap();
+    let before = count(&p);
+    p.set_view(2.0, -1.0, 1.0)?;
+    assert_eq!(count(&p), before + 1);
+    p.set_view(2.0, -1.0, 1.0)?;
+    assert!(p.set_view(f32::NAN, 0.0, 0.0).is_err());
+    assert!(p.set_view(1.0, 0.0, f32::INFINITY).is_err());
+    p.save_png(&path)?;
+    let collision = p.save_png(&path);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(collision.is_err());
+    assert_eq!(p.gpu.view, View::new(2.0, -1.0, 1.0));
+    assert_eq!(count(&p), before + 1);
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+        .read_info()
+        .unwrap();
+    let info = reader.info();
+    assert_eq!((info.width, info.height), (w, h));
+    assert_eq!(info.color_type, png::ColorType::Rgb);
+    assert_eq!(info.bit_depth, png::BitDepth::Eight);
+    assert_eq!(info.srgb, Some(png::SrgbRenderingIntent::Perceptual));
+    let dims = info.pixel_dims.unwrap();
+    assert_eq!(
+        (dims.xppu, dims.yppu, dims.unit),
+        (15, 16, png::Unit::Unspecified)
+    );
+    let mut pixels = vec![[0; 3]; bgra.len()];
+    reader.next_frame(pixels.as_flattened_mut()).unwrap();
+    for (rgb, [b, g, r, _]) in pixels.into_iter().zip(bgra) {
+        assert_eq!(rgb, [r, g, b]);
+    }
+    p.set_view(1.0, 0.0, 0.0)?;
+    assert_eq!(p.gpu.view, View::FULL);
+    drop(pic);
+    assert!(p.save_png(&path).is_err());
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[test]
+fn dedicated_thread_presents_and_resizes_under_hidden_parent() -> Result<(), String> {
+    // Match the real split between the GPUI and playback threads. The parent
+    // stays hidden for the whole test, including when the child gets WS_VISIBLE.
+    let parent = hidden_parent()?;
     let raw = parent.0.0 as isize;
     let worker = thread::spawn(move || -> Result<(), String> {
         let mut presenter = unsafe { Presenter::new(raw)? };

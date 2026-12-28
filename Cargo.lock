@@ -4931,6 +4931,7 @@ name = "vcat-render"
 version = "0.1.0"
 dependencies = [
  "find-msvc-tools",
+ "png",
  "windows 0.62.2",
 ]
 

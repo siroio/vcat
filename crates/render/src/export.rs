@@ -1,0 +1,149 @@
+use std::{
+    fs::{self, File},
+    io::{BufWriter, Write},
+    path::Path,
+};
+use windows::{
+    Win32::{
+        Foundation::{HANDLE, HGLOBAL},
+        Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER},
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Ole::CF_DIB,
+        },
+    },
+    core::{Error, Owned},
+};
+
+use crate::{Presenter, gpu::Readback};
+
+impl Presenter {
+    fn capture(&self) -> Result<Readback<'_>, String> {
+        let frame = self.last.upgrade().ok_or("No video frame to capture")?;
+        self.gpu
+            .capture(&frame)
+            .map_err(|e| self.device_error("D3D11 frame capture", e))
+    }
+
+    /// Save the current picture at its original pixel dimensions as an SDR PNG.
+    /// Excludes zoom, bars, subtitles and UI. Never replaces an existing file.
+    pub fn save_png(&self, path: &Path) -> Result<(), String> {
+        let image = self.capture()?;
+        let file = File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        image.write_png(BufWriter::new(file)).map_err(|e| {
+            // Only remove our own incomplete file after the writer has closed.
+            let _ = fs::remove_file(path);
+            format!("PNG export to {}: {e}", path.display())
+        })
+    }
+
+    /// Copy the same full-resolution SDR picture to the Windows clipboard.
+    pub fn copy_frame(&self) -> Result<(), String> {
+        // Prepare the complete DIB and release the GPU map before opening the
+        // clipboard. Ownership passes to Windows only on SetClipboardData success.
+        let dib = self.capture()?.dib().map_err(|e| format!("Bitmap: {e}"))?;
+        unsafe {
+            OpenClipboard(Some(self.window.0)).map_err(|e| format!("OpenClipboard: {e}"))?;
+            let result = EmptyClipboard().and_then(|_| {
+                SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(dib.0)))?;
+                std::mem::forget(dib);
+                Ok(())
+            });
+            result
+                .and(CloseClipboard())
+                .map_err(|e| format!("Copy frame: {e}"))
+        }
+    }
+}
+
+impl Readback<'_> {
+    fn write_png(&self, out: impl Write) -> Result<(), png::EncodingError> {
+        let (w, h) = self.size();
+        let mut encoder = png::Encoder::new(out, w, h);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        encoder.set_compression(png::Compression::Fast);
+        let (num, den) = self.pixel_aspect;
+        if num != den {
+            // PNG pHYs records density, the reciprocal of sample aspect ratio.
+            encoder.set_pixel_dims(Some(png::PixelDimensions {
+                xppu: den,
+                yppu: num,
+                unit: png::Unit::Unspecified,
+            }));
+        }
+        let mut writer = encoder.write_header()?;
+        let mut stream = writer.stream_writer()?;
+        let mut rgb = vec![[0; 3]; w as usize];
+        for row in self.rows() {
+            for (pixel, &[b, g, r, _]) in rgb.iter_mut().zip(row) {
+                *pixel = [r, g, b];
+            }
+            stream.write_all(rgb.as_flattened())?;
+        }
+        stream.finish()?;
+        writer.finish()
+    }
+
+    fn dib(&self) -> windows::core::Result<Owned<HGLOBAL>> {
+        let (w, h) = self.size();
+        let header = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: h as i32,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: w * h * 4,
+            ..Default::default()
+        };
+        // Positive biHeight specifies bottom-up, tightly packed BGRA rows.
+        // The texture limit (16384 per side) bounds this allocation to 1 GiB + header.
+        unsafe {
+            let size = (header.biSize + header.biSizeImage) as usize;
+            let dib = Owned::new(GlobalAlloc(GMEM_MOVEABLE, size)?);
+            let ptr = GlobalLock(*dib).cast::<BITMAPINFOHEADER>();
+            if ptr.is_null() {
+                return Err(Error::from_thread());
+            }
+            ptr.write(header);
+            let mut dst = ptr.add(1).cast::<[u8; 4]>();
+            for row in self.rows().rev() {
+                dst.copy_from_nonoverlapping(row.as_ptr(), row.len());
+                dst = dst.add(row.len());
+            }
+            // A zero return is normal after releasing the last lock.
+            let _ = GlobalUnlock(*dib);
+            Ok(dib)
+        }
+    }
+}
+
+#[test]
+fn clipboard_dib_has_an_opaque_bottom_up_bitmap_without_touching_the_clipboard()
+-> windows::core::Result<()> {
+    let gpu = crate::gpu::Gpu::new()?;
+    let pixels = [[1, 2, 3, 0], [4, 5, 6, 0], [7, 8, 9, 0], [10, 11, 12, 0]];
+    let picture = gpu.upload_bgra(pixels.as_flattened(), 2, 2)?;
+    let dib = gpu.capture(&picture.0)?.dib()?;
+    unsafe {
+        let ptr = GlobalLock(*dib).cast::<BITMAPINFOHEADER>();
+        assert!(!ptr.is_null());
+        let header = ptr.read();
+        let bytes = ptr.add(1).cast::<[u8; 16]>().read();
+        let _ = GlobalUnlock(*dib);
+        assert_eq!((header.biSize, header.biWidth, header.biHeight), (40, 2, 2));
+        assert_eq!(
+            (header.biPlanes, header.biBitCount, header.biSizeImage),
+            (1, 32, 16)
+        );
+        assert_eq!(header.biCompression, BI_RGB.0);
+        assert_eq!(
+            bytes,
+            [7, 8, 9, 255, 10, 11, 12, 255, 1, 2, 3, 255, 4, 5, 6, 255]
+        );
+    }
+    Ok(())
+}

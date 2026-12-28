@@ -1,7 +1,7 @@
 use super::*;
 
 // These tests exercise the real shaders, without creating a visible window.
-// Readback is confined to tests. Normal playback never maps a decoder surface.
+// Normal playback never maps a decoder surface.
 fn render(gpu: &Gpu, pic: &Picture, width: u32, height: u32) -> Result<Vec<[u8; 4]>> {
     render_to(gpu, pic, width, height, false)
 }
@@ -13,42 +13,11 @@ fn render_to(
     height: u32,
     native_hdr: bool,
 ) -> Result<Vec<[u8; 4]>> {
-    let mut desc = D3D11_TEXTURE2D_DESC {
-        Width: width,
-        Height: height,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: if native_hdr { RGB10 } else { BGRA },
-        SampleDesc: SAMPLE,
-        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-        ..Default::default()
-    };
-    let output = create(|out| unsafe { gpu.device.CreateTexture2D(&desc, None, Some(out)) })?;
-    gpu.draw(
-        &gpu.target(&output)?,
-        width,
-        height,
-        Some(&pic.0),
-        native_hdr,
-    );
-
-    desc.BindFlags = 0;
-    desc.Usage = D3D11_USAGE_STAGING;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-    let staging = create(|out| unsafe { gpu.device.CreateTexture2D(&desc, None, Some(out)) })?;
-    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    let mut pixels = Vec::with_capacity((width * height) as usize);
-    unsafe {
-        gpu.context.CopyResource(&staging, &output);
-        gpu.context
-            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-        for y in 0..height {
-            let row = mapped.pData.byte_add((y * mapped.RowPitch) as usize);
-            pixels.extend_from_slice(std::slice::from_raw_parts(row.cast(), width as usize));
-        }
-        gpu.context.Unmap(&staging, 0);
-    }
-    Ok(pixels)
+    let format = if native_hdr { RGB10 } else { BGRA };
+    let image = gpu.readback(&pic.0, width, height, format, |target| {
+        gpu.draw(target, width, height, Some(&pic.0), native_hdr);
+    })?;
+    Ok(image.rows().flatten().copied().collect())
 }
 
 #[test]
@@ -77,6 +46,31 @@ fn bgra_respects_aspect_and_reuses_only_dropped_frames() -> Result<()> {
     let reused = gpu.upload_bgra(&[127; 8], 2, 1)?;
     assert_eq!(old, reused.0.surface.texture.as_raw());
     assert_eq!(render(&gpu, &next, 2, 1)?, [[255; 4]; 2]);
+    Ok(())
+}
+
+#[test]
+fn zoom_and_pan_sample_the_expected_rectangle_without_changing_export() -> Result<()> {
+    let mut gpu = Gpu::new()?;
+    let pixels: Vec<_> = (0..64u8).map(|i| [i, i * 2, 255 - i, 255]).collect();
+    let pic = gpu.upload_bgra(pixels.as_flattened(), 8, 8)?;
+    for (x, y, left, top) in [(0.0, 0.0, 2, 2), (-1.0, 1.0, 0, 4), (1.0, -1.0, 4, 0)] {
+        gpu.view = View::new(2.0, x, y);
+        let display = render(&gpu, &pic, 4, 6)?;
+        assert_eq!(display[..4], [[0, 0, 0, 255]; 4]);
+        assert_eq!(display[20..], [[0, 0, 0, 255]; 4]);
+        for (row, actual) in display[4..20].as_chunks::<4>().0.iter().enumerate() {
+            let start = (row + top) * 8 + left;
+            assert_eq!(actual, &pixels[start..start + 4]);
+        }
+    }
+    gpu.view = View::new(100.0, 2.0, -2.0);
+    assert_eq!(render(&gpu, &pic, 1, 1)?, [pixels[7]]);
+    let original = gpu.capture(&pic.0)?;
+    assert_eq!(original.size(), (8, 8));
+    assert!(original.rows().flatten().eq(&pixels));
+    assert_eq!(render(&gpu, &pic, 1, 1)?, [pixels[7]]);
+    assert_eq!(View::new(0.0, 1.0, -1.0), View::FULL);
     Ok(())
 }
 
@@ -130,7 +124,10 @@ fn array_slice_copies_survive_decoder_reuse_and_hide_coded_padding() -> Result<(
         let mut green = gpu.copy_slice(&texture, 1, 10, 8)?;
         green.set_video_info(1, 2, 1, 1);
         for (pic, expected) in [(red, [0, 0, 255, 255]), (green, [0, 255, 0, 255])] {
-            for pixel in render(&gpu, &pic, 40, 32)? {
+            let saved = gpu.capture(&pic.0)?;
+            assert_eq!(saved.size(), (10, 8));
+            let display = render(&gpu, &pic, 40, 32)?;
+            for &pixel in display.iter().chain(saved.rows().flatten()) {
                 assert!(
                     pixel
                         .into_iter()
@@ -225,6 +222,12 @@ fn hdr_color_conversion_and_bypass_apply_to_cached_picture() -> Result<()> {
         pic.set_hdr_info(trc, primaries, 1000.0);
         assert_pixel(&gpu, &pic, expected)?;
         gpu.tone_mapping = false;
+        let capture = gpu.capture(&pic.0)?;
+        for pixel in capture.rows().flatten() {
+            assert!(pixel.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1));
+        }
+        drop(capture);
+        assert!(!gpu.tone_mapping);
         assert_pixel(&gpu, &pic, [98, 108, 117, 255])?;
         gpu.tone_mapping = true;
     }

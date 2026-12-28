@@ -15,6 +15,9 @@ use windows::{
     core::{Error, Interface, Result},
 };
 
+mod readback;
+pub(crate) use readback::Readback;
+
 const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const RGB10: DXGI_FORMAT = DXGI_FORMAT_R10G10B10A2_UNORM;
 const SAMPLE: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC {
@@ -46,9 +49,9 @@ impl Picture {
             color_space,
             full_range: color_range == 2, // AVCOL_RANGE_JPEG
             pixel_aspect: if sar_num > 0 && sar_den > 0 {
-                sar_num as f32 / sar_den as f32
+                (sar_num as u32, sar_den as u32)
             } else {
-                1.0
+                (1, 1)
             },
             hdr: self.0.info.get().hdr,
         });
@@ -97,7 +100,7 @@ struct HdrInfo {
 struct VideoInfo {
     color_space: i32,
     full_range: bool,
-    pixel_aspect: f32,
+    pixel_aspect: (u32, u32),
     hdr: Option<HdrInfo>,
 }
 
@@ -189,8 +192,34 @@ impl Surface {
     }
 }
 
-// Layout matches cbuffer Video in video.hlsl, packed as four float4 registers.
-type VideoConstants = [f32; 16];
+// Fractional crop of the visible source, independent of coded padding.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct View {
+    span: f32,
+    left: f32,
+    top: f32,
+}
+
+impl View {
+    pub const FULL: Self = Self {
+        span: 1.0,
+        left: 0.0,
+        top: 0.0,
+    };
+
+    pub fn new(zoom: f32, x: f32, y: f32) -> Self {
+        let span = zoom.clamp(1.0, 8.0).recip();
+        let origin = |pan: f32| (pan.clamp(-1.0, 1.0) + 1.0) * 0.5 * (1.0 - span);
+        Self {
+            span,
+            left: origin(x),
+            top: origin(y),
+        }
+    }
+}
+
+// Layout matches cbuffer Video in video.hlsl, packed as five float4 registers.
+type VideoConstants = [f32; 20];
 
 impl Frame {
     pub(crate) fn is_hdr10(&self) -> bool {
@@ -203,7 +232,7 @@ impl Frame {
             })
     }
 
-    fn constants(&self) -> VideoConstants {
+    fn constants(&self, view: View) -> VideoConstants {
         let info = self.info.get();
         let (w, h) = (self.width as f32, self.height as f32);
         let (tw, th) = (self.surface.width as f32, self.surface.height as f32);
@@ -255,8 +284,8 @@ impl Frame {
             _ => (0.2126, 0.0722),
         };
         [
-            w / tw,
-            h / th,
+            view.span * (w / tw),
+            view.span * (h / th),
             (w - 0.5) / tw,
             (h - 0.5) / th,
             (self.width.div_ceil(2) * 2 - 1) as f32 / tw,
@@ -270,6 +299,10 @@ impl Frame {
             hlg,
             primaries,
             peak_pq,
+            0.0,
+            view.left * (w / tw),
+            view.top * (h / th),
+            0.0,
             0.0,
         ]
     }
@@ -297,6 +330,7 @@ pub(crate) struct Gpu {
     pixel: ID3D11PixelShader,
     hdr: ID3D11PixelShader,
     pub tone_mapping: bool,
+    pub view: View,
     sampler: ID3D11SamplerState,
     constants: ID3D11Buffer,
     spare: Rc<Cell<Option<Surface>>>,
@@ -347,6 +381,7 @@ impl Gpu {
             pixel,
             hdr,
             tone_mapping: true,
+            view: View::FULL,
             sampler,
             constants,
             spare: Rc::default(),
@@ -402,7 +437,7 @@ impl Gpu {
             info: Cell::new(VideoInfo {
                 color_space: 2,
                 full_range: false,
-                pixel_aspect: 1.0,
+                pixel_aspect: (1, 1),
                 hdr: None,
             }),
         })))
@@ -501,17 +536,30 @@ impl Gpu {
         let ctx = &self.context;
         unsafe { ctx.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0]) };
         let Some(frame) = frame else { return };
-        let view = viewport(
-            w,
-            h,
-            frame.width,
-            frame.height,
-            frame.info.get().pixel_aspect,
+        let (num, den) = frame.info.get().pixel_aspect;
+        let bounds = viewport(w, h, frame.width, frame.height, num as f32 / den as f32);
+        self.draw_frame(
+            target,
+            frame,
+            bounds,
+            self.view,
+            !native_hdr && self.tone_mapping,
         );
-        let params = frame.constants();
+    }
+
+    fn draw_frame(
+        &self,
+        target: &ID3D11RenderTargetView,
+        frame: &Frame,
+        bounds: D3D11_VIEWPORT,
+        view: View,
+        tone_map: bool,
+    ) {
+        let ctx = &self.context;
+        let params = frame.constants(view);
         // For native HDR10, the regular Y'CbCr-to-R'G'B' shader already emits
         // full-range PQ BT.2020. Let the RGB10 render target quantize it once.
-        let pixel = if !native_hdr && self.tone_mapping && frame.info.get().hdr.is_some() {
+        let pixel = if tone_map && frame.info.get().hdr.is_some() {
             &self.hdr
         } else {
             &self.pixel
@@ -519,7 +567,7 @@ impl Gpu {
         unsafe {
             ctx.UpdateSubresource(&self.constants, 0, None, params.as_ptr().cast(), 0, 0);
             ctx.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
-            ctx.RSSetViewports(Some(&[view]));
+            ctx.RSSetViewports(Some(&[bounds]));
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.VSSetShader(&self.vertex, None);
             ctx.PSSetShader(pixel, None);
