@@ -36,7 +36,8 @@ unsafe extern "C" {
         name: *mut *const c_char,
     ) -> c_int;
     fn vcat_hardware(decoder: *mut c_void) -> c_int;
-    fn vcat_video(decoder: *mut c_void, frame: *mut Frame, pixels: c_int) -> c_int;
+    fn vcat_video(decoder: *mut c_void, frame: *mut Frame, output: VideoOutput) -> c_int;
+    fn vcat_thumbnail(decoder: *mut c_void, frame: *mut Frame, target_us: i64) -> c_int;
     fn vcat_audio(decoder: *mut c_void, pts_us: *mut i64, samples: *mut *const f32) -> c_int;
     fn av_frame_free(frame: *mut *mut c_void);
     fn av_strerror(code: c_int, buf: *mut c_char, len: usize) -> c_int;
@@ -108,6 +109,14 @@ pub struct Decoder {
     seek_target: Option<i64>,
 }
 
+#[derive(Clone, Copy)]
+#[repr(C)]
+enum VideoOutput {
+    TimestampOnly,
+    DisplayFrame,
+    ThumbnailStart,
+}
+
 impl Decoder {
     /// Open the best video stream. Pass null to force CPU decoding.
     ///
@@ -125,22 +134,45 @@ impl Decoder {
 
     /// Decode one frame in presentation order, including delayed frames at EOF.
     pub fn next_frame(&mut self) -> Result<Option<Frame>, String> {
-        self.next_video(true)
+        self.next_video(VideoOutput::DisplayFrame)
     }
 
     /// Advance one frame in the same order as `next_frame`, returning only its
     /// presentation time in microseconds. No pixel conversion or copy is made.
     pub fn next_timestamp(&mut self) -> Result<Option<i64>, String> {
-        Ok(self.next_video(false)?.map(|frame| frame.pts_us))
+        Ok(self
+            .next_video(VideoOutput::TimestampOnly)?
+            .map(|frame| frame.pts_us))
     }
 
-    fn next_video(&mut self, pixels: bool) -> Result<Option<Frame>, String> {
+    /// Seek a CPU decoder to the first frame at or after `time_us`, falling
+    /// back to the last frame at EOF. Returns width, height and tightly packed
+    /// BGRA8, corrected for sample aspect ratio and bounded by 224 × 126.
+    pub fn thumbnail(&mut self, time_us: i64) -> Result<(u32, u32, Vec<u8>), String> {
+        if self.hardware() {
+            return Err("Thumbnails require a CPU decoder".into());
+        }
+        let end = self.duration_us().map_or(i64::MAX, |d| d - 1);
+        let target = time_us.clamp(0, end);
+        self.seek(target)?;
+        let mut frame = self
+            .next_video(VideoOutput::ThumbnailStart)?
+            .ok_or("No video frames")?;
+        check(
+            unsafe { vcat_thumbnail(self.input.raw, &mut frame, target) },
+            "Decode thumbnail",
+        )?;
+        let pixels = frame.bgra().ok_or("No thumbnail pixels")?;
+        Ok((frame.width, frame.height, pixels.to_vec()))
+    }
+
+    fn next_video(&mut self, output: VideoOutput) -> Result<Option<Frame>, String> {
         let target = self.seek_target.take().unwrap_or(0);
         let mut probe = target;
         let mut rewind = 125_000_i64;
         loop {
             let mut frame = Frame::default();
-            let status = unsafe { vcat_video(self.input.raw, &mut frame, pixels.into()) };
+            let status = unsafe { vcat_video(self.input.raw, &mut frame, output) };
             let found = check(status, "Decode video")? > 0;
             if probe == 0 || (found && frame.pts_us <= target) {
                 return Ok(found.then_some(frame));

@@ -364,66 +364,8 @@ static int is_hdr(const AVFrame *frame) {
     return frame->color_trc == AVCOL_TRC_SMPTE2084 || frame->color_trc == AVCOL_TRC_ARIB_STD_B67;
 }
 
-static int to_rgb(Input *d, AVFrame *dst, enum AVPixelFormat format) {
-    if (!d->scale)
-        d->scale = sws_alloc_context();
-    if (!d->scale)
-        return AVERROR(ENOMEM);
-    // The fast, subsampled RGB10 conversion can lose precision even for flat
-    // colors. Reconstruct full-resolution chroma before packing HDR pixels.
-    if (format == AV_PIX_FMT_X2BGR10LE)
-        d->scale->flags |= SWS_FULL_CHR_H_INT;
-    else
-        d->scale->flags &= ~SWS_FULL_CHR_H_INT;
-    // Match source mastering metadata as well as transfer characteristics.
-    // Otherwise swscale may perform its own HDR display adaptation here.
-    if (is_hdr(d->frame)) {
-        int ret = av_frame_copy_props(dst, d->frame);
-        if (ret < 0)
-            return ret;
-    }
-    dst->width = d->frame->width;
-    dst->height = d->frame->height;
-    dst->format = format;
-    dst->colorspace = AVCOL_SPC_RGB;
-    dst->color_range = AVCOL_RANGE_JPEG;
-    dst->color_primaries = d->frame->color_primaries;
-    dst->color_trc = d->frame->color_trc;
-    int ret = av_frame_get_buffer(dst, 1);
-    if (ret < 0)
-        return ret;
-    if (dst->linesize[0] != 4LL * dst->width)
-        return AVERROR(EINVAL);
-    return sws_scale_frame(d->scale, dst, d->frame);
-}
-
-int vcat_video(Input *d, VideoFrame *out, int pixels) {
-    int ret = receive(d);
-    if (ret <= 0)
-        return ret;
+static int video_color_defaults(Input *d) {
     AVFrame *src = d->frame;
-    out->pts_us = frame_pts(d);
-    if (out->pts_us == AV_NOPTS_VALUE) {
-        av_frame_unref(src);
-        return 0;
-    }
-    // Use the same presentation clock for displayed frames and indexing.
-    // Preserve fractional frame periods when predicting a missing PTS.
-    AVRational time_base = src->duration > 0 ? d->stream->time_base : d->frame_period;
-    int64_t duration = src->duration > 0 ? src->duration : 1;
-    out->duration_us = av_rescale_q(duration, time_base, AV_TIME_BASE_Q);
-    d->next_us = av_add_stable(AV_TIME_BASE_Q, out->pts_us, time_base, duration);
-    d->hardware = src->format == AV_PIX_FMT_D3D11;
-    if (!pixels) {
-        av_frame_unref(src);
-        return 1;
-    }
-    AVFrame *owner = out->owner = av_frame_alloc();
-    if (!owner)
-        return AVERROR(ENOMEM);
-
-    out->width = src->width;
-    out->height = src->height;
     const AVCodecParameters *par = d->stream->codecpar;
     if (src->color_trc == AVCOL_TRC_UNSPECIFIED)
         src->color_trc = par->color_trc;
@@ -442,6 +384,98 @@ int vcat_video(Input *d, VideoFrame *out, int pixels) {
             src->colorspace = src->color_primaries == AVCOL_PRI_BT709 ?
                 AVCOL_SPC_BT709 : AVCOL_SPC_BT2020_NCL;
     }
+    return hdr;
+}
+
+static int to_rgb(Input *d, AVFrame *dst, enum AVPixelFormat format, int thumbnail) {
+    if (!d->scale)
+        d->scale = sws_alloc_context();
+    if (!d->scale)
+        return AVERROR(ENOMEM);
+    // The fast, subsampled RGB10 conversion can lose precision even for flat
+    // colors. Reconstruct full-resolution chroma before packing HDR pixels.
+    if (format == AV_PIX_FMT_X2BGR10LE)
+        d->scale->flags |= SWS_FULL_CHR_H_INT;
+    else
+        d->scale->flags &= ~SWS_FULL_CHR_H_INT;
+    // Match source mastering metadata as well as transfer characteristics.
+    // Otherwise swscale may perform its own HDR display adaptation here.
+    if (!thumbnail && is_hdr(d->frame)) {
+        int ret = av_frame_copy_props(dst, d->frame);
+        if (ret < 0)
+            return ret;
+    }
+    dst->width = d->frame->width;
+    dst->height = d->frame->height;
+    dst->format = format;
+    dst->colorspace = AVCOL_SPC_RGB;
+    dst->color_range = AVCOL_RANGE_JPEG;
+    dst->color_primaries = d->frame->color_primaries;
+    dst->color_trc = d->frame->color_trc;
+    if (thumbnail) {
+        // A preview is displayed as square pixels, outside the video shader.
+        AVRational sar = av_guess_sample_aspect_ratio(d->file, d->stream, d->frame);
+        double w = dst->width * (sar.num > 0 && sar.den > 0 ? av_q2d(sar) : 1.0);
+        double h = dst->height;
+        double scale = FFMIN(1.0, FFMIN(224.0 / w, 126.0 / h));
+        dst->width = FFMAX(1, (int)(w * scale + 0.5));
+        dst->height = FFMAX(1, (int)(h * scale + 0.5));
+        if (is_hdr(d->frame)) {
+            dst->color_primaries = AVCOL_PRI_BT709;
+            dst->color_trc = AVCOL_TRC_IEC61966_2_1;
+        }
+    }
+    int ret = av_frame_get_buffer(dst, 1);
+    if (ret < 0)
+        return ret;
+    if (dst->linesize[0] != 4LL * dst->width)
+        return AVERROR(EINVAL);
+    return sws_scale_frame(d->scale, dst, d->frame);
+}
+
+static int read_video(Input *d, VideoFrame *out) {
+    int ret = receive(d);
+    if (ret <= 0)
+        return ret;
+    AVFrame *src = d->frame;
+    out->pts_us = frame_pts(d);
+    if (out->pts_us == AV_NOPTS_VALUE) {
+        av_frame_unref(src);
+        return 0;
+    }
+    // Use the same presentation clock for displayed frames and indexing.
+    // Preserve fractional frame periods when predicting a missing PTS.
+    // After a byte seek the raw H.264 parser can return one demuxer tick
+    // (1/1200000 s) for every frame, which would stall the fallback clock.
+    int use_duration = src->duration > 0 &&
+        !(src->duration == 1 && (d->file->iformat->flags & AVFMT_NOTIMESTAMPS));
+    AVRational time_base = use_duration ? d->stream->time_base : d->frame_period;
+    int64_t duration = use_duration ? src->duration : 1;
+    out->duration_us = av_rescale_q(duration, time_base, AV_TIME_BASE_Q);
+    d->next_us = av_add_stable(AV_TIME_BASE_Q, out->pts_us, time_base, duration);
+    d->hardware = src->format == AV_PIX_FMT_D3D11;
+    return 1;
+}
+
+enum VideoOutput { TIMESTAMP_ONLY, DISPLAY_FRAME, THUMBNAIL_START };
+
+int vcat_video(Input *d, VideoFrame *out, enum VideoOutput output) {
+    int ret = read_video(d, out);
+    if (ret <= 0)
+        return ret;
+    AVFrame *src = d->frame;
+    if (output != DISPLAY_FRAME) {
+        if (output == TIMESTAMP_ONLY)
+            av_frame_unref(src);
+        return 1;
+    }
+    AVFrame *owner = out->owner = av_frame_alloc();
+    if (!owner)
+        return AVERROR(ENOMEM);
+
+    out->width = src->width;
+    out->height = src->height;
+    int hdr = video_color_defaults(d);
     out->color_space = src->colorspace;
     out->color_range = src->color_range;
     out->color_trc = src->color_trc;
@@ -458,10 +492,10 @@ int vcat_video(Input *d, VideoFrame *out, int pixels) {
     } else {
         // Preserve HDR precision at the same 4 bytes/pixel as BGRA8. Keep the
         // source transfer curve so both decode paths use the same GPU EETF.
-        ret = to_rgb(d, owner, hdr ? AV_PIX_FMT_X2BGR10LE : AV_PIX_FMT_BGRA);
+        ret = to_rgb(d, owner, hdr ? AV_PIX_FMT_X2BGR10LE : AV_PIX_FMT_BGRA, 0);
         if (hdr && ret < 0 && ret != AVERROR(ENOMEM)) {
             av_frame_unref(owner);
-            ret = to_rgb(d, owner, AV_PIX_FMT_BGRA);
+            ret = to_rgb(d, owner, AV_PIX_FMT_BGRA, 0);
         }
         av_frame_unref(src);
         if (ret < 0)
@@ -470,6 +504,36 @@ int vcat_video(Input *d, VideoFrame *out, int pixels) {
         out->bytes = owner->data[0];
         out->len = (size_t)owner->linesize[0] * owner->height;
     }
+    return 1;
+}
+
+// THUMBNAIL_START left the seek anchor in d->frame. Keep only one preceding
+// frame for EOF, then scale the selected frame straight to its preview size.
+int vcat_thumbnail(Input *d, VideoFrame *out, int64_t target_us) {
+    AVFrame *owner = out->owner = av_frame_alloc();
+    if (!owner)
+        return AVERROR(ENOMEM);
+    while (out->pts_us < target_us) {
+        av_frame_unref(owner);
+        av_frame_move_ref(owner, d->frame);
+        int ret = read_video(d, out);
+        if (ret < 0)
+            return ret;
+        if (!ret) {
+            av_frame_move_ref(d->frame, owner);
+            break;
+        }
+    }
+    av_frame_unref(owner);
+    video_color_defaults(d);
+    int ret = to_rgb(d, owner, AV_PIX_FMT_BGRA, 1);
+    av_frame_unref(d->frame);
+    if (ret < 0)
+        return ret;
+    out->width = owner->width;
+    out->height = owner->height;
+    out->bytes = owner->data[0];
+    out->len = (size_t)owner->linesize[0] * owner->height;
     return 1;
 }
 
