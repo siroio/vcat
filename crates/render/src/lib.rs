@@ -60,6 +60,9 @@ pub struct Presenter {
     last: Weak<Frame>,
     hdr_monitor: Option<HdrMonitor>,
     hdr_active: bool,
+    // A busy flip queue leaves the most recently drawn image in buffer 0.
+    // Retry that buffer even after a single step into a paused frame.
+    pending: bool,
 }
 
 impl Presenter {
@@ -85,6 +88,7 @@ impl Presenter {
             last: Weak::new(),
             hdr_monitor: None,
             hdr_active: false,
+            pending: false,
         })
     }
 
@@ -114,16 +118,25 @@ impl Presenter {
     }
 
     /// Drain pending child-window messages, also when playback is paused.
-    pub fn pump(&mut self) {
+    pub fn pump(&mut self) -> Result<(), String> {
         self.window.pump();
         // A paused video can be moved to another display without a resize.
         if self.hdr_monitor.is_some() && self.target.is_some() {
             let frame = self.last.upgrade();
             if self.wants_hdr(frame.as_deref()) != self.hdr_active {
-                // The next explicit show/resize also reports device loss.
-                let _ = self.redraw();
+                return self.redraw();
             }
         }
+        if self.pending {
+            self.submit()
+                .map_err(|e| self.device_error("DXGI present", e))?;
+        }
+        Ok(())
+    }
+
+    /// The most recent draw still needs a slot in the flip queue.
+    pub fn present_pending(&self) -> bool {
+        self.pending
     }
 
     /// Coordinates are in the parent client area. Zero size hides the child.
@@ -140,6 +153,7 @@ impl Presenter {
         if self.rect.2 != w || self.rect.3 != h {
             // draw() unbinds the render target; this is its last reference.
             self.target = None;
+            self.pending = false;
         }
         self.rect = (x, y, w, h);
         self.redraw()
@@ -147,6 +161,7 @@ impl Presenter {
 
     fn resize_buffers(&mut self, w: u32, h: u32, hdr: bool) -> windows::core::Result<()> {
         self.target = None;
+        self.pending = false;
         let format = if hdr {
             DXGI_FORMAT_R10G10B10A2_UNORM
         } else {
@@ -441,11 +456,19 @@ impl Presenter {
         }
         if let Some(target) = &self.target {
             self.gpu.draw(target, w, h, frame, hdr);
-            // Playback timing comes from the player clock. Keep no extra
-            // refresh interval queued for interactive frame stepping.
-            unsafe { self.swap.Present(0, DXGI_PRESENT(0)).ok() }?;
+            self.submit()?;
         }
         Ok(())
+    }
+
+    fn submit(&mut self) -> windows::core::Result<()> {
+        // A blocking Present can hold the playback thread for several hundred
+        // milliseconds after decoding a long GOP. Allow newer draws to replace
+        // an unsubmitted image without buffering a second copy or losing the
+        // last request when input stops.
+        let result = unsafe { self.swap.Present(0, DXGI_PRESENT_DO_NOT_WAIT) };
+        self.pending = result == DXGI_ERROR_WAS_STILL_DRAWING;
+        if self.pending { Ok(()) } else { result.ok() }
     }
 
     fn device_error(&self, operation: &str, error: Error) -> String {

@@ -41,6 +41,48 @@ fn hidden_parent() -> Result<VideoWindow, String> {
     }))
 }
 
+fn finish_pending(p: &mut Presenter) -> Result<(), String> {
+    let start = std::time::Instant::now();
+    while p.present_pending() {
+        if start.elapsed() > Duration::from_secs(3) {
+            return Err("back buffer was never submitted".into());
+        }
+        thread::sleep(Duration::from_millis(1));
+        p.pump()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn final_paused_frame_reaches_dxgi_after_a_burst() -> Result<(), String> {
+    let parent = hidden_parent()?;
+    let mut p = unsafe { Presenter::new(parent.0.0 as isize)? };
+    p.resize(0, 0, 640, 360)?;
+    finish_pending(&mut p)?;
+    let count = |p: &Presenter| unsafe { p.swap.GetLastPresentCount() }.unwrap();
+    let before = count(&p);
+    let first = p.upload_bgra(&[0; 4], 1, 1)?;
+    let last = p.upload_bgra(&[255; 4], 1, 1)?;
+    let mut accepted = 0;
+    for _ in 0..48 {
+        p.show(&first)?;
+        accepted += u32::from(!p.present_pending());
+    }
+    p.show(&last)?;
+    finish_pending(&mut p)?;
+    assert_eq!(count(&p), before + accepted + 1);
+    assert!(Rc::ptr_eq(&p.last.upgrade().unwrap(), &last.0));
+    p.pump()?;
+    assert_eq!(count(&p), before + accepted + 1);
+    // Hiding a busy child invalidates the old back buffer.
+    p.show(&first)?;
+    p.resize(0, 0, 0, 0)?;
+    assert!(!p.present_pending());
+    p.resize(0, 0, 240, 100)?;
+    finish_pending(&mut p)?;
+    Ok(())
+}
+
 #[test]
 fn pin_retains_exactly_one_cached_picture_until_replaced_or_cleared() -> Result<(), String> {
     let parent = hidden_parent()?;
@@ -48,36 +90,48 @@ fn pin_retains_exactly_one_cached_picture_until_replaced_or_cleared() -> Result<
     assert!(p.pin_reference().is_err());
     assert!(p.set_comparison(Some(0.5)).is_err());
     p.set_comparison(None)?;
+    finish_pending(&mut p)?;
     p.clear_reference()?;
+    finish_pending(&mut p)?;
     p.resize(0, 0, 320, 180)?;
+    finish_pending(&mut p)?;
     let first = p.upload_bgra(&[20; 4], 1, 1)?;
     let weak = Rc::downgrade(&first.0);
     p.show(&first)?;
+    finish_pending(&mut p)?;
     let count = |p: &Presenter| unsafe { p.swap.GetLastPresentCount() }.unwrap();
     let before = count(&p);
     assert_eq!(p.pin_reference()?, first.bytes());
+    finish_pending(&mut p)?;
     assert_eq!(count(&p), before + 1);
     assert_eq!(weak.strong_count(), 2);
     assert_eq!(p.gpu.reference.as_ref().unwrap().split, Some(0.5));
     let second = p.upload_bgra(&[40; 8], 2, 1)?;
     p.show(&second)?;
+    finish_pending(&mut p)?;
     drop(first);
     p.set_comparison(None)?;
+    finish_pending(&mut p)?;
     assert_eq!(weak.strong_count(), 1);
     assert_eq!(count(&p), before + 3);
     p.set_comparison(Some(0.75))?;
+    finish_pending(&mut p)?;
     p.set_comparison(Some(0.75))?;
+    finish_pending(&mut p)?;
     for invalid in [f32::NAN, f32::INFINITY, -0.01, 1.01] {
         assert!(p.set_comparison(Some(invalid)).is_err());
     }
     assert_eq!(count(&p), before + 4);
     assert_eq!(p.gpu.reference.as_ref().unwrap().split, Some(0.75));
     assert_eq!(p.pin_reference()?, second.bytes());
+    finish_pending(&mut p)?;
     assert_eq!(p.gpu.reference.as_ref().unwrap().split, Some(0.5));
     assert_eq!(weak.strong_count(), 0);
     assert_eq!(Rc::strong_count(&second.0), 2);
     p.clear_reference()?;
+    finish_pending(&mut p)?;
     p.clear_reference()?;
+    finish_pending(&mut p)?;
     assert_eq!(Rc::strong_count(&second.0), 1);
     assert_eq!(count(&p), before + 6);
     Ok(())
@@ -91,8 +145,10 @@ fn paused_redraw_and_source_png_preserve_display_and_pixels() -> Result<(), Stri
     assert!(p.save_png(&path).is_err());
     assert!(!path.exists());
     p.resize(0, 0, 240, 100)?;
+    finish_pending(&mut p)?;
     let pinned = p.upload_bgra(&[255; 4], 1, 1)?;
     p.show(&pinned)?;
+    finish_pending(&mut p)?;
     p.pin_reference()?;
     drop(pinned);
     // Odd stride, wider than the PNG stream buffer and the display.
@@ -103,15 +159,19 @@ fn paused_redraw_and_source_png_preserve_display_and_pixels() -> Result<(), Stri
     let mut pic = p.upload_bgra(bgra.as_flattened(), w, h)?;
     pic.set_video_info(1, 2, 16, 15);
     p.show(&pic)?;
+    finish_pending(&mut p)?;
     let count = |p: &Presenter| unsafe { p.swap.GetLastPresentCount() }.unwrap();
     let before = count(&p);
     p.set_view(2.0, -1.0, 1.0)?;
+    finish_pending(&mut p)?;
     assert_eq!(count(&p), before + 1);
     p.set_view(2.0, -1.0, 1.0)?;
+    finish_pending(&mut p)?;
     assert!(p.set_view(f32::NAN, 0.0, 0.0).is_err());
     assert!(p.set_view(1.0, 0.0, f32::INFINITY).is_err());
     assert_eq!(count(&p), before + 1);
     p.set_preview(&[255; 4], 1, 1, 0.5)?;
+    finish_pending(&mut p)?;
     assert_eq!(count(&p), before + 2);
     p.save_png(&path)?;
     let collision = p.save_png(&path);
@@ -121,7 +181,9 @@ fn paused_redraw_and_source_png_preserve_display_and_pixels() -> Result<(), Stri
     assert_eq!(p.gpu.view, View::new(2.0, -1.0, 1.0));
     assert_eq!(count(&p), before + 2);
     p.clear_preview()?;
+    finish_pending(&mut p)?;
     p.clear_preview()?;
+    finish_pending(&mut p)?;
     assert_eq!(count(&p), before + 3);
     let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
         .read_info()
@@ -142,6 +204,7 @@ fn paused_redraw_and_source_png_preserve_display_and_pixels() -> Result<(), Stri
         assert_eq!(rgb, [r, g, b]);
     }
     p.set_view(1.0, 0.0, 0.0)?;
+    finish_pending(&mut p)?;
     assert_eq!(p.gpu.view, View::FULL);
     drop(pic);
     assert!(p.save_png(&path).is_err());
@@ -176,7 +239,7 @@ fn dedicated_thread_presents_and_resizes_under_hidden_parent() -> Result<(), Str
         assert!(!presenter.gpu.tone_mapping);
         for (w, h) in [(100, 200), (256, 128), (0, 0), (256, 128), (321, 243)] {
             presenter.resize(12, 34, w, h)?;
-            presenter.pump();
+            presenter.pump()?;
             assert_eq!(style().contains(WS_VISIBLE), w != 0 && h != 0);
             assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
             if w != 0 {
@@ -205,7 +268,7 @@ fn dedicated_thread_presents_and_resizes_under_hidden_parent() -> Result<(), Str
         }
         // Simulate an unavailable display while paused and keep the same frame.
         presenter.hdr_monitor.as_mut().unwrap().reject();
-        presenter.pump();
+        presenter.pump()?;
         assert!(!presenter.native_hdr_active());
         assert_eq!(
             unsafe { presenter.swap.GetDesc1() }.unwrap().Format,

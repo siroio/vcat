@@ -695,7 +695,7 @@ impl Player {
                     if list.next_file().is_none() {
                         list.rewind();
                     }
-                    display.pump();
+                    display.pump()?;
                 }
             }
         };
@@ -1106,8 +1106,12 @@ impl Player {
         let mut checked = Instant::now();
         loop {
             if let Some(display) = &mut self.display {
-                display.pump();
-                self.preview.poll(display);
+                if let Err(e) = display.pump() {
+                    self.last_error = e;
+                    self.update();
+                } else {
+                    self.preview.poll(display);
+                }
             }
             self.complete_scan(false);
             self.poll_index();
@@ -1163,6 +1167,13 @@ impl Player {
                 delay = Duration::ZERO
             } else if self.review.map.target.is_some() || self.preview.active() {
                 delay = delay.min(Duration::from_millis(6))
+            }
+            if self
+                .display
+                .as_ref()
+                .is_some_and(Presenter::present_pending)
+            {
+                delay = delay.min(Duration::from_millis(2));
             }
             match rx.recv_timeout(delay) {
                 #[cfg(test)]

@@ -634,6 +634,7 @@ fn measure_rewind() -> Result<(), String> {
         "play" => {
             movie.play();
             while movie.current().unwrap().number != Some(171) {
+                display.pump()?;
                 let wait = movie
                     .tick(display, None)?
                     .ok_or("video ended before frame 171")?;
@@ -658,13 +659,31 @@ fn measure_rewind() -> Result<(), String> {
     let mut latency = Vec::new();
     let mut worst_command = Duration::ZERO;
     let mut worst_idle = Duration::ZERO;
+    let mut submitted = Vec::new();
+    let mut pending: Option<Instant> = None;
     let start = Instant::now();
     for i in 1..=150 {
         let prev = movie.refills;
         let due = start + interval * (i - 1);
         if rate != 0 {
-            while Instant::now() < due && movie.preroll_pending() {
+            while Instant::now() < due && (movie.preroll_pending() || pending.is_some()) {
                 let before = Instant::now();
+                if let Some(requested) = pending {
+                    display.pump()?;
+                    if !display.present_pending() {
+                        submitted.push(requested.elapsed());
+                        pending = None;
+                    }
+                }
+                if !movie.preroll_pending() {
+                    if pending.is_some() {
+                        thread::sleep(
+                            Duration::from_millis(2)
+                                .min(due.saturating_duration_since(Instant::now())),
+                        );
+                    }
+                    continue;
+                }
                 movie.preroll(display);
                 worst_idle = worst_idle.max(before.elapsed());
                 peak = peak.max(movie.history.extra_bytes());
@@ -678,6 +697,12 @@ fn measure_rewind() -> Result<(), String> {
         worst_command = worst_command.max(elapsed);
         let ms = if rate == 0 { elapsed } else { due.elapsed() }.as_secs_f64() * 1e3;
         latency.push(ms);
+        pending = if display.present_pending() {
+            Some(if rate == 0 { before } else { due })
+        } else {
+            submitted.push(if rate == 0 { elapsed } else { due.elapsed() });
+            None
+        };
         if ms > 20.0 || movie.refills > prev {
             eprintln!(
                 "-{i}: {ms:.2}ms cmd={:.2?} available={} fills={} prepared={}",
@@ -703,7 +728,27 @@ fn measure_rewind() -> Result<(), String> {
         retained = retained.max(movie.reverse.retained());
         peak_local = peak_local.max(display.memory_budget().map(|m| m.usage_bytes));
     }
+    if let Some(requested) = pending {
+        let until = Instant::now() + Duration::from_secs(3);
+        while display.present_pending() {
+            if Instant::now() >= until {
+                return Err("final frame was not submitted".into());
+            }
+            thread::sleep(Duration::from_millis(2));
+            display.pump()?;
+        }
+        submitted.push(requested.elapsed());
+    }
     let total = start.elapsed();
+    let last = *submitted.last().unwrap();
+    submitted.sort();
+    eprintln!(
+        "DXGI submissions={}/150 last={last:.2?} p50={:.2?} p95={:.2?} max={:.2?}",
+        submitted.len(),
+        submitted[(submitted.len() - 1) / 2],
+        submitted[(submitted.len() - 1) * 95 / 100],
+        submitted.last().unwrap()
+    );
     eprintln!("DXGI local bytes open={open_local:?} forward={forward_local:?} peak={peak_local:?}");
     assert!(peak <= 128 * 1024 * 1024);
     assert!(retained <= movie.decoder.rewind_slots());
