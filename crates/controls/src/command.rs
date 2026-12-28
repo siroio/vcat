@@ -126,6 +126,7 @@ pub enum Command {
     VolumeDown,
     Mute,
     Repeat(Repeat),
+    Review(crate::Review),
     Step(i32),
     /// Absolute playback position in microseconds.
     Seek(i64),
@@ -154,7 +155,14 @@ pub fn parse_cli(mut args: impl Iterator<Item = OsString>) -> Result<Cli, String
         Some("--help" | "-h") => Cli::Help,
         Some("ctl") => {
             let name = args.next().ok_or("expected a command after ctl")?;
-            let arg = args.next();
+            let mut arg = args.next();
+            if matches!(name.to_str(), Some("playlist-move" | "pan" | "loop"))
+                && let Some(extra) = args.next()
+            {
+                let a = arg.as_mut().ok_or("missing first argument")?;
+                a.push(" ");
+                a.push(extra);
+            }
             Cli::Ctl(if name == "open" || name == "subtitle-add" {
                 let path = path_arg(arg)?;
                 if name == "open" {
@@ -275,12 +283,12 @@ fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
             micros(seconds)
                 .ok_or("seek expects nonnegative seconds with up to 6 fractional digits")?,
         ),
-        _ => return Err(format!("invalid command or arguments: {name}")),
+        _ => Review(crate::Review::parse(name, arg)?),
     })
 }
 
 // Keep the CLI and the pipe exact even for long durations.
-fn micros(value: &str) -> Option<i64> {
+pub(crate) fn micros(value: &str) -> Option<i64> {
     let (s, fraction) = value.split_once('.').unwrap_or((value, ""));
     if s.is_empty()
         || fraction.len() > 6
@@ -334,6 +342,7 @@ impl Command {
             VolumeDown => "volume-down".into(),
             Mute => "mute".into(),
             Repeat(mode) => format!("repeat {mode}"),
+            Review(action) => action.request()?,
             Next => "next".into(),
             Prev => "prev".into(),
             Status => "status".into(),

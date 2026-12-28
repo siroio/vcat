@@ -69,6 +69,12 @@ impl Default for Config {
                 ("right", Step(1)),
                 ("n", Next),
                 ("p", Prev),
+                ("i", Review(crate::Review::Loop(crate::LoopAction::A))),
+                ("o", Review(crate::Review::Loop(crate::LoopAction::B))),
+                ("u", Review(crate::Review::Loop(crate::LoopAction::Clear))),
+                ("l", Review(crate::Review::Loop(crate::LoopAction::Toggle))),
+                ("k", Review(crate::Review::Mark(String::new()))),
+                ("f8", Review(crate::Review::SaveFrame(None))),
                 ("esc", Quit),
             ]
             .into_iter()

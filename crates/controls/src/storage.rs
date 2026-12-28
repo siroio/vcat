@@ -100,6 +100,109 @@ impl Config {
     }
 }
 
+/// A persistent review point. An occurrence distinguishes frames with identical timestamps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Marker {
+    pub time: i64,
+    pub occurrence: usize,
+    pub label: String,
+}
+
+impl Marker {
+    fn location(file: &Path) -> Result<(PathBuf, String), String> {
+        let db = Config::path()
+            .ok_or("no configuration directory")?
+            .with_extension("markers.toml");
+        let (bytes, mtime) = stamp(file).ok_or("cannot identify the current file")?;
+        let path = std::path::absolute(file).map_err(|e| e.to_string())?;
+        Ok((
+            db,
+            format!(
+                "{}|{bytes}|{mtime}",
+                path.to_str().ok_or("invalid media path")?
+            ),
+        ))
+    }
+    pub fn load(file: &Path) -> Result<Vec<Self>, String> {
+        let (db, key) = Self::location(file)?;
+        Self::decode(&read(&db)?, &key)
+    }
+    fn decode(doc: &DocumentMut, key: &str) -> Result<Vec<Self>, String> {
+        let Some(values) = doc.get(key) else {
+            return Ok(Vec::new());
+        };
+        let invalid = "invalid marker list";
+        let mut points = Vec::new();
+        for v in values.as_array().ok_or(invalid)? {
+            let row = v.as_array().ok_or(invalid)?;
+            let time = row
+                .get(0)
+                .and_then(Value::as_integer)
+                .filter(|t| *t >= 0)
+                .ok_or(invalid)?;
+            let occurrence = row
+                .get(1)
+                .and_then(Value::as_integer)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or(invalid)?;
+            let label = row
+                .get(2)
+                .and_then(Value::as_str)
+                .ok_or(invalid)?
+                .to_owned();
+            if row.len() != 3 || label.chars().any(char::is_control) {
+                return Err(invalid.into());
+            }
+            points.push(Self {
+                time,
+                occurrence,
+                label,
+            });
+        }
+        points.sort_by_key(|p| (p.time, p.occurrence));
+        Ok(points)
+    }
+    pub fn save(file: &Path, points: &[Self]) -> Result<(), String> {
+        let (db, key) = Self::location(file)?;
+        let mut doc = read(&db)?;
+        Self::encode(&mut doc, &key, points);
+        replace(&db, &doc.to_string())
+    }
+    fn encode(doc: &mut DocumentMut, key: &str, points: &[Self]) {
+        if points.is_empty() {
+            doc.remove(key);
+            return;
+        }
+        let mut rows = Array::new();
+        for marker in points {
+            let mut row = Array::new();
+            row.push(marker.time);
+            row.push(marker.occurrence as i64);
+            row.push(marker.label.clone());
+            rows.push(row);
+        }
+        doc[key] = Item::Value(Value::Array(rows));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn marked_duplicate_pts_survive_toml_and_are_scoped_to_the_file() {
+    let mut doc = DocumentMut::new();
+    let key = r"C:\my 日本語\A.mp4|4|5";
+    let points = [0, 1].map(|occurrence| Marker {
+        time: 1_234_567,
+        occurrence,
+        label: format!("シーン \"{occurrence}\""),
+    });
+    Marker::encode(&mut doc, key, &points);
+    let mut parsed = doc.to_string().parse::<DocumentMut>().unwrap();
+    assert_eq!(Marker::decode(&parsed, key).unwrap(), points);
+    assert!(Marker::decode(&parsed, "B").unwrap().is_empty());
+    Marker::encode(&mut parsed, key, &[]);
+    assert!(!parsed.contains_key(key));
+}
+
 #[derive(Default)]
 pub struct Positions {
     path: Option<PathBuf>,

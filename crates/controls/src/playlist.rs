@@ -2,11 +2,12 @@ use std::{
     cmp::Ordering,
     fs,
     path::{self, Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Debug, Clone)]
 pub struct Playlist {
-    files: Vec<PathBuf>,
+    files: Arc<Vec<PathBuf>>,
     index: usize,
 }
 
@@ -27,7 +28,7 @@ impl Playlist {
             return Err(format!("expected a file: {}", path.display()));
         }
         Ok(Self {
-            files: vec![path],
+            files: Arc::new(vec![path]),
             index: 0,
         })
     }
@@ -65,18 +66,72 @@ impl Playlist {
         if files.is_empty() {
             return Err(format!("no videos found in {}", dir.display()));
         }
-        files.sort_unstable_by(|a, b| {
-            fn name(p: &Path) -> &[u8] {
-                p.file_name().unwrap().as_encoded_bytes()
-            }
-            natural(name(a), name(b)).then_with(|| a.cmp(b))
-        });
+        sort_files(&mut files);
         let index = if metadata.is_file() {
             files.iter().position(|p| p == &path).unwrap()
         } else {
             0
         };
-        Ok(Self { files, index })
+        Ok(Self {
+            files: Arc::new(files),
+            index,
+        })
+    }
+
+    pub fn entries(&self) -> &[PathBuf] {
+        &self.files
+    }
+
+    /// Snapshots share the same list until an edit is made.
+    pub fn same_order(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.files, &other.files)
+    }
+
+    fn check(&self, n: usize) -> Result<usize, String> {
+        n.checked_sub(1)
+            .filter(|i| *i < self.len())
+            .ok_or_else(|| "playlist index out of range".into())
+    }
+    pub fn select(&mut self, n: usize) -> Result<(), String> {
+        self.index = self.check(n)?;
+        Ok(())
+    }
+    pub fn move_entry(&mut self, from: usize, to: usize) -> Result<(), String> {
+        let (a, b) = (self.check(from)?, self.check(to)?);
+        if a == b {
+            return Ok(());
+        }
+        let files = Arc::make_mut(&mut self.files);
+        let item = files.remove(a);
+        files.insert(b, item);
+        self.index = if self.index == a {
+            b
+        } else if a < self.index && self.index <= b {
+            self.index - 1
+        } else if b <= self.index && self.index < a {
+            self.index + 1
+        } else {
+            self.index
+        };
+        Ok(())
+    }
+    pub fn remove_entry(&mut self, n: usize) -> Result<(), String> {
+        let index = self.check(n)?;
+        if index == self.index {
+            return Err("select another video before removing the current entry".into());
+        }
+        Arc::make_mut(&mut self.files).remove(index);
+        self.index -= usize::from(index < self.index);
+        Ok(())
+    }
+    pub fn reverse(&mut self) {
+        self.index = self.len() - 1 - self.index;
+        Arc::make_mut(&mut self.files).reverse();
+    }
+    pub fn sort(&mut self) {
+        let file = self.current().to_path_buf();
+        sort_files(Arc::make_mut(&mut self.files).as_mut_slice());
+        self.index = self.entries().iter().position(|f| *f == file).unwrap();
     }
 
     pub fn current(&self) -> &Path {
@@ -108,6 +163,13 @@ impl Playlist {
         self.index = self.index.checked_sub(1)?;
         Some(self.current())
     }
+}
+
+fn sort_files(files: &mut [PathBuf]) {
+    fn name(p: &Path) -> &[u8] {
+        p.file_name().unwrap_or_default().as_encoded_bytes()
+    }
+    files.sort_unstable_by(|a, b| natural(name(a), name(b)).then_with(|| a.cmp(b)));
 }
 
 fn is_video(path: &Path) -> bool {
@@ -159,6 +221,33 @@ mod tests {
             natural(b"9", b"123456789012345678901234567890"),
             Ordering::Less
         );
+    }
+
+    #[test]
+    fn queue_edits_preserve_playing_file_and_old_ui_snapshots() {
+        let list = Playlist {
+            files: Arc::new(["1", "2", "10", "11"].map(PathBuf::from).to_vec()),
+            index: 1,
+        };
+        for a in 1..=4 {
+            for b in 1..=4 {
+                let mut changed = list.clone();
+                assert!(list.same_order(&changed));
+                changed.move_entry(a, b).unwrap();
+                assert_eq!(changed.current(), Path::new("2"));
+                assert_eq!(changed.entries()[b - 1], list.entries()[a - 1]);
+                changed.reverse();
+                assert_eq!(changed.current(), Path::new("2"));
+                changed.sort();
+                assert_eq!(changed.entries(), list.entries());
+                assert!(changed.remove_entry(2).is_err());
+                changed.remove_entry(1).unwrap();
+                assert_eq!(changed.current(), Path::new("2"));
+                assert_eq!(list.len(), 4);
+                assert!(changed.move_entry(0, 1).is_err());
+                assert!(changed.select(4).is_err());
+            }
+        }
     }
 
     #[test]

@@ -3,8 +3,10 @@ mod config;
 #[cfg(windows)]
 mod pipe;
 mod playlist;
+mod review;
 mod storage;
-pub use storage::Positions;
+pub use review::{Dock, LoopAction, Review};
+pub use storage::{Marker, Positions};
 
 pub use command::{Cli, Command, Repeat, Track, VOLUME_STEP, parse_cli, parse_command};
 pub use config::Config;
