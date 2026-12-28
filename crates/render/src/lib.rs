@@ -26,11 +26,31 @@ use windows::{
     core::{Error, Interface},
 };
 
+/// DXGI's local-memory snapshot for this process on the playback adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryBudget {
+    /// Target assigned by the OS, in bytes.
+    pub budget_bytes: u64,
+    /// Process-wide usage on this adapter, including decoder and UI resources.
+    /// This can exceed the current budget.
+    pub usage_bytes: u64,
+}
+
+impl MemoryBudget {
+    fn from_dxgi(info: DXGI_QUERY_VIDEO_MEMORY_INFO) -> Option<Self> {
+        (info.Budget != 0).then_some(Self {
+            budget_bytes: info.Budget,
+            usage_bytes: info.CurrentUsage,
+        })
+    }
+}
+
 /// Keep the presenter, pictures and the child HWND on the playback thread.
 pub struct Presenter {
     // Release all back-buffer references before destroying the HWND.
     target: Option<ID3D11RenderTargetView>,
     swap: IDXGISwapChain1,
+    adapter: Option<IDXGIAdapter3>,
     gpu: Gpu,
     window: VideoWindow,
     rect: (i32, i32, u32, u32),
@@ -47,12 +67,13 @@ impl Presenter {
         let gpu = Gpu::new().map_err(|e| format!("D3D11 initialization: {e}"))?;
         let window =
             VideoWindow::new(HWND(parent_hwnd as _)).map_err(|e| format!("Video window: {e}"))?;
-        let swap = gpu
+        let (swap, adapter) = gpu
             .swap_chain(window.0)
             .map_err(|e| format!("DXGI swap chain: {e}"))?;
         Ok(Self {
             target: None,
             swap,
+            adapter,
             gpu,
             window,
             rect: (0, 0, 0, 0),
@@ -63,6 +84,21 @@ impl Presenter {
     /// Borrowed ID3D11Device. AddRef before transferring a reference to FFmpeg.
     pub fn device(&self) -> *mut c_void {
         self.gpu.device.as_raw()
+    }
+
+    /// Sample the process budget for node zero's LOCAL segment. On unified
+    /// memory GPUs this can be system RAM. NON_LOCAL is never added to it.
+    /// This CPU query does not flush the context or wait for a GPU readback.
+    /// Returns None if DXGI cannot report a usable budget.
+    pub fn memory_budget(&self) -> Option<MemoryBudget> {
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        unsafe {
+            self.adapter
+                .as_ref()?
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                .ok()?;
+        }
+        MemoryBudget::from_dxgi(info)
     }
 
     /// Drain pending child-window messages, also when playback is paused.

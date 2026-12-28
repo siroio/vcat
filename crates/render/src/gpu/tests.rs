@@ -84,10 +84,11 @@ fn array_slice_copies_survive_decoder_reuse_and_hide_coded_padding() -> Result<(
         // Slice 1 contains a 10x8 visible region surrounded by zero padding.
         let upload = |[y, u, v]: [u8; 3]| {
             let mut src = [0; 16 * 24];
-            for row in src[..16 * 8].chunks_exact_mut(16) {
+            let (rows, _) = src.as_chunks_mut::<16>();
+            for row in &mut rows[..8] {
                 row[..10].fill(y);
             }
-            for row in src[16 * 16..16 * 20].chunks_exact_mut(16) {
+            for row in &mut rows[16..20] {
                 row[..10].copy_from_slice(&[u, v].repeat(5));
             }
             let data = if format == DXGI_FORMAT_P010 {

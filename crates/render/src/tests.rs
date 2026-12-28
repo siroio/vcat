@@ -4,6 +4,24 @@ use super::*;
 use windows::{Win32::UI::WindowsAndMessaging::*, core::w};
 
 #[test]
+fn memory_budget_preserves_overcommit_and_rejects_missing_limits() {
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO {
+        Budget: 8 * 1024 * 1024 * 1024,
+        CurrentUsage: 9 * 1024 * 1024 * 1024,
+        ..Default::default()
+    };
+    assert_eq!(
+        MemoryBudget::from_dxgi(info),
+        Some(MemoryBudget {
+            budget_bytes: info.Budget,
+            usage_bytes: info.CurrentUsage,
+        })
+    );
+    info.Budget = 0;
+    assert_eq!(MemoryBudget::from_dxgi(info), None);
+}
+
+#[test]
 fn dedicated_thread_presents_and_resizes_under_hidden_parent() -> Result<(), String> {
     // Match the real split between the GPUI and playback threads. The parent
     // stays hidden for the whole test, including when the child gets WS_VISIBLE.
@@ -32,6 +50,14 @@ fn dedicated_thread_presents_and_resizes_under_hidden_parent() -> Result<(), Str
         assert!(style().contains(WS_CHILD | WS_DISABLED));
         assert!(!style().contains(WS_VISIBLE));
         assert!(!presenter.device().is_null());
+        let budget = presenter.memory_budget();
+        eprintln!("DXGI local memory: {budget:?}");
+        if let Some(budget) = budget {
+            assert!(budget.budget_bytes > 0);
+        }
+        // Lack of IDXGIAdapter3 must leave the normal rendering path available.
+        presenter.adapter = None;
+        assert_eq!(presenter.memory_budget(), None);
         let picture = presenter.upload_bgra(&[255; 4], 1, 1)?;
         presenter.show(&picture)?;
         for (w, h) in [(100, 200), (256, 128), (0, 0), (256, 128), (321, 243)] {
