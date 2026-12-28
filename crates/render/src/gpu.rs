@@ -1,0 +1,494 @@
+use std::{
+    cell::Cell,
+    rc::{Rc, Weak},
+};
+
+use windows::{
+    Win32::{
+        Foundation::{E_FAIL, E_INVALIDARG, HMODULE, HWND},
+        Graphics::{
+            Direct3D::{Fxc::D3DCompile, *},
+            Direct3D11::*,
+            Dxgi::{Common::*, *},
+        },
+    },
+    core::{Error, Interface, PCSTR, Result, s},
+};
+
+const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+const SAMPLE: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC {
+    Count: 1,
+    Quality: 0,
+};
+const SPARE_LIMIT: usize = 32 * 1024 * 1024;
+
+/// One cacheable GPU frame. Its backing texture is independent of the decoder.
+pub struct Picture(pub(crate) Rc<Frame>);
+
+impl Picture {
+    /// Estimated texture bytes, including decoder padding, a 256-byte row
+    /// alignment and 64 KiB allocation rounding. Driver overhead can vary.
+    pub fn bytes(&self) -> usize {
+        self.0.surface.bytes()
+    }
+
+    /// FFmpeg AVColorSpace and AVColorRange values, followed by pixel aspect ratio.
+    /// Unspecified SDR color defaults to limited-range BT.601 (SD) or BT.709 (HD).
+    pub fn set_video_info(
+        &mut self,
+        color_space: i32,
+        color_range: i32,
+        sar_num: i32,
+        sar_den: i32,
+    ) {
+        self.0.info.set(VideoInfo {
+            color_space,
+            full_range: color_range == 2, // AVCOL_RANGE_JPEG
+            pixel_aspect: if sar_num > 0 && sar_den > 0 {
+                sar_num as f32 / sar_den as f32
+            } else {
+                1.0
+            },
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct VideoInfo {
+    color_space: i32,
+    full_range: bool,
+    pixel_aspect: f32,
+}
+
+pub(crate) struct Frame {
+    surface: Surface,
+    width: u32,
+    height: u32,
+    info: Cell<VideoInfo>,
+    spare: Weak<Cell<Option<Surface>>>,
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        // A single extra texture amortizes resource/view creation during FIFO
+        // playback. D3D11 orders subsequent writes after any pending draws.
+        if self.surface.bytes() <= SPARE_LIMIT
+            && let Some(slot) = self.spare.upgrade()
+        {
+            slot.set(Some(self.surface.clone()));
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Surface {
+    texture: ID3D11Texture2D,
+    views: [Option<ID3D11ShaderResourceView>; 2],
+    format: DXGI_FORMAT,
+    width: u32,
+    height: u32,
+}
+
+impl Surface {
+    fn bytes(&self) -> usize {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (pitch, rows) = match self.format {
+            DXGI_FORMAT_NV12 => (w, h * 3 / 2),
+            DXGI_FORMAT_P010 => (2 * w, h * 3 / 2),
+            _ => (4 * w, h),
+        };
+        (pitch.next_multiple_of(256) * rows).next_multiple_of(65536)
+    }
+
+    fn new(device: &ID3D11Device, width: u32, height: u32, format: DXGI_FORMAT) -> Result<Self> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: SAMPLE,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let texture = create(|out| unsafe { device.CreateTexture2D(&desc, None, Some(out)) })?;
+        let view = |format| {
+            let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                    },
+                },
+            };
+            create(|out| unsafe {
+                device.CreateShaderResourceView(&texture, Some(&desc), Some(out))
+            })
+        };
+        let views = match format {
+            DXGI_FORMAT_NV12 => [
+                Some(view(DXGI_FORMAT_R8_UNORM)?),
+                Some(view(DXGI_FORMAT_R8G8_UNORM)?),
+            ],
+            DXGI_FORMAT_P010 => [
+                Some(view(DXGI_FORMAT_R16_UNORM)?),
+                Some(view(DXGI_FORMAT_R16G16_UNORM)?),
+            ],
+            _ => [Some(view(BGRA)?), None],
+        };
+        Ok(Self {
+            texture,
+            views,
+            format,
+            width,
+            height,
+        })
+    }
+}
+
+// Layout matches cbuffer Video in video.hlsl, packed as three float4 registers.
+type VideoConstants = [f32; 12];
+
+impl Frame {
+    fn constants(&self) -> VideoConstants {
+        let info = self.info.get();
+        let (w, h) = (self.width as f32, self.height as f32);
+        let (tw, th) = (self.surface.width as f32, self.surface.height as f32);
+        // NV12 uses 8-bit UNORM. P010 stores 10 useful bits at the top of
+        // each 16-bit word; perform conversion in the original code values.
+        let (offset_y, offset_uv, scale_y, scale_uv) = if self.surface.format == BGRA {
+            (0.0, 0.0, 0.0, 0.0)
+        } else {
+            let (levels, factor) = if self.surface.format == DXGI_FORMAT_P010 {
+                (65535.0 / 64.0, 4.0)
+            } else {
+                (255.0, 1.0)
+            };
+            let center = 128.0 * factor / levels;
+            if info.full_range {
+                let scale = levels / (256.0 * factor - 1.0);
+                (0.0, center, scale, scale)
+            } else {
+                (
+                    16.0 * factor / levels,
+                    center,
+                    levels / (219.0 * factor),
+                    levels / (224.0 * factor),
+                )
+            }
+        };
+        // Kr, Kb for common non-constant-luminance Y'CbCr matrices.
+        let (kr, kb) = match info.color_space {
+            1 => (0.2126, 0.0722),   // BT.709
+            5 | 6 => (0.299, 0.114), // BT.470BG / SMPTE 170M
+            7 => (0.212, 0.087),     // SMPTE 240M
+            9 => (0.2627, 0.0593),   // BT.2020 NCL
+            _ if self.height <= 576 && self.width <= 1024 => (0.299, 0.114),
+            _ => (0.2126, 0.0722),
+        };
+        [
+            w / tw,
+            h / th,
+            (w - 0.5) / tw,
+            (h - 0.5) / th,
+            (self.width.div_ceil(2) * 2 - 1) as f32 / tw,
+            (self.height.div_ceil(2) * 2 - 1) as f32 / th,
+            offset_y,
+            offset_uv,
+            scale_y,
+            scale_uv,
+            kr,
+            kb,
+        ]
+    }
+}
+
+fn viewport(w: u32, h: u32, width: u32, height: u32, pixel_aspect: f32) -> D3D11_VIEWPORT {
+    let (w, h) = (w as f32, h as f32);
+    let aspect = width as f32 * pixel_aspect / height as f32;
+    let width = (h * aspect).round().clamp(1.0, w);
+    let height = (w / aspect).round().clamp(1.0, h);
+    D3D11_VIEWPORT {
+        TopLeftX: ((w - width) * 0.5).floor(),
+        TopLeftY: ((h - height) * 0.5).floor(),
+        Width: width,
+        Height: height,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    }
+}
+
+pub(crate) struct Gpu {
+    pub device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    vertex: ID3D11VertexShader,
+    pixel: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    constants: ID3D11Buffer,
+    spare: Rc<Cell<Option<Surface>>>,
+}
+
+impl Gpu {
+    pub fn new() -> Result<Self> {
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        let device = make_device(
+            D3D_DRIVER_TYPE_HARDWARE,
+            flags | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        )
+        .or_else(|_| make_device(D3D_DRIVER_TYPE_HARDWARE, flags))
+        .or_else(|_| make_device(D3D_DRIVER_TYPE_WARP, flags))?;
+        let context = unsafe { device.GetImmediateContext()? };
+        // FFmpeg may submit video work on its own decoder threads.
+        let _ = unsafe {
+            context
+                .cast::<ID3D11Multithread>()?
+                .SetMultithreadProtected(true)
+        };
+        let vs = compile(s!("vertex"), s!("vs_4_0"))?;
+        let ps = compile(s!("pixel"), s!("ps_4_0"))?;
+        let vertex = create(|out| unsafe { device.CreateVertexShader(&vs, None, Some(out)) })?;
+        let pixel = create(|out| unsafe { device.CreatePixelShader(&ps, None, Some(out)) })?;
+        let sampler_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            ..Default::default()
+        };
+        let sampler = create(|out| unsafe { device.CreateSamplerState(&sampler_desc, Some(out)) })?;
+        let desc = D3D11_BUFFER_DESC {
+            ByteWidth: size_of::<VideoConstants>() as u32,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        let constants = create(|out| unsafe { device.CreateBuffer(&desc, None, Some(out)) })?;
+        Ok(Self {
+            device,
+            context,
+            vertex,
+            pixel,
+            sampler,
+            constants,
+            spare: Rc::default(),
+        })
+    }
+
+    pub fn swap_chain(&self, hwnd: HWND) -> Result<IDXGISwapChain1> {
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: 1,
+            Height: 1,
+            Format: BGRA,
+            SampleDesc: SAMPLE,
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            ..Default::default()
+        };
+        unsafe {
+            let dxgi = self.device.cast::<IDXGIDevice1>()?;
+            dxgi.SetMaximumFrameLatency(1)?;
+            let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+            let swap = factory.CreateSwapChainForHwnd(&self.device, hwnd, &desc, None, None)?;
+            factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
+            Ok(swap)
+        }
+    }
+
+    pub fn target(&self, texture: &ID3D11Texture2D) -> Result<ID3D11RenderTargetView> {
+        create(|out| unsafe { self.device.CreateRenderTargetView(texture, None, Some(out)) })
+    }
+
+    fn acquire(
+        &self,
+        tw: u32,
+        th: u32,
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+    ) -> Result<Picture> {
+        let surface = match self.spare.take() {
+            Some(old) if (old.width, old.height, old.format) == (tw, th, format) => old,
+            _ => Surface::new(&self.device, tw, th, format)?,
+        };
+        Ok(Picture(Rc::new(Frame {
+            surface,
+            width,
+            height,
+            spare: Rc::downgrade(&self.spare),
+            info: Cell::new(VideoInfo {
+                color_space: 2,
+                full_range: false,
+                pixel_aspect: 1.0,
+            }),
+        })))
+    }
+
+    pub fn owns(&self, picture: &Picture) -> bool {
+        picture.0.spare.as_ptr() == Rc::as_ptr(&self.spare)
+    }
+
+    pub fn copy_slice(
+        &self,
+        source: &ID3D11Texture2D,
+        slice: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<Picture> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { source.GetDesc(&mut desc) };
+        if !matches!(desc.Format, DXGI_FORMAT_NV12 | DXGI_FORMAT_P010) {
+            return Err(Error::new(
+                E_INVALIDARG,
+                format!("Unsupported decoder format {:?}", desc.Format),
+            ));
+        }
+        if slice >= desc.ArraySize
+            || desc.MipLevels != 1
+            || desc.SampleDesc.Count != 1
+            || w == 0
+            || h == 0
+            || w > desc.Width
+            || h > desc.Height
+            || unsafe { source.GetDevice()? } != self.device
+        {
+            return Err(Error::new(
+                E_INVALIDARG,
+                "Invalid decoder device, size or array slice",
+            ));
+        }
+        let frame = self.acquire(desc.Width, desc.Height, desc.Format, w, h)?;
+        unsafe {
+            self.context.CopySubresourceRegion(
+                &frame.0.surface.texture,
+                0,
+                0,
+                0,
+                0,
+                source,
+                slice,
+                None,
+            );
+        }
+        Ok(frame)
+    }
+
+    pub fn upload_bgra(&self, bytes: &[u8], w: u32, h: u32) -> Result<Picture> {
+        if w == 0
+            || h == 0
+            || w.max(h) > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
+            || bytes.len() != (w * h * 4) as usize
+        {
+            return Err(Error::new(
+                E_INVALIDARG,
+                "Expected tightly packed BGRA pixels",
+            ));
+        }
+        let frame = self.acquire(w, h, BGRA, w, h)?;
+        unsafe {
+            self.context.UpdateSubresource(
+                &frame.0.surface.texture,
+                0,
+                None,
+                bytes.as_ptr().cast(),
+                w * 4,
+                0,
+            );
+        }
+        Ok(frame)
+    }
+
+    pub fn draw(&self, target: &ID3D11RenderTargetView, w: u32, h: u32, frame: Option<&Frame>) {
+        let ctx = &self.context;
+        unsafe { ctx.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0]) };
+        let Some(frame) = frame else { return };
+        let view = viewport(
+            w,
+            h,
+            frame.width,
+            frame.height,
+            frame.info.get().pixel_aspect,
+        );
+        let params = frame.constants();
+        unsafe {
+            ctx.UpdateSubresource(&self.constants, 0, None, params.as_ptr().cast(), 0, 0);
+            ctx.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
+            ctx.RSSetViewports(Some(&[view]));
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&self.vertex, None);
+            ctx.PSSetShader(&self.pixel, None);
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            ctx.PSSetShaderResources(0, Some(&frame.surface.views));
+            ctx.Draw(3, 0);
+            ctx.PSSetShaderResources(0, Some(&[None, None]));
+            ctx.OMSetRenderTargets(None, None);
+        }
+    }
+}
+
+fn create<T>(f: impl FnOnce(*mut Option<T>) -> Result<()>) -> Result<T> {
+    let mut resource = None;
+    f(&mut resource)?;
+    resource.ok_or_else(|| Error::new(E_FAIL, "D3D11 returned no resource"))
+}
+
+fn make_device(driver: D3D_DRIVER_TYPE, flags: D3D11_CREATE_DEVICE_FLAG) -> Result<ID3D11Device> {
+    create(|out| unsafe {
+        D3D11CreateDevice(
+            None,
+            driver,
+            HMODULE::default(),
+            flags,
+            Some(&[
+                D3D_FEATURE_LEVEL_11_0,
+                D3D_FEATURE_LEVEL_10_1,
+                D3D_FEATURE_LEVEL_10_0,
+            ]),
+            D3D11_SDK_VERSION,
+            Some(out),
+            None,
+            None,
+        )
+    })
+}
+
+fn compile(entry: PCSTR, profile: PCSTR) -> Result<Vec<u8>> {
+    const SOURCE: &[u8] = include_bytes!("video.hlsl");
+    let mut errors = None;
+    let code = create(|out| unsafe {
+        D3DCompile(
+            SOURCE.as_ptr().cast(),
+            SOURCE.len(),
+            s!("video.hlsl"),
+            None,
+            None,
+            entry,
+            profile,
+            0,
+            0,
+            out,
+            Some(&mut errors),
+        )
+    });
+    let bytes = |blob: ID3DBlob| unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+            .to_vec()
+    };
+    match (code, errors) {
+        (Ok(blob), _) => Ok(bytes(blob)),
+        (Err(error), Some(log)) => Err(Error::new(
+            error.code(),
+            String::from_utf8_lossy(&bytes(log)),
+        )),
+        (Err(error), None) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests;
