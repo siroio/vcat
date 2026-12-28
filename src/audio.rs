@@ -3,6 +3,9 @@ use std::path::Path;
 use vcat_decode::AudioStream;
 use windows::Win32::{Media::Audio::*, System::Com::*};
 
+mod endpoint;
+use endpoint::output_error;
+
 const RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
 const SAMPLE_BYTES: u16 = (CHANNELS * size_of::<f32>()) as u16;
@@ -105,6 +108,15 @@ impl Drop for ComApartment {
     }
 }
 
+/// Active render endpoint IDs and localized names. No audio clients are
+/// activated. Calling this on demand also works outside the playback thread.
+pub fn output_devices() -> Result<Vec<(String, String)>, String> {
+    // Balance a successful COM initialization, including nested MTA calls.
+    // A UI thread already in an STA keeps its existing apartment.
+    let _apartment = ComApartment::open();
+    endpoint::list().map_err(output_error)
+}
+
 pub struct Audio {
     stream: AudioStream,
     client: IAudioClient,
@@ -121,6 +133,17 @@ pub struct Audio {
 
 impl Audio {
     pub fn open(path: &Path, track: Option<usize>, speed: f64) -> Result<Self, String> {
+        Self::open_on(path, track, speed, None)
+    }
+
+    /// Use the multimedia default for None. Never silently reroute a selected
+    /// endpoint to another device or change Windows audio settings.
+    pub fn open_on(
+        path: &Path,
+        track: Option<usize>,
+        speed: f64,
+        endpoint: Option<&str>,
+    ) -> Result<Self, String> {
         let stream = AudioStream::open(path, RATE, track, speed)?;
         let format = WAVEFORMATEX {
             wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
@@ -135,10 +158,8 @@ impl Audio {
         // remain alive throughout Initialize. WASAPI does the endpoint conversion.
         let init = || -> windows::core::Result<_> {
             unsafe {
-                let devices: IMMDeviceEnumerator =
-                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                let endpoint = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
-                let client: IAudioClient = endpoint.Activate(CLSCTX_ALL, None)?;
+                let device = endpoint::select(endpoint)?;
+                let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
                 client.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
@@ -152,7 +173,7 @@ impl Audio {
                 Ok((client, renderer, capacity))
             }
         };
-        let (client, renderer, capacity) = init().map_err(|e| e.to_string())?;
+        let (client, renderer, capacity) = init().map_err(output_error)?;
         Ok(Self {
             stream,
             client,
@@ -211,7 +232,7 @@ impl Audio {
         self.written = 0;
         self.pump()?;
         unsafe {
-            self.client.Start().map_err(|e| e.to_string())?;
+            self.client.Start().map_err(output_error)?;
         }
         self.playing = true;
         Ok(())
@@ -220,7 +241,7 @@ impl Audio {
     /// Return the media time of the next sample to be played. After the audio
     /// track drains, the video scheduler continues with its monotonic clock.
     pub fn pump(&mut self) -> Result<Option<i64>, String> {
-        let queued = unsafe { self.client.GetCurrentPadding() }.map_err(|e| e.to_string())?;
+        let queued = unsafe { self.client.GetCurrentPadding() }.map_err(output_error)?;
         let played = self.written - i64::from(queued);
         self.meter.advance(played);
         let mut room = self.capacity.saturating_sub(queued);
@@ -238,7 +259,7 @@ impl Audio {
             // SAFETY: count <= free WASAPI frames. Every frame contains two
             // f32 values and pending contains at least that many samples.
             unsafe {
-                let dst = self.renderer.GetBuffer(count).map_err(|e| e.to_string())?;
+                let dst = self.renderer.GetBuffer(count).map_err(output_error)?;
                 let samples = count as usize * CHANNELS;
                 if self.gain == 0.0 {
                     std::ptr::write_bytes(dst, 0, samples * size_of::<f32>());
@@ -255,7 +276,7 @@ impl Audio {
                 }
                 self.renderer
                     .ReleaseBuffer(count, 0)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(output_error)?;
             }
             let end = self.offset + count as usize * CHANNELS;
             if self.gain > 0. {
