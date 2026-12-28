@@ -127,3 +127,110 @@ fn array_slice_copies_survive_decoder_reuse_and_hide_coded_padding() -> Result<(
     }
     Ok(())
 }
+
+fn p010(gpu: &Gpu, [y, cb, cr]: [u16; 3]) -> Result<Picture> {
+    let mut planes = [y << 6; 16 * 24];
+    for pair in planes[16 * 16..].as_chunks_mut::<2>().0 {
+        *pair = [cb << 6, cr << 6];
+    }
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: 16,
+        Height: 16,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_P010,
+        SampleDesc: SAMPLE,
+        ..Default::default()
+    };
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: planes.as_ptr().cast(),
+        SysMemPitch: 32,
+        ..Default::default()
+    };
+    let source =
+        create(|out| unsafe { gpu.device.CreateTexture2D(&desc, Some(&data), Some(out)) })?;
+    let mut picture = gpu.copy_slice(&source, 0, 16, 16)?;
+    picture.set_video_info(9, 1, 1, 1);
+    Ok(picture)
+}
+
+fn assert_pixel(gpu: &Gpu, pic: &Picture, expected: [u8; 4]) -> Result<()> {
+    let pixel = render(gpu, pic, 1, 1)?[0];
+    assert!(
+        pixel.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+        "got BGRA {pixel:?}, wanted {expected:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn pq_and_hlg_neutral_ramps_and_hdr_peak_metadata() -> Result<()> {
+    let gpu = Gpu::new()?;
+    // Independent double-precision reference vectors using BT.2100 EOTFs,
+    // BT.2390's full Hermite polynomial and the sRGB transfer function.
+    // Columns: 10-bit limited Y, PQ 1000, PQ 4000, HLG, unmodified SDR.
+    for (y, pq, pq4000, hlg, sdr) in [
+        (64, 0, 0, 0, 0),
+        (128, 5, 5, 16, 19),
+        (256, 51, 51, 75, 56),
+        (410, 150, 142, 146, 101),
+        (509, 217, 196, 184, 130),
+        (573, 241, 222, 204, 148),
+        (640, 253, 240, 224, 168),
+        (721, 255, 251, 241, 191),
+        (855, 255, 255, 254, 230),
+        (940, 255, 255, 255, 255),
+    ] {
+        let mut pic = p010(&gpu, [y, 512, 512])?;
+        for (trc, peak, level) in [
+            (16, 0.0, pq),
+            (16, 4000.0, pq4000),
+            (18, 4000.0, hlg),
+            (1, 1000.0, sdr),
+        ] {
+            pic.set_hdr_info(trc, 9, peak);
+            assert_pixel(&gpu, &pic, [level, level, level, 255])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hdr_color_conversion_and_bypass_apply_to_cached_picture() -> Result<()> {
+    let mut gpu = Gpu::new()?;
+    let mut pic = p010(&gpu, [440, 490, 530])?;
+    for (trc, primaries, expected) in [
+        (16, 9, [133, 163, 219, 255]),
+        (16, 2, [133, 163, 219, 255]), // missing primaries, BT.2020 matrix
+        (16, 1, [138, 168, 200, 255]),
+        (16, 12, [134, 166, 206, 255]),
+        (18, 9, [141, 155, 177, 255]),
+    ] {
+        pic.set_hdr_info(trc, primaries, 1000.0);
+        assert_pixel(&gpu, &pic, expected)?;
+        gpu.tone_mapping = false;
+        assert_pixel(&gpu, &pic, [98, 108, 117, 255])?;
+        gpu.tone_mapping = true;
+    }
+    Ok(())
+}
+
+#[test]
+fn cpu_rgb10_and_gpu_p010_match_after_gamut_compression() -> Result<()> {
+    let gpu = Gpu::new()?;
+    // Same test color as the decoder's FFV1 fixture with unused X bits set.
+    let rgb10 = (637_u32 | (376 << 10) | (285 << 20) | (3 << 30)).to_le_bytes();
+    let mut cpu = gpu.upload_rgb10(&rgb10, 1, 1)?;
+    let mut hw = p010(&gpu, [440, 440, 630])?;
+    for (trc, expected) in [(16, [204, 202, 255, 255]), (18, [119, 133, 255, 255])] {
+        for pic in [&mut cpu, &mut hw] {
+            pic.set_hdr_info(trc, 9, 1000.0);
+            assert_pixel(&gpu, pic, expected)?;
+        }
+    }
+    // A decoder incapable of RGB10 can still supply coarse HDR samples.
+    let mut bgra = gpu.upload_bgra(&[109, 121, 128, 0], 1, 1)?;
+    bgra.set_hdr_info(16, 9, f32::NAN);
+    assert_pixel(&gpu, &bgra, [153, 195, 242, 255])?;
+    Ok(())
+}

@@ -170,6 +170,29 @@ impl Presenter {
             .map_err(|e| self.device_error("BGRA upload", e))
     }
 
+    /// Upload a top-down FFmpeg X2BGR10LE frame. The shader ignores the two
+    /// high padding bits and preserves the ten-bit transfer-encoded samples.
+    pub fn upload_rgb10(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Picture, String> {
+        self.gpu
+            .upload_rgb10(bytes, width, height)
+            .map_err(|e| self.device_error("RGB10 upload", e))
+    }
+
+    /// When enabled (default), tone map PQ and HLG onto the SDR swap chain.
+    /// Disabling this bypasses HDR processing. It does not enable HDR output.
+    pub fn set_tone_mapping(&mut self, enabled: bool) -> Result<(), String> {
+        if self.gpu.tone_mapping == enabled {
+            return Ok(());
+        }
+        self.gpu.tone_mapping = enabled;
+        self.redraw()
+    }
+
     /// Present a cached frame. Keep it alive for repaint while paused.
     pub fn show(&mut self, image: &Picture) -> Result<(), String> {
         if !self.gpu.owns(image) {

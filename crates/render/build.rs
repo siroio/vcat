@@ -16,7 +16,7 @@ fn main() {
         })
         .expect("Install the Windows SDK or set GPUI_FXC_PATH to fxc.exe");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    for (entry, profile) in [("vertex", "vs_4_0"), ("pixel", "ps_4_0")] {
+    for (entry, profile) in [("vertex", "vs_4_0"), ("pixel", "ps_4_0"), ("hdr", "ps_4_0")] {
         let status = Command::new(&fxc)
             .args(["/nologo", "/O3", "/T", profile, "/E", entry, "/Fo"])
             .arg(out.join(format!("{entry}.cso")))

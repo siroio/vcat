@@ -60,6 +60,8 @@ fn dedicated_thread_presents_and_resizes_under_hidden_parent() -> Result<(), Str
         assert_eq!(presenter.memory_budget(), None);
         let picture = presenter.upload_bgra(&[255; 4], 1, 1)?;
         presenter.show(&picture)?;
+        presenter.set_tone_mapping(false)?;
+        assert!(!presenter.gpu.tone_mapping);
         for (w, h) in [(100, 200), (256, 128), (0, 0), (256, 128), (321, 243)] {
             presenter.resize(12, 34, w, h)?;
             presenter.pump();
@@ -71,6 +73,8 @@ fn dedicated_thread_presents_and_resizes_under_hidden_parent() -> Result<(), Str
                 assert!(presenter.last.ptr_eq(&Rc::downgrade(&picture.0)));
             }
         }
+        presenter.set_tone_mapping(true)?;
+        assert!(presenter.gpu.tone_mapping);
         assert!(presenter.resize(0, 0, u32::MAX, 1).is_err());
         drop(picture);
         assert!(presenter.last.upgrade().is_none());

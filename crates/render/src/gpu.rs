@@ -16,6 +16,7 @@ use windows::{
 };
 
 const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+const RGB10: DXGI_FORMAT = DXGI_FORMAT_R10G10B10A2_UNORM;
 const SAMPLE: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC {
     Count: 1,
     Quality: 0,
@@ -49,8 +50,47 @@ impl Picture {
             } else {
                 1.0
             },
+            hdr: self.0.info.get().hdr,
         });
     }
+
+    /// Attach FFmpeg transfer, primaries and optional peak luminance (cd/m²).
+    /// Only explicit PQ and HLG transfer characteristics activate tone mapping.
+    pub fn set_hdr_info(&mut self, color_trc: i32, color_primaries: i32, peak_nits: f32) {
+        let mut info = self.0.info.get();
+        info.hdr = match color_trc {
+            16 | 18 => {
+                // HLG is scene-referred. Use the 1000 cd/m², gamma 1.2 reference
+                // display. Also use 1000 as the fallback for untagged PQ peaks.
+                let hlg = color_trc == 18;
+                let peak = if !hlg && (1.0..=10000.0).contains(&peak_nits) {
+                    peak_nits.max(100.0)
+                } else {
+                    1000.0
+                };
+                Some(HdrInfo {
+                    hlg,
+                    primaries: color_primaries,
+                    peak_pq: pq_code(peak),
+                })
+            }
+            _ => None,
+        };
+        self.0.info.set(info);
+    }
+}
+
+// ST 2084 inverse EOTF. Compute the constant peak once per cached frame.
+fn pq_code(nits: f32) -> f32 {
+    let p = (nits as f64 / 10000.0).powf(2610.0 / 16384.0);
+    ((3424.0 / 4096.0 + 2413.0 / 128.0 * p) / (1.0 + 2392.0 / 128.0 * p)).powf(2523.0 / 32.0) as f32
+}
+
+#[derive(Clone, Copy)]
+struct HdrInfo {
+    hlg: bool,
+    primaries: i32,
+    peak_pq: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -58,6 +98,7 @@ struct VideoInfo {
     color_space: i32,
     full_range: bool,
     pixel_aspect: f32,
+    hdr: Option<HdrInfo>,
 }
 
 pub(crate) struct Frame {
@@ -136,7 +177,7 @@ impl Surface {
                 Some(view(DXGI_FORMAT_R16_UNORM)?),
                 Some(view(DXGI_FORMAT_R16G16_UNORM)?),
             ],
-            _ => [Some(view(BGRA)?), None],
+            _ => [Some(view(format)?), None],
         };
         Ok(Self {
             texture,
@@ -148,8 +189,8 @@ impl Surface {
     }
 }
 
-// Layout matches cbuffer Video in video.hlsl, packed as three float4 registers.
-type VideoConstants = [f32; 12];
+// Layout matches cbuffer Video in video.hlsl, packed as four float4 registers.
+type VideoConstants = [f32; 16];
 
 impl Frame {
     fn constants(&self) -> VideoConstants {
@@ -158,26 +199,40 @@ impl Frame {
         let (tw, th) = (self.surface.width as f32, self.surface.height as f32);
         // NV12 uses 8-bit UNORM. P010 stores 10 useful bits at the top of
         // each 16-bit word; perform conversion in the original code values.
-        let (offset_y, offset_uv, scale_y, scale_uv) = if self.surface.format == BGRA {
-            (0.0, 0.0, 0.0, 0.0)
-        } else {
-            let (levels, factor) = if self.surface.format == DXGI_FORMAT_P010 {
-                (65535.0 / 64.0, 4.0)
+        let (offset_y, offset_uv, scale_y, scale_uv) =
+            if matches!(self.surface.format, BGRA | RGB10) {
+                (0.0, 0.0, 0.0, 0.0)
             } else {
-                (255.0, 1.0)
+                let (levels, factor) = if self.surface.format == DXGI_FORMAT_P010 {
+                    (65535.0 / 64.0, 4.0)
+                } else {
+                    (255.0, 1.0)
+                };
+                let center = 128.0 * factor / levels;
+                if info.full_range {
+                    let scale = levels / (256.0 * factor - 1.0);
+                    (0.0, center, scale, scale)
+                } else {
+                    (
+                        16.0 * factor / levels,
+                        center,
+                        levels / (219.0 * factor),
+                        levels / (224.0 * factor),
+                    )
+                }
             };
-            let center = 128.0 * factor / levels;
-            if info.full_range {
-                let scale = levels / (256.0 * factor - 1.0);
-                (0.0, center, scale, scale)
-            } else {
-                (
-                    16.0 * factor / levels,
-                    center,
-                    levels / (219.0 * factor),
-                    levels / (224.0 * factor),
-                )
-            }
+        // Primaries and the YUV matrix are distinct metadata. Assume BT.2020
+        // on HDR with missing primaries unless explicitly signalled as BT.709.
+        let (hlg, primaries, peak_pq) = if let Some(hdr) = info.hdr {
+            let primaries = match hdr.primaries {
+                9 => 9.0,   // BT.2020
+                12 => 12.0, // P3-D65
+                2 if info.color_space != 1 => 9.0,
+                _ => 1.0, // BT.709
+            };
+            (f32::from(hdr.hlg), primaries, hdr.peak_pq)
+        } else {
+            (0.0, 0.0, 0.0)
         };
         // Kr, Kb for common non-constant-luminance Y'CbCr matrices.
         let (kr, kb) = match info.color_space {
@@ -185,6 +240,7 @@ impl Frame {
             5 | 6 => (0.299, 0.114), // BT.470BG / SMPTE 170M
             7 => (0.212, 0.087),     // SMPTE 240M
             9 => (0.2627, 0.0593),   // BT.2020 NCL
+            2 if primaries == 9.0 => (0.2627, 0.0593),
             _ if self.height <= 576 && self.width <= 1024 => (0.299, 0.114),
             _ => (0.2126, 0.0722),
         };
@@ -201,6 +257,10 @@ impl Frame {
             scale_uv,
             kr,
             kb,
+            hlg,
+            primaries,
+            peak_pq,
+            0.0,
         ]
     }
 }
@@ -225,6 +285,8 @@ pub(crate) struct Gpu {
     context: ID3D11DeviceContext,
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
+    hdr: ID3D11PixelShader,
+    pub tone_mapping: bool,
     sampler: ID3D11SamplerState,
     constants: ID3D11Buffer,
     spare: Rc<Cell<Option<Surface>>>,
@@ -248,8 +310,10 @@ impl Gpu {
         };
         let vs = include_bytes!(concat!(env!("OUT_DIR"), "/vertex.cso"));
         let ps = include_bytes!(concat!(env!("OUT_DIR"), "/pixel.cso"));
+        let hdr_ps = include_bytes!(concat!(env!("OUT_DIR"), "/hdr.cso"));
         let vertex = create(|out| unsafe { device.CreateVertexShader(vs, None, Some(out)) })?;
         let pixel = create(|out| unsafe { device.CreatePixelShader(ps, None, Some(out)) })?;
+        let hdr = create(|out| unsafe { device.CreatePixelShader(hdr_ps, None, Some(out)) })?;
         let sampler_desc = D3D11_SAMPLER_DESC {
             Filter: D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
             AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -271,6 +335,8 @@ impl Gpu {
             context,
             vertex,
             pixel,
+            hdr,
+            tone_mapping: true,
             sampler,
             constants,
             spare: Rc::default(),
@@ -327,6 +393,7 @@ impl Gpu {
                 color_space: 2,
                 full_range: false,
                 pixel_aspect: 1.0,
+                hdr: None,
             }),
         })))
     }
@@ -381,6 +448,14 @@ impl Gpu {
     }
 
     pub fn upload_bgra(&self, bytes: &[u8], w: u32, h: u32) -> Result<Picture> {
+        self.upload_rgb(bytes, w, h, BGRA)
+    }
+
+    pub fn upload_rgb10(&self, bytes: &[u8], w: u32, h: u32) -> Result<Picture> {
+        self.upload_rgb(bytes, w, h, RGB10)
+    }
+
+    fn upload_rgb(&self, bytes: &[u8], w: u32, h: u32, format: DXGI_FORMAT) -> Result<Picture> {
         if w == 0
             || h == 0
             || w.max(h) > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
@@ -388,10 +463,10 @@ impl Gpu {
         {
             return Err(Error::new(
                 E_INVALIDARG,
-                "Expected tightly packed BGRA pixels",
+                "Expected tightly packed 32-bit RGB pixels",
             ));
         }
-        let frame = self.acquire(w, h, BGRA, w, h)?;
+        let frame = self.acquire(w, h, format, w, h)?;
         unsafe {
             self.context.UpdateSubresource(
                 &frame.0.surface.texture,
@@ -417,13 +492,18 @@ impl Gpu {
             frame.info.get().pixel_aspect,
         );
         let params = frame.constants();
+        let pixel = if self.tone_mapping && frame.info.get().hdr.is_some() {
+            &self.hdr
+        } else {
+            &self.pixel
+        };
         unsafe {
             ctx.UpdateSubresource(&self.constants, 0, None, params.as_ptr().cast(), 0, 0);
             ctx.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
             ctx.RSSetViewports(Some(&[view]));
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.VSSetShader(&self.vertex, None);
-            ctx.PSSetShader(&self.pixel, None);
+            ctx.PSSetShader(pixel, None);
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             ctx.PSSetShaderResources(0, Some(&frame.surface.views));

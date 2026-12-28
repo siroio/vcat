@@ -212,6 +212,12 @@ pub struct Frame {
     /// Sample aspect ratio, or a zero numerator when unspecified.
     pub sar_num: i32,
     pub sar_den: i32,
+    /// FFmpeg AVColorTransferCharacteristic and AVColorPrimaries.
+    pub color_trc: i32,
+    pub color_primaries: i32,
+    /// MaxCLL or mastering display peak, in cd/m². Zero means unspecified.
+    pub peak_nits: f32,
+    rgb10: c_int,
 }
 
 impl Frame {
@@ -220,10 +226,22 @@ impl Frame {
         (!self.texture.is_null()).then_some((self.texture, self.index))
     }
 
-    /// Tightly packed BGRA8, top row first. Hardware surfaces stay on the GPU.
+    /// Tightly packed BGRA8, top row first. A fallback for HDR sources whose
+    /// pixel format cannot be converted to RGB10 by this libswscale build.
     pub fn bgra(&self) -> Option<&[u8]> {
+        self.pixels(false)
+    }
+
+    /// CPU HDR frames in little-endian X2BGR10, with R in bits 0..9. The
+    /// transfer curve is still PQ or HLG. Hardware surfaces stay on the GPU.
+    pub fn rgb10(&self) -> Option<&[u8]> {
+        self.pixels(true)
+    }
+
+    fn pixels(&self, rgb10: bool) -> Option<&[u8]> {
         // The private byte count is independent of the public dimensions.
-        (!self.bytes.is_null()).then(|| unsafe { slice::from_raw_parts(self.bytes, self.len) })
+        (!self.bytes.is_null() && (self.rgb10 != 0) == rgb10)
+            .then(|| unsafe { slice::from_raw_parts(self.bytes, self.len) })
     }
 }
 
