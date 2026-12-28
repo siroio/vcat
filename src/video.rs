@@ -534,8 +534,21 @@ impl Movie {
     }
 
     /// Returns the time until the next video update, or None at end of stream.
-    pub fn tick(&mut self, display: &mut Presenter) -> Result<Option<Duration>, String> {
+    pub fn tick(
+        &mut self,
+        display: &mut Presenter,
+        region: Option<(i64, i64)>,
+    ) -> Result<Option<Duration>, String> {
         let now = self.position();
+        if let Some((a, b)) = region
+            && (now >= b || self.current().is_some_and(|s| s.us < a || s.us >= b))
+        {
+            self.seek(a, display)?;
+            if self.current().is_none_or(|sample| sample.us >= b) {
+                return Err("区間内に表示できるコマがありません".into());
+            }
+            return Ok(Some(Duration::ZERO));
+        }
         if self.history.at_end() && self.pending.is_none() {
             self.pending = self.take_next()?;
         }
@@ -544,6 +557,15 @@ impl Movie {
         } else {
             self.history.next().map(|s| s.us)
         };
+        // B is exclusive: wake for a loop boundary even if no frame starts
+        // exactly at B, and do not flash the first frame outside the region.
+        if let Some((_, b)) = region
+            && next_pts.is_none_or(|t| t >= b)
+        {
+            return Ok(Some(Duration::from_micros(
+                (b.saturating_sub(now) as f64 / self.speed).ceil() as u64,
+            )));
+        }
         let Some(next) = next_pts else {
             if let Some(s) = self.current()
                 && now < s.us.saturating_add(s.duration.max(1))
