@@ -52,6 +52,7 @@ pub struct Snapshot {
     pub audio_track: usize,
     pub audio_labels: Arc<[String]>,
     pub subtitle: usize,
+    pub subtitle_overlay: bool,
     pub sub_labels: Arc<[String]>,
     pub caption: String,
     pub volume: u8,
@@ -438,6 +439,7 @@ impl Player {
             saved: self.saved,
             panel_request: self.panel_request,
             subtitle: self.subtitles.index(),
+            subtitle_overlay: self.subtitles.overlay_active(),
             sub_labels: self.sub_labels.clone(),
             caption: self.caption.clone(),
             hdr: "none",
@@ -534,6 +536,10 @@ impl Player {
             .media_time()
             .saturating_sub(i64::from(self.config.subtitle_delay) * 1000);
         let mut changed = self.subtitles.poll(time);
+        if let (Some(display), Some(frame)) = (&mut self.display, movie.current()) {
+            self.subtitles
+                .present(time, frame.image.display_aspect(), movie.playing(), display);
+        }
         if changed || self.sub_labels.len() != self.subtitles.count() {
             self.sub_labels = self.subtitles.tracks().into();
         }
@@ -558,6 +564,7 @@ impl Player {
         self.movie = None;
         if let Some(d) = &mut self.display {
             self.preview.clear(d);
+            d.clear_subtitle()?;
         }
         self.preview = Preview::default();
         let was_zoomed = self.review.info.zoom != 100;

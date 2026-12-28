@@ -450,7 +450,7 @@ impl View {
     fn drop_files(&mut self, paths: &ExternalPaths, _: &mut Window, _: &mut Context<Self>) {
         if let Some(p) = paths.0.first() {
             let subtitle = p.extension().is_some_and(|ext| {
-                ["srt", "vtt", "webvtt", "ass", "ssa"]
+                ["srt", "vtt", "webvtt", "ass", "ssa", "sup", "idx", "sub"]
                     .iter()
                     .any(|x| ext.eq_ignore_ascii_case(x))
             });
@@ -501,14 +501,14 @@ impl Render for View {
             .min(stage / 12.)
             .min(content / 6.)
             .max(12.);
-        let caption = if self.state.subtitle > 0 {
+        let caption = if self.state.subtitle > 0 && !self.state.subtitle_overlay {
             font * 2.7 + 10.
         } else {
             0.
         };
         let video = (content - caption).max(0.);
         // Snap both edges independently, exactly like GPUI. The D3D child is
-        // a sibling of the title bar, subtitles and transport, never an overlay.
+        // a sibling of the title bar, text caption strip and transport.
         let rect = if loaded {
             video_rect(top, stage, video, scale)
         } else {
