@@ -184,8 +184,10 @@ impl Drop for Frame {
 
 pub struct AudioDecoder {
     input: Input,
-    sample_rate: u32,
-    trim_until_us: Option<i64>,
+    // Wide arithmetic keeps i64 PTS × sample rate in range.
+    rate: i128,
+    trim_before: i128,
+    next_sample: Option<i128>,
 }
 
 pub struct AudioFrame {
@@ -203,8 +205,9 @@ impl AudioDecoder {
         let input = unsafe { Input::open(path, ptr::null_mut(), rate) }?;
         Ok(Self {
             input,
-            sample_rate,
-            trim_until_us: Some(0),
+            rate: i128::from(sample_rate),
+            trim_before: 0,
+            next_sample: None,
         })
     }
 
@@ -213,7 +216,8 @@ impl AudioDecoder {
     pub fn seek(&mut self, time_us: i64) -> Result<(), String> {
         let target = time_us.max(0);
         self.input.seek(target - 100_000)?;
-        self.trim_until_us = Some(target);
+        self.trim_before = (i128::from(target) * self.rate + 999_999) / 1_000_000;
+        self.next_sample = None;
         Ok(())
     }
 
@@ -227,18 +231,23 @@ impl AudioDecoder {
                 return Ok(None);
             }
 
-            let rate = i128::from(self.sample_rate);
-            let mut skip = 0;
-            if let Some(target) = self.trim_until_us {
-                let delta = i128::from(target.saturating_sub(pts_us).max(0));
-                let frames = (delta * rate + 999_999) / 1_000_000;
-                if frames >= count as i128 {
-                    continue;
-                }
-                skip = frames as usize;
-                pts_us = pts_us.saturating_add((frames * 1_000_000 / rate) as i64);
-                self.trim_until_us = None;
+            // Millisecond container timestamps (e.g. Matroska) otherwise
+            // cause audible gaps or overlaps between consecutive packets.
+            let timestamp = (i128::from(pts_us) * self.rate + 500_000).div_euclid(1_000_000);
+            let start = self
+                .next_sample
+                .filter(|&next| (timestamp - next).abs() * 1000 <= self.rate)
+                .unwrap_or(timestamp);
+            let end = start + count as i128;
+            self.next_sample = Some(end);
+            if end <= self.trim_before {
+                continue;
             }
+            let first = start.max(self.trim_before);
+            let skip = (first - start) as usize;
+            // Round up so floor(pts_us * rate / 1e6) recovers the exact sample.
+            let pts_us = i64::try_from((first * 1_000_000 + self.rate - 1) / self.rate)
+                .map_err(|_| "Audio timestamp out of range")?;
             // The C context owns this stereo buffer until its next decode.
             let data = unsafe { slice::from_raw_parts(samples, count * 2) };
             return Ok(Some(AudioFrame {

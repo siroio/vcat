@@ -118,6 +118,144 @@ fn variable_frame_spacing_uses_pts() {
 }
 
 #[test]
+fn duplicate_pts_and_unaligned_bgra_rows_keep_frame_identity() {
+    let clip = Clip::generate(
+        "duplicate.mkv",
+        &[
+            "-i",
+            "testsrc=s=65x47:r=8:d=1",
+            "-vf",
+            "format=bgra,setpts=floor(N/2)*2",
+            "-fps_mode",
+            "passthrough",
+            "-c:v",
+            "ffv1",
+        ],
+    );
+    let mut d = unsafe { Decoder::open(&clip.0, ptr::null_mut()) }.unwrap();
+    let mut first = Vec::new();
+    for tick in 0..4 {
+        let a = d.next_frame().unwrap().unwrap();
+        let b = d.next_frame().unwrap().unwrap();
+        assert_eq!(a.pts_us, tick * 250_000);
+        assert_eq!(b.pts_us, a.pts_us);
+        assert_eq!(a.bgra().unwrap().len(), 65 * 47 * 4);
+        assert!(a.bgra() != b.bgra());
+        first.push(a);
+    }
+    assert!(d.next_frame().unwrap().is_none());
+    for reference in first.iter().rev() {
+        d.seek(reference.pts_us).unwrap();
+        let mut actual = d.next_frame().unwrap().unwrap();
+        while actual.pts_us < reference.pts_us {
+            actual = d.next_frame().unwrap().unwrap();
+        }
+        assert!(
+            actual.bgra() == reference.bgra(),
+            "duplicate PTS {}",
+            reference.pts_us
+        );
+    }
+}
+
+#[test]
+fn raw_video_without_timestamps_uses_frame_durations() {
+    for (name, codec, rate, n, period, divisor) in [
+        ("raw.h264", "libopenh264", "25", 50, 40_000, 1),
+        ("raw.m2v", "mpeg2video", "30000/1001", 60, 1_001_000, 30),
+    ] {
+        let source = format!("testsrc2=s=160x96:r={rate}:d=2");
+        let clip = Clip::generate(name, &["-i", &source, "-c:v", codec, "-g", "12"]);
+        let mut d = unsafe { Decoder::open(&clip.0, ptr::null_mut()) }.unwrap();
+        for i in 0..n {
+            let frame = d.next_frame().unwrap().unwrap();
+            let expected = (i * period + divisor / 2) / divisor;
+            assert_eq!(frame.pts_us, expected, "{name}, frame {i}");
+        }
+        assert!(d.next_frame().unwrap().is_none());
+        d.seek(1_000_000).unwrap();
+        assert_eq!(d.next_frame().unwrap().unwrap().pts_us, 0);
+    }
+}
+
+#[test]
+fn aac_seek_and_fractional_video_rate() {
+    let clip = Clip::generate(
+        "aac.mp4",
+        &[
+            "-i",
+            "testsrc2=s=164x100:r=30000/1001:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=2:r=44100",
+            "-c:v",
+            "libopenh264",
+            "-g",
+            "15",
+            "-c:a",
+            "aac",
+        ],
+    );
+    let mut video = unsafe { Decoder::open(&clip.0, ptr::null_mut()) }.unwrap();
+    let mut audio = AudioDecoder::open(&clip.0, 48_000).unwrap();
+    for i in 0..60 {
+        let frame = video.next_frame().unwrap().unwrap();
+        assert_eq!(frame.pts_us, (i * 1_001_000 + 15) / 30);
+    }
+    assert!(video.next_frame().unwrap().is_none());
+    let mut samples = 0;
+    while let Some(block) = audio.next_frame().unwrap() {
+        assert_eq!(block.pts_us * 48_000 / 1_000_000, samples);
+        samples += (block.samples.len() / 2) as i64;
+    }
+    assert_eq!(samples, 96_000);
+    for target in [1_880_005, 713_001, 0] {
+        audio.seek(target).unwrap();
+        let block = audio.next_frame().unwrap().unwrap();
+        assert!(
+            (target..=target + 21).contains(&block.pts_us),
+            "{}",
+            block.pts_us
+        );
+        assert!(block.samples.iter().any(|s| s.abs() > 0.01));
+    }
+}
+
+#[test]
+fn seek_after_transport_stream_start_offset() {
+    let clip = Clip::generate(
+        "offset.ts",
+        &[
+            "-i",
+            "testsrc2=s=160x96:r=25:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=2:r=48000",
+            "-c:v",
+            "libopenh264",
+            "-g",
+            "12",
+            "-c:a",
+            "aac",
+            "-f",
+            "mpegts",
+        ],
+    );
+    let mut d = unsafe { Decoder::open(&clip.0, ptr::null_mut()) }.unwrap();
+    for i in 0..50 {
+        let frame = d.next_frame().unwrap().unwrap();
+        assert_eq!(frame.pts_us, i * 40_000);
+    }
+    for target in [1_421_000, 1_001_000, 210_000, 0] {
+        d.seek(target).unwrap();
+        let first = d.next_frame().unwrap().unwrap();
+        assert!(first.pts_us <= target, "{target} -> {}", first.pts_us);
+    }
+}
+
+#[test]
 fn stereo_resampling_drain_and_sample_accurate_seek() {
     let clip = Clip::generate(
         "audio.mov",
@@ -139,15 +277,11 @@ fn stereo_resampling_drain_and_sample_accurate_seek() {
     let mut d = AudioDecoder::open(&clip.0, 48_000).unwrap();
     let mut frames = 0;
     while let Some(audio) = d.next_frame().unwrap() {
-        let expected = frames * 1_000_000 / 48_000;
-        assert!(
-            audio.pts_us.abs_diff(expected) <= 22,
-            "{} vs {expected}",
-            audio.pts_us
-        );
+        assert_eq!(audio.pts_us * 48_000 / 1_000_000, frames);
         assert!(!audio.samples.is_empty());
-        assert_eq!(audio.samples.len() % 2, 0);
-        assert!(audio.samples.chunks_exact(2).all(|s| s[0] == s[1]));
+        let (stereo, remainder) = audio.samples.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        assert!(stereo.iter().all(|[l, r]| l == r));
         frames += (audio.samples.len() / 2) as i64;
     }
     assert_eq!(frames, 96_000);
@@ -162,6 +296,35 @@ fn stereo_resampling_drain_and_sample_accurate_seek() {
         );
         assert!(audio.samples.iter().any(|s| s.abs() > 0.01));
     }
+}
+
+#[test]
+fn coarse_audio_timestamps_do_not_create_gaps() {
+    // Matroska time base is 1 ms, while each input block lasts ~23.22 ms.
+    let clip = Clip::generate(
+        "audio.mkv",
+        &[
+            "-i",
+            "testsrc2=s=64x48:r=10:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=1:r=44100",
+            "-c:v",
+            "ffv1",
+            "-c:a",
+            "pcm_s16le",
+            "-timestamp_scale",
+            "1000000",
+        ],
+    );
+    let mut d = AudioDecoder::open(&clip.0, 48_000).unwrap();
+    let mut cursor = 0;
+    while let Some(audio) = d.next_frame().unwrap() {
+        assert_eq!(audio.pts_us * 48_000 / 1_000_000, cursor);
+        cursor += (audio.samples.len() / 2) as i64;
+    }
+    assert_eq!(cursor, 48_000);
 }
 
 #[test]
