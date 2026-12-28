@@ -363,6 +363,22 @@ fn exercise_recovery(p: &Session, dir: &Path, first: &Path) {
     if crate::audio::output_devices().is_ok_and(|v| !v.is_empty()) {
         p.run("audio-track auto");
         assert_eq!(p.run("get audio"), "true");
+        assert_eq!(p.run("get audio-channels"), "2");
+        assert_eq!(p.run("get audio-rate"), "48000");
+        p.run("audio-layout native");
+        assert_eq!(p.run("get audio-layout"), "native");
+        for (layout, count) in [("5.1", "6"), ("7.1", "8")] {
+            let old = p.run("get audio-layout");
+            if p.send(&format!("audio-layout {layout}")).is_ok() {
+                assert_eq!(p.run("get audio-channels"), count);
+                p.run("play");
+                p.until(|s| s.playing && s.position > 80_000);
+                p.run("pause");
+            } else {
+                assert_eq!(p.run("get audio-layout"), old);
+            }
+        }
+        p.run("audio-layout stereo");
         let notices = p.handle.snapshot().notice.0;
         p.handle.tx.send(Action::InvalidateAudio).unwrap();
         p.until(|s| s.audio && s.notice.0 != notices);

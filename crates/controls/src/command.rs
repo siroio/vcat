@@ -1,5 +1,39 @@
 use std::{ffi::OsString, fmt, path::PathBuf, str::FromStr};
 
+/// Output supplied to the shared WASAPI mixer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioLayout {
+    #[default]
+    Stereo,
+    Surround51,
+    Surround71,
+    Native,
+}
+
+impl AudioLayout {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Stereo => "stereo",
+            Self::Surround51 => "5.1",
+            Self::Surround71 => "7.1",
+            Self::Native => "native",
+        }
+    }
+}
+
+impl FromStr for AudioLayout {
+    type Err = &'static str;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "stereo" => Ok(Self::Stereo),
+            "5.1" => Ok(Self::Surround51),
+            "7.1" => Ok(Self::Surround71),
+            "native" => Ok(Self::Native),
+            _ => Err("audio layout must be stereo, 5.1, 7.1 or native"),
+        }
+    }
+}
+
 /// Change in percentage points for volume-up and volume-down.
 pub const VOLUME_STEP: u8 = 5;
 
@@ -103,6 +137,7 @@ pub enum Command {
     SpeedDown,
     AudioTrack(Track),
     AudioDevice(Option<String>),
+    AudioLayout(AudioLayout),
     NextAudio,
     AudioDelay(i32),
     Subtitle(Track),
@@ -224,6 +259,7 @@ fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
         ("speed-up", None) => SpeedUp,
         ("speed-down", None) => SpeedDown,
         ("audio-track", Some(n)) => AudioTrack(n.parse()?),
+        ("audio-layout", Some(n)) => AudioLayout(n.parse()?),
         ("audio-device", Some("default")) => AudioDevice(None),
         ("audio-device", Some(id))
             if !id.trim().is_empty() && !id.chars().any(char::is_control) =>
@@ -320,6 +356,7 @@ impl Command {
             SpeedUp => "speed-up".into(),
             SpeedDown => "speed-down".into(),
             AudioTrack(t) => format!("audio-track {t}"),
+            AudioLayout(layout) => format!("audio-layout {}", layout.name()),
             AudioDevice(id) => format!("audio-device {}", id.as_deref().unwrap_or("default")),
             NextAudio => "audio-next".into(),
             AudioDelay(n) => format!("audio-delay {n}"),
@@ -435,6 +472,10 @@ mod tests {
             "speed-up",
             "speed-down",
             "audio-track auto",
+            "audio-layout stereo",
+            "audio-layout 5.1",
+            "audio-layout 7.1",
+            "audio-layout native",
             "audio-device default",
             "audio-device {0.0.0.00000000}.{test-id}",
             "audio-track 2",
@@ -476,6 +517,7 @@ mod tests {
             "subtitle 0",
             "audio-track -1",
             "subtitle-size 65",
+            "audio-layout 9.0",
             "audio-delay 600001",
             "resume false",
             "native-hdr auto",

@@ -1,5 +1,5 @@
 // abuffer -> atempo [-> atempo] -> abuffersink. Input and output both use
-// packed stereo floats at the device rate. Only the number of samples changes.
+// packed floats at the device rate. Only the number of samples changes.
 #include <stdio.h>
 #include <string.h>
 #include <libavfilter/avfilter.h>
@@ -13,6 +13,7 @@ typedef struct Tempo {
     AVFilterContext *sink;
     AVFrame *frame;
     int rate;
+    unsigned mask;
     int64_t sent;
 } Tempo;
 
@@ -42,11 +43,12 @@ static int add_stage(Tempo *t, AVFilterContext **previous, const char *name, dou
     return ret;
 }
 
-int vcat_tempo_open(Tempo **out, int rate, double speed) {
+int vcat_tempo_open(Tempo **out, int rate, double speed, unsigned mask) {
     Tempo *t = *out = av_mallocz(sizeof(*t));
     if (!t)
         return AVERROR(ENOMEM);
     t->rate = rate;
+    t->mask = mask;
     t->graph = avfilter_graph_alloc();
     t->frame = av_frame_alloc();
     if (!t->graph || !t->frame)
@@ -57,7 +59,7 @@ int vcat_tempo_open(Tempo **out, int rate, double speed) {
     if (!source || !sink)
         return AVERROR_FILTER_NOT_FOUND;
     char args[128];
-    snprintf(args, sizeof(args), "sample_rate=%d:time_base=1/%d:sample_fmt=flt:channel_layout=stereo", rate, rate);
+    snprintf(args, sizeof(args), "sample_rate=%d:time_base=1/%d:sample_fmt=flt:channel_layout=0x%x", rate, rate, mask);
     int ret = avfilter_graph_create_filter(&t->source, source, "input", args, NULL, t->graph);
     if (ret < 0)
         return ret;
@@ -92,11 +94,12 @@ int vcat_tempo_push(Tempo *t, const float *samples, int count) {
     f->sample_rate = t->rate;
     f->nb_samples = count;
     f->pts = t->sent;
-    av_channel_layout_default(&f->ch_layout, 2);
+    if (av_channel_layout_from_mask(&f->ch_layout, t->mask) < 0)
+        return AVERROR(EINVAL);
     int ret = av_frame_get_buffer(f, 0);
     if (ret < 0)
         return ret;
-    memcpy(f->data[0], samples, (size_t)count * 2 * sizeof(float));
+    memcpy(f->data[0], samples, (size_t)count * f->ch_layout.nb_channels * sizeof(float));
     t->sent += count;
     return av_buffersrc_add_frame_flags(t->source, f, 0);
 }
@@ -109,7 +112,8 @@ int vcat_tempo_pull(Tempo *t, const float **samples) {
         return 0;
     if (ret < 0)
         return ret;
-    if (f->format != AV_SAMPLE_FMT_FLT || f->ch_layout.nb_channels != 2 || f->sample_rate != t->rate)
+    if (f->format != AV_SAMPLE_FMT_FLT || f->ch_layout.order != AV_CHANNEL_ORDER_NATIVE ||
+        f->ch_layout.u.mask != t->mask || f->sample_rate != t->rate)
         return AVERROR_INVALIDDATA;
     *samples = (const float *)f->data[0];
     return f->nb_samples;

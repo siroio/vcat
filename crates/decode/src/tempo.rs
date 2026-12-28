@@ -6,19 +6,20 @@ use std::{
 };
 
 unsafe extern "C" {
-    fn vcat_tempo_open(out: *mut *mut c_void, rate: c_int, speed: f64) -> c_int;
+    fn vcat_tempo_open(out: *mut *mut c_void, rate: c_int, speed: f64, mask: u32) -> c_int;
     fn vcat_tempo_free(filter: *mut c_void);
     fn vcat_tempo_push(filter: *mut c_void, samples: *const f32, count: c_int) -> c_int;
     fn vcat_tempo_pull(filter: *mut c_void, samples: *mut *const f32) -> c_int;
 }
 
 struct Tempo {
+    channels: usize,
     raw: *mut c_void,
     draining: bool,
 }
 
 impl Tempo {
-    fn new(rate: u32, speed: f64) -> Result<Option<Self>, String> {
+    fn new(rate: u32, speed: f64, mask: u32) -> Result<Option<Self>, String> {
         if speed == 1.0 {
             return Ok(None);
         }
@@ -26,21 +27,22 @@ impl Tempo {
             return Err("Playback speed must be between 0.25 and 4".into());
         }
         let mut filter = Self {
+            channels: mask.count_ones() as usize,
             raw: ptr::null_mut(),
             draining: false,
         };
         // AudioDecoder validated the sample rate. Drop also handles partial graphs.
-        let ret = unsafe { vcat_tempo_open(&mut filter.raw, rate as c_int, speed) };
+        let ret = unsafe { vcat_tempo_open(&mut filter.raw, rate as c_int, speed, mask) };
         check(ret, "Open tempo filter")?;
         Ok(Some(filter))
     }
 
     fn push(&mut self, block: Option<Vec<f32>>) -> Result<(), String> {
         let (data, count) = match &block {
-            Some(samples) => (samples.as_ptr(), (samples.len() / 2) as c_int),
+            Some(samples) => (samples.as_ptr(), (samples.len() / self.channels) as c_int),
             None => (ptr::null(), 0),
         };
-        // The filter takes a copy of each stereo block before returning.
+        // The filter takes a copy of each packed block before returning.
         check(
             unsafe { vcat_tempo_push(self.raw, data, count) },
             "Submit audio",
@@ -53,8 +55,9 @@ impl Tempo {
         let mut data = ptr::null();
         let ret = unsafe { vcat_tempo_pull(self.raw, &mut data) };
         let count = check(ret, "Read tempo filter")? as usize;
-        // Output is a packed stereo frame borrowed until the next filter call.
-        Ok((count > 0).then(|| unsafe { slice::from_raw_parts(data, count * 2) }.to_vec()))
+        // Output is a packed frame borrowed until the next filter call.
+        Ok((count > 0)
+            .then(|| unsafe { slice::from_raw_parts(data, count * self.channels) }.to_vec()))
     }
 }
 
@@ -64,7 +67,7 @@ impl Drop for Tempo {
     }
 }
 
-/// Continuous, pitch-preserving stereo stream for a fixed-rate audio device.
+/// Continuous, pitch-preserving stream for a fixed-rate audio device.
 pub struct AudioStream {
     decoder: AudioDecoder,
     filter: Option<Tempo>,
@@ -78,10 +81,22 @@ pub struct AudioStream {
 
 impl AudioStream {
     pub fn open(path: &Path, rate: u32, track: Option<usize>, speed: f64) -> Result<Self, String> {
-        let decoder = AudioDecoder::open_track(path, rate, track)?;
+        Self::open_mask(path, rate, track, speed, 3)
+    }
+
+    /// Standard WAVE speaker positions match the low 18 bits of an FFmpeg
+    /// native channel layout. Keep the same mask through resampling and tempo.
+    pub fn open_mask(
+        path: &Path,
+        rate: u32,
+        track: Option<usize>,
+        speed: f64,
+        mask: u32,
+    ) -> Result<Self, String> {
+        let decoder = AudioDecoder::open_mask(path, rate, track, mask)?;
         Ok(Self {
             decoder,
-            filter: Tempo::new(rate, speed)?,
+            filter: Tempo::new(rate, speed, mask)?,
             pending: None,
             rate,
             speed,
@@ -89,6 +104,10 @@ impl AudioStream {
             leading_silence: 0,
             next_input: 0,
         })
+    }
+
+    pub fn channels(&self) -> usize {
+        self.decoder.mask.count_ones() as usize
     }
 
     pub fn track(&self) -> usize {
@@ -99,7 +118,7 @@ impl AudioStream {
     pub fn seek(&mut self, us: i64) -> Result<(), String> {
         // atempo retains overlapping windows. Rebuilding it prevents sound
         // from the previous position leaking into the new output.
-        let filter = Tempo::new(self.rate, self.speed)?;
+        let filter = Tempo::new(self.rate, self.speed, self.decoder.mask)?;
         let source_us = us.max(0);
         self.decoder.seek(source_us)?;
         self.filter = filter;
@@ -114,7 +133,7 @@ impl AudioStream {
         Ok(())
     }
 
-    /// Convert the number of stereo frames heard since the last seek back to
+    /// Convert the number of sample frames heard since the last seek back to
     /// media time. Queued samples must be subtracted by the audio device owner.
     pub fn media_time_us(&self, played: i64) -> i64 {
         let elapsed = played as f64 * self.speed * 1_000_000.0 / f64::from(self.rate);
@@ -135,27 +154,27 @@ impl AudioStream {
             if offset < 0 {
                 let silence = (-offset).min(4096);
                 self.next_input += silence;
-                return Ok(Some(vec![0.; silence as usize * 2]));
+                return Ok(Some(vec![0.; silence as usize * self.channels()]));
             }
             let mut samples = self.pending.take().unwrap().samples;
-            let len = (samples.len() / 2) as i128;
+            let len = (samples.len() / self.channels()) as i128;
             if offset >= len {
                 continue;
             }
             if offset > 0 {
-                samples.drain(..offset as usize * 2);
+                samples.drain(..offset as usize * self.channels());
             }
             self.next_input = start + len;
             return Ok(Some(samples));
         }
     }
 
-    /// Return interleaved f32 stereo blocks until the tempo filter is drained.
+    /// Return interleaved f32 blocks until the tempo filter is drained.
     pub fn next_block(&mut self) -> Result<Option<Vec<f32>>, String> {
         if self.leading_silence > 0 {
             let count = self.leading_silence.min(4096);
             self.leading_silence -= count;
-            return Ok(Some(vec![0.; count * 2]));
+            return Ok(Some(vec![0.; count * self.channels()]));
         }
         if self.filter.is_none() {
             return self.next_input_block();

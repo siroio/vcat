@@ -18,6 +18,7 @@ vcat ctl speed FACTOR        0.25..4.00
 vcat ctl speed-up | speed-down
 vcat ctl audio-track auto|off|N | audio-next | audio-delay MS
 vcat ctl audio-device default|ID | get audio-devices
+vcat ctl audio-layout stereo|5.1|7.1|native
 vcat ctl subtitle auto|off|N | subtitle-next | subtitle-add PATH
 vcat ctl subtitle-delay MS | subtitle-size PX
 vcat ctl tone-mapping auto|off | native-hdr on|off | hwdec auto|no | cache-limit MIB
@@ -38,7 +39,8 @@ vcat ctl status
 vcat ctl plugin NAME
 vcat ctl get NAME            file state position duration frame resolution
                              decoder audio cache-bytes cache-hits refills index count
-                             volume muted repeat gpu-bytes gpu-budget error
+                             volume muted repeat gpu-bytes gpu-budget skipped error
+                             audio-layout audio-channels audio-rate
                              speed audio-track audio-tracks audio-delay audio-device hdr tone-mapping native-hdr output
                              subtitle subtitle-tracks subtitle-text subtitle-delay subtitle-size
                              auto-next autoplay resume hwdec cache-limit

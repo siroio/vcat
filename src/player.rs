@@ -46,6 +46,7 @@ pub struct Snapshot {
     pub preroll_hits: usize,
     pub hardware: bool,
     pub audio: bool,
+    pub audio_format: (usize, u32),
     pub peaks: [f32; 2],
     pub settings: Option<Arc<Config>>,
     pub saved: bool,
@@ -84,6 +85,9 @@ impl Snapshot {
             "audio-track" => self.audio_track.to_string(),
             "audio-tracks" => labels(&self.audio_labels),
             "skipped" => self.skipped.to_string(),
+            "audio-layout" => cfg.audio_layout.name().into(),
+            "audio-channels" => self.audio_format.0.to_string(),
+            "audio-rate" => self.audio_format.1.to_string(),
             "audio-device" => cfg.audio_device.as_deref().unwrap_or("default").to_owned(),
             "audio-delay" => cfg.audio_delay.to_string(),
             "subtitle" => self.subtitle.to_string(),
@@ -234,6 +238,9 @@ impl Snapshot {
             "speed",
             "audio-track",
             "audio-device",
+            "audio-layout",
+            "audio-channels",
+            "audio-rate",
             "audio-delay",
             "subtitle",
             "subtitle-delay",
@@ -474,6 +481,7 @@ impl Player {
             snapshot.audio = movie.audio.is_some();
             if let Some(output) = &movie.audio {
                 snapshot.peaks = output.peaks();
+                snapshot.audio_format = output.output_format();
             }
             snapshot.audio_track = movie.audio.as_ref().map_or(0, |a| a.track());
             snapshot.audio_labels = movie.audio_tracks.clone();
@@ -799,6 +807,11 @@ impl Player {
             SpeedDown => return self.execute(Speed(self.config.speed.saturating_sub(25).max(25))),
             AudioTrack(track) => {
                 self.audio_settings(self.config.speed, track, self.config.audio_delay, true)?
+            }
+            AudioLayout(layout) => {
+                let mut cfg = (*self.config).clone();
+                cfg.audio_layout = layout;
+                self.switch_output(cfg, true)?;
             }
             AudioDevice(id) => {
                 if let Some(ref device) = id

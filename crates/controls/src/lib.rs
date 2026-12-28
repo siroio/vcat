@@ -8,7 +8,9 @@ mod storage;
 pub use review::{Dock, LoopAction, Review};
 pub use storage::{Marker, Positions};
 
-pub use command::{Cli, Command, Repeat, Track, VOLUME_STEP, parse_cli, parse_command};
+pub use command::{
+    AudioLayout, Cli, Command, Repeat, Track, VOLUME_STEP, parse_cli, parse_command,
+};
 pub use config::Config;
 #[cfg(windows)]
 pub use pipe::{send, serve, try_send};

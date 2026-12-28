@@ -127,6 +127,63 @@ fn negative_start_delays_audio_on_the_media_clock() {
 }
 
 #[test]
+fn packed_surround_keeps_the_speaker_order_and_timing() {
+    let clip = Clip(std::env::temp_dir().join(format!("vcat-{}-surround.mkv", std::process::id())));
+    let output = Command::new(env!("VCAT_TEST_FFMPEG"))
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=64x48:d=1:r=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.1|0.2|0.3|0.4|0.5|0.6|0.7|0.8:c=7.1:s=48000:d=1",
+            "-c:v",
+            "ffv1",
+            "-c:a",
+            "pcm_f32le",
+        ])
+        .arg(&clip.0)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for mask in [0, 0x1ff, 0x40000] {
+        assert!(AudioStream::open_mask(&clip.0, 48_000, None, 1., mask).is_err());
+    }
+    for (mask, channels) in [(3, 2), (4, 1), (0x60f, 6), (0x63f, 8)] {
+        for speed in [1., 1.5] {
+            let mut stream = AudioStream::open_mask(&clip.0, 48_000, None, speed, mask).unwrap();
+            assert_eq!(stream.channels(), channels);
+            let input = stream.next_block().unwrap().unwrap();
+            if speed == 1. && channels == 8 {
+                for (i, v) in input[..8].iter().enumerate() {
+                    assert!((*v - (i + 1) as f32 * 0.1).abs() < 0.0001);
+                }
+            }
+            stream.seek(-10_000).unwrap();
+            let silence = stream.next_block().unwrap().unwrap();
+            assert_eq!(silence.len(), (480. / speed).ceil() as usize * channels);
+            assert!(silence.iter().all(|v| *v == 0.));
+            stream.seek(200_000).unwrap();
+            let mut total = 0;
+            while let Some(buf) = stream.next_block().unwrap() {
+                assert_eq!(buf.len() % channels, 0);
+                total += buf.len() / channels;
+            }
+            assert!(stream.media_time_us(total as i64).abs_diff(1_000_000) < 60_000);
+        }
+    }
+}
+
+#[test]
 fn tempo_preserves_pitch_across_seek_and_reports_media_time() {
     let clip = Clip::new("pitch");
     for speed in [0.25, 0.5, 0.75, 1.25, 1.5, 2., 3., 4.] {

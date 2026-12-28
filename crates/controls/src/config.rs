@@ -11,6 +11,7 @@ pub struct Config {
     pub speed: u16,
     pub audio_track: Track,
     pub audio_device: Option<String>,
+    pub audio_layout: crate::AudioLayout,
     pub audio_delay: i32,
     pub subtitle_track: Track,
     pub subtitle_delay: i32,
@@ -39,6 +40,7 @@ impl Default for Config {
             speed: 100,
             audio_track: Track::Auto,
             audio_device: None,
+            audio_layout: crate::AudioLayout::Stereo,
             audio_delay: 0,
             subtitle_track: Track::Auto,
             subtitle_delay: 0,
@@ -177,6 +179,9 @@ impl FromStr for Config {
             }
         }
         if let Some(t) = section("audio")? {
+            if let Some(v) = t.get("layout") {
+                cfg.audio_layout = v.as_str().ok_or("audio.layout must be a string")?.parse()?;
+            }
             if let Some(v) = t.get("device") {
                 let id = v
                     .as_str()

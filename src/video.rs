@@ -154,10 +154,13 @@ impl Movie {
         let mut retry_output = false;
         let mut audio =
             if enabled && !self.audio_tracks.is_empty() && config.audio_track != Track::Off {
-                let output = match config.audio_device.as_deref() {
-                    None => Audio::open(path, track, speed),
-                    Some(id) => Audio::open_on(path, track, speed, Some(id)),
-                };
+                let output = Audio::open_on(
+                    path,
+                    track,
+                    speed,
+                    config.audio_device.as_deref(),
+                    config.audio_layout,
+                );
                 match output {
                     Ok(mut a) => {
                         a.set_volume(config.volume, config.muted);
