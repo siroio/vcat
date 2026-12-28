@@ -15,6 +15,7 @@ struct Scan {
     anchor: Stamp,
     keep_from: i64,
     last: Option<Stamp>,
+    first: Option<i64>,
     candidate: Option<Frame>,
     at_anchor: bool,
 }
@@ -25,6 +26,7 @@ impl Scan {
             anchor,
             keep_from,
             last: None,
+            first: None,
             candidate: None,
             at_anchor: false,
         }
@@ -51,6 +53,7 @@ impl Scan {
                 .next_frame()?
                 .ok_or("End of video before rewind anchor")?;
             let stamp = Stamp::next(self.last, frame.pts_us);
+            self.first.get_or_insert(stamp.us);
             if stamp < self.anchor {
                 self.last = Some(stamp);
                 self.candidate = Some(frame);
@@ -58,6 +61,16 @@ impl Scan {
             }
             if stamp != self.anchor {
                 return Err("Rewind anchor changed".into());
+            }
+            if let Some(s) = self.last
+                && self.first == Some(s.us)
+                && s.us > 0
+                && s.us < self.keep_from
+            {
+                // The only preceding PTS could be split by a keyframe.
+                movie.decoder.seek(s.us - 1)?;
+                *self = Self::new(self.anchor, s.us);
+                return Ok(false);
             }
             self.at_anchor = true;
         }
@@ -144,7 +157,7 @@ impl Movie {
         } else {
             let keep_from = self.keep_from(anchor, first.number, self.history.capacity());
             self.pending = None;
-            self.decoder.seek(anchor.us.saturating_sub(1))?;
+            self.decoder.seek(keep_from.saturating_sub(1))?;
             Scan::new(anchor, keep_from)
         };
         let done = scan.advance(self, display)?;
@@ -160,7 +173,7 @@ impl Movie {
         if let Some(scan) = self.reverse.scan.as_mut() {
             self.history.cancel_stage();
             scan.candidate = None;
-            if scan.at_anchor {
+            if std::mem::take(&mut scan.at_anchor) {
                 scan.last = Some(scan.anchor);
             }
             self.reverse.rejoin = true;

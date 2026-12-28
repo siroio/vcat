@@ -148,6 +148,10 @@ fn duplicate_pts_seek_and_reverse_with_and_without_history() -> Result<(), Strin
         at(movie, n, (n as i64 - 1) / 2 * 80_000, 1);
         movie.step(4, display)?;
         at(movie, n + 4, (n as i64 + 3) / 2 * 80_000, 1);
+        let refills = movie.refills;
+        movie.seek_occurrence(2_640_000, 1, Some(68), display)?;
+        at(movie, 68, 2_640_000, 1);
+        assert_eq!(movie.refills - refills, usize::from(slots == 0));
         movie.seek_occurrence(2_560_000, 1, Some(66), display)?;
         at(movie, 66, 2_560_000, 1);
         assert_eq!(movie.known_time(2), None);
@@ -176,6 +180,45 @@ fn duplicate_pts_seek_and_reverse_with_and_without_history() -> Result<(), Strin
         at(movie, 1, 0, 0);
         movie.step(1000, display)?;
         at(movie, 100, 3_920_000, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_pts_spanning_random_access_points() -> Result<(), String> {
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    for gap in ["1", "3", "7"] {
+        let clip = Clip::generate(
+            "keyframes",
+            &[
+                "-vf",
+                "setpts=floor(N/2)*2",
+                "-fps_mode",
+                "passthrough",
+                "-c:v",
+                "ffv1",
+                "-g",
+                gap,
+            ],
+        );
+        for slots in [0, 4] {
+            let movie = &mut Movie::open(&clip.0, &Config::default(), display, false)?;
+            movie
+                .history
+                .set_budget(movie.current().unwrap().image.bytes() * slots);
+            movie.step(2, display)?;
+            movie.seek(160_000, display)?;
+            assert_eq!(movie.current().unwrap().occurrence(), 0);
+            assert!(movie.known_time(4).is_none_or(|us| us == 80_000));
+            movie.seek(0, display)?;
+            movie.step(41, display)?;
+            for n in (1..42).rev() {
+                movie.step(-1, display)?;
+                at(movie, n, (n as i64 - 1) / 2 * 80_000, (n as usize - 1) % 2);
+                idle(movie, display);
+            }
+        }
     }
     Ok(())
 }
