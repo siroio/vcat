@@ -15,8 +15,10 @@ use windows::{
     core::{Error, Interface, Result},
 };
 
+mod compare;
 mod preview;
 mod readback;
+pub(crate) use compare::Reference;
 pub(crate) use readback::Readback;
 
 const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -35,6 +37,12 @@ impl Picture {
     /// alignment and 64 KiB allocation rounding. Driver overhead can vary.
     pub fn bytes(&self) -> usize {
         self.0.surface.bytes()
+    }
+
+    /// Display width divided by height, including sample aspect ratio and
+    /// excluding coded padding. The viewport uses this same unrounded value.
+    pub fn display_aspect(&self) -> f32 {
+        self.0.display_aspect()
     }
 
     /// FFmpeg AVColorSpace and AVColorRange values, followed by pixel aspect ratio.
@@ -237,6 +245,15 @@ impl View {
 type VideoConstants = [f32; 20];
 
 impl Frame {
+    fn display_aspect(&self) -> f32 {
+        let (num, den) = self.info.get().pixel_aspect;
+        self.width as f32 * (num as f32 / den as f32) / self.height as f32
+    }
+
+    fn bounds(&self, w: u32, h: u32) -> D3D11_VIEWPORT {
+        viewport(w, h, self.display_aspect())
+    }
+
     pub(crate) fn is_hdr10(&self) -> bool {
         let info = self.info.get();
         matches!(self.surface.format, DXGI_FORMAT_P010 | RGB10)
@@ -323,9 +340,8 @@ impl Frame {
     }
 }
 
-fn viewport(w: u32, h: u32, width: u32, height: u32, pixel_aspect: f32) -> D3D11_VIEWPORT {
+fn viewport(w: u32, h: u32, aspect: f32) -> D3D11_VIEWPORT {
     let (w, h) = (w as f32, h as f32);
-    let aspect = width as f32 * pixel_aspect / height as f32;
     let width = (h * aspect).round().clamp(1.0, w);
     let height = (w / aspect).round().clamp(1.0, h);
     D3D11_VIEWPORT {
@@ -346,6 +362,7 @@ pub(crate) struct Gpu {
     hdr: ID3D11PixelShader,
     pub tone_mapping: bool,
     pub view: View,
+    pub reference: Option<Reference>,
     preview: Option<preview::Preview>,
     sampler: ID3D11SamplerState,
     constants: ID3D11Buffer,
@@ -398,6 +415,7 @@ impl Gpu {
             hdr,
             tone_mapping: true,
             view: View::FULL,
+            reference: None,
             preview: None,
             sampler,
             constants,
@@ -549,15 +567,20 @@ impl Gpu {
         let ctx = &self.context;
         unsafe { ctx.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0]) };
         let Some(frame) = frame else { return };
-        let (num, den) = frame.info.get().pixel_aspect;
-        let bounds = viewport(w, h, frame.width, frame.height, num as f32 / den as f32);
-        self.draw_frame(
-            target,
-            frame,
-            bounds,
-            self.view,
-            !native_hdr && self.tone_mapping,
-        );
+        if !native_hdr
+            && let Some(reference) = &self.reference
+            && let Some(split) = reference.split
+        {
+            reference.draw(self, target, frame, w, h, split);
+        } else {
+            self.draw_frame(
+                target,
+                frame,
+                frame.bounds(w, h),
+                self.view,
+                !native_hdr && self.tone_mapping,
+            );
+        }
         if !native_hdr && let Some(preview) = &self.preview {
             preview.draw(self, target, w, h);
         }

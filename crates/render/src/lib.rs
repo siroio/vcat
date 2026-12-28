@@ -15,7 +15,7 @@ use std::ffi::c_void;
 use std::rc::{Rc, Weak};
 
 pub use gpu::Picture;
-use gpu::{Frame, Gpu, View};
+use gpu::{Frame, Gpu, Reference, View};
 use output::HdrMonitor;
 use window::VideoWindow;
 use windows::{
@@ -226,6 +226,58 @@ impl Presenter {
             return Ok(());
         }
         self.gpu.view = view;
+        self.redraw()
+    }
+
+    /// Keep one shared picture as the left side of a 50/50 comparison.
+    /// Returns the retained texture size estimate, even if also in history.
+    pub fn pin_reference(&mut self) -> Result<usize, String> {
+        let picture = Picture(self.last.upgrade().ok_or("No video frame to pin")?);
+        let bytes = picture.bytes();
+        let reference = Reference::new(&self.gpu, picture)
+            .map_err(|e| self.device_error("D3D11 frame comparison", e))?;
+        let previous = self.gpu.reference.replace(reference);
+        if !self.native_hdr_active()
+            && let Err(e) = self.redraw()
+        {
+            self.gpu.reference = previous;
+            return Err(e);
+        }
+        Ok(bytes)
+    }
+
+    /// Set the reference fraction in 0..=1, or hide it without losing the pin.
+    /// Native HDR10 shows only the current frame. Comparison resumes in SDR.
+    pub fn set_comparison(&mut self, split: Option<f32>) -> Result<(), String> {
+        if split.is_some_and(|x| !(0.0..=1.0).contains(&x)) {
+            return Err("Comparison split must be between 0 and 1".into());
+        }
+        if self.gpu.reference.as_ref().and_then(|r| r.split) == split {
+            return Ok(());
+        }
+        let reference = self
+            .gpu
+            .reference
+            .as_mut()
+            .ok_or("No reference frame pinned")?;
+        let previous = std::mem::replace(&mut reference.split, split);
+        if !self.native_hdr_active()
+            && let Err(error) = self.redraw()
+        {
+            if let Some(reference) = &mut self.gpu.reference {
+                reference.split = previous;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Stop comparing and release the pinned picture.
+    pub fn clear_reference(&mut self) -> Result<(), String> {
+        let visible = self.gpu.reference.take().is_some_and(|r| r.split.is_some());
+        if !visible || self.native_hdr_active() {
+            return Ok(());
+        }
         self.redraw()
     }
 

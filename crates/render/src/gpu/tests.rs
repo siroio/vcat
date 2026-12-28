@@ -27,6 +27,7 @@ fn bgra_respects_aspect_and_reuses_only_dropped_frames() -> Result<()> {
     assert!(gpu.upload_bgra(&[], u32::MAX, u32::MAX).is_err());
 
     let mut pic = gpu.upload_bgra(&[255, 0, 0, 255, 0, 0, 255, 255], 2, 1)?;
+    assert_eq!(pic.display_aspect(), 2.0);
     let old = pic.0.surface.texture.as_raw();
     let next = gpu.upload_bgra(&[255; 8], 2, 1)?;
     assert_ne!(old, next.0.surface.texture.as_raw());
@@ -36,6 +37,7 @@ fn bgra_respects_aspect_and_reuses_only_dropped_frames() -> Result<()> {
     assert_eq!(pixels[11], [0, 0, 255, 255]);
     assert_eq!(pixels[15], [0, 0, 0, 255]);
     pic.set_video_info(2, 0, 1, 4);
+    assert_eq!(pic.display_aspect(), 0.5);
     let pixels = render(&gpu, &pic, 4, 4)?;
     assert_eq!(pixels[0], [0, 0, 0, 255]);
     assert_eq!(pixels[1], [255, 0, 0, 255]);
@@ -71,6 +73,70 @@ fn zoom_and_pan_sample_the_expected_rectangle_without_changing_export() -> Resul
     assert!(original.rows().flatten().eq(&pixels));
     assert_eq!(render(&gpu, &pic, 1, 1)?, [pixels[7]]);
     assert_eq!(View::new(0.0, 1.0, -1.0), View::FULL);
+    Ok(())
+}
+
+#[test]
+fn split_matches_unclipped_pixels_with_zoom_pan_and_letterboxing() -> Result<()> {
+    let mut gpu = Gpu::new()?;
+    gpu.view = View::new(2.5, 0.375, -0.625);
+    let pixels: Vec<_> = (0..153u8).map(|i| [i, 240 - i, 90, 255]).collect();
+    let other: Vec<_> = pixels.iter().map(|&[b, g, r, a]| [g, r, b, a]).collect();
+    let current = gpu.upload_bgra(pixels.as_flattened(), 17, 9)?;
+    let pinned = gpu.upload_bgra(other.as_flattened(), 17, 9)?;
+    let left = render(&gpu, &pinned, 23, 19)?;
+    let right = render(&gpu, &current, 23, 19)?;
+    let hdr = render_to(&gpu, &current, 23, 19, true)?;
+    gpu.reference = Some(Reference::new(&gpu, pinned)?);
+    for (split, column) in [(0.5, 12), (0.25, 6), (0.001, 1), (0.999, 22)] {
+        gpu.reference.as_mut().unwrap().split = Some(split);
+        let display = render(&gpu, &current, 23, 19)?;
+        for (i, &pixel) in display.iter().enumerate() {
+            let (x, y) = (i % 23, i / 23);
+            let expected = if x < column {
+                left[i]
+            } else if x == column && (3..15).contains(&y) {
+                [85, 171, 255, 255]
+            } else {
+                right[i]
+            };
+            assert_eq!(pixel, expected, "pixel {x},{y} at {split}");
+        }
+        assert!(gpu.capture(&current.0)?.rows().flatten().eq(&pixels));
+        assert_eq!(render_to(&gpu, &current, 23, 19, true)?, hdr);
+    }
+    for (split, expected) in [(Some(0.0), &right), (Some(1.0), &left), (None, &right)] {
+        gpu.reference.as_mut().unwrap().split = split;
+        assert_eq!(&render(&gpu, &current, 23, 19)?, expected);
+    }
+    let tiny = render(&gpu, &current, 1, 1)?;
+    gpu.reference.as_mut().unwrap().split = Some(0.25);
+    assert_eq!(render(&gpu, &current, 1, 1)?, tiny);
+    Ok(())
+}
+
+#[test]
+fn comparison_uses_each_frames_color_conversion_and_stays_behind_preview() -> Result<()> {
+    let mut gpu = Gpu::new()?;
+    let mut pinned = p010(&gpu, [509, 512, 512])?;
+    pinned.set_hdr_info(16, 9, 1000.0);
+    let bgra = [7, 23, 61, 255];
+    let current = gpu.upload_bgra(&bgra, 1, 1)?;
+    gpu.reference = Some(Reference::new(&gpu, pinned)?);
+    for (map, level) in [(true, 217), (false, 130)] {
+        gpu.tone_mapping = map;
+        let display = render(&gpu, &current, 160, 90)?;
+        assert_eq!(display[34], [0, 0, 0, 255]);
+        assert!(display[35][0].abs_diff(level) <= 1);
+        assert_eq!(display[80], [85, 171, 255, 255]);
+        assert_eq!(display[81], bgra);
+        assert_eq!(display[125], [0, 0, 0, 255]);
+    }
+    let thumbnail = [12, 250, 34, 255];
+    gpu.set_preview(&thumbnail, 1, 1, 0.5)?;
+    let display = render(&gpu, &current, 160, 90)?;
+    assert_eq!(display[80], [85, 171, 255, 255]);
+    assert_eq!(display[45 * 160 + 80], thumbnail);
     Ok(())
 }
 
@@ -165,6 +231,7 @@ fn array_slice_copies_survive_decoder_reuse_and_hide_coded_padding() -> Result<(
         let mut green = gpu.copy_slice(&texture, 1, 10, 8)?;
         green.set_video_info(1, 2, 1, 1);
         for (pic, expected) in [(red, [0, 0, 255, 255]), (green, [0, 255, 0, 255])] {
+            assert_eq!(pic.display_aspect(), 1.25);
             let saved = gpu.capture(&pic.0)?;
             assert_eq!(saved.size(), (10, 8));
             let display = render(&gpu, &pic, 40, 32)?;
