@@ -1,0 +1,61 @@
+use std::{thread, time::Duration};
+
+use super::*;
+use windows::{Win32::UI::WindowsAndMessaging::*, core::w};
+
+#[test]
+fn dedicated_thread_presents_and_resizes_under_hidden_parent() -> Result<(), String> {
+    // Match the real split between the GPUI and playback threads. The parent
+    // stays hidden for the whole test, including when the child gets WS_VISIBLE.
+    let parent = VideoWindow(unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            640,
+            480,
+            None,
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| e.to_string())?
+    });
+    let raw = parent.0.0 as isize;
+    let worker = thread::spawn(move || -> Result<(), String> {
+        let mut presenter = unsafe { Presenter::new(raw)? };
+        let hwnd = presenter.window.0;
+        let style = || WINDOW_STYLE(unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32);
+        assert!(style().contains(WS_CHILD | WS_DISABLED));
+        assert!(!style().contains(WS_VISIBLE));
+        assert!(!presenter.device().is_null());
+        let picture = presenter.upload_bgra(&[255; 4], 1, 1)?;
+        presenter.show(&picture)?;
+        for (w, h) in [(100, 200), (256, 128), (0, 0), (256, 128), (321, 243)] {
+            presenter.resize(12, 34, w, h)?;
+            presenter.pump();
+            assert_eq!(style().contains(WS_VISIBLE), w != 0 && h != 0);
+            assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+            if w != 0 {
+                let desc = unsafe { presenter.swap.GetDesc1() }.map_err(|e| e.to_string())?;
+                assert_eq!((desc.Width, desc.Height), (w, h));
+                assert!(presenter.last.ptr_eq(&Rc::downgrade(&picture.0)));
+            }
+        }
+        assert!(presenter.resize(0, 0, u32::MAX, 1).is_err());
+        drop(picture);
+        assert!(presenter.last.upgrade().is_none());
+        drop(presenter);
+        assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+        Ok(())
+    });
+
+    while !worker.is_finished() {
+        parent.pump();
+        thread::sleep(Duration::from_millis(1));
+    }
+    worker.join().unwrap()
+}

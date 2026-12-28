@@ -6,6 +6,9 @@
 mod gpu;
 mod window;
 
+#[cfg(test)]
+mod tests;
+
 use std::ffi::c_void;
 use std::rc::{Rc, Weak};
 
