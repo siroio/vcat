@@ -13,6 +13,7 @@ pub enum Command {
     Open(PathBuf),
     Status,
     Get(String),
+    Plugin(String),
     Quit,
 }
 
@@ -59,12 +60,26 @@ fn path_arg(arg: Option<OsString>) -> Result<PathBuf, String> {
         .ok_or_else(|| "expected a path".into())
 }
 
-pub(crate) fn parse_command(text: &str) -> Result<Command, String> {
+/// Parse one control command, e.g. `frame-step -1`, without the CLI prefix.
+pub fn parse_command(text: &str) -> Result<Command, String> {
     let (name, arg) = match text.split_once(char::is_whitespace) {
         Some((name, rest)) => (name, Some(rest.trim_start())),
         None => (text, None),
     };
     command(name, arg)
+}
+
+pub(crate) fn plugin_name(name: &str) -> Result<&str, &'static str> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(
+            "plugin name must contain only ASCII letters, digits, '_' or '-' and cannot be empty",
+        );
+    }
+    Ok(name)
 }
 
 fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
@@ -77,6 +92,7 @@ fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
         ("prev", None) => Prev,
         ("status", None) => Status,
         ("quit", None) => Quit,
+        ("plugin", Some(name)) => Plugin(plugin_name(name)?.into()),
         ("get", Some(key)) if !key.is_empty() && !key.contains(char::is_whitespace) => {
             Get(key.into())
         }
@@ -127,6 +143,7 @@ impl Command {
             Seek(t) if *t >= 0 => format!("seek {}.{:06}", t / 1_000_000, t % 1_000_000),
             Seek(_) => return Err("negative seek".into()),
             Get(key) => format!("get {key}"),
+            Plugin(name) => format!("plugin {}", plugin_name(name)?),
             Open(path) => {
                 // The caller and the player need not have the same working directory.
                 let path = std::path::absolute(path).map_err(|e| e.to_string())?;

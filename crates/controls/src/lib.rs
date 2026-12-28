@@ -4,7 +4,7 @@ mod config;
 mod pipe;
 mod playlist;
 
-pub use command::{Cli, Command, parse_cli};
+pub use command::{Cli, Command, parse_cli, parse_command};
 pub use config::Config;
 #[cfg(windows)]
 pub use pipe::{send, serve};
