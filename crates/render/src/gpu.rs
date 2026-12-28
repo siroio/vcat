@@ -18,6 +18,7 @@ use windows::{
 mod compare;
 mod preview;
 mod readback;
+mod subtitle;
 pub(crate) use compare::Reference;
 pub(crate) use readback::Readback;
 
@@ -364,6 +365,7 @@ pub(crate) struct Gpu {
     pub view: View,
     pub reference: Option<Reference>,
     preview: Option<preview::Preview>,
+    subtitle: Option<subtitle::Subtitle>,
     sampler: ID3D11SamplerState,
     constants: ID3D11Buffer,
     spare: Rc<Cell<Option<Surface>>>,
@@ -417,6 +419,7 @@ impl Gpu {
             view: View::FULL,
             reference: None,
             preview: None,
+            subtitle: None,
             sampler,
             constants,
             spare: Rc::default(),
@@ -580,6 +583,9 @@ impl Gpu {
                 self.view,
                 !native_hdr && self.tone_mapping,
             );
+        }
+        if let Some(subtitle) = &self.subtitle {
+            subtitle.draw(self, target, frame.bounds(w, h), native_hdr);
         }
         if !native_hdr && let Some(preview) = &self.preview {
             preview.draw(self, target, w, h);

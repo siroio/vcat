@@ -22,6 +22,7 @@ fn main() {
         ("hdr", "ps_4_0"),
         ("divider", "ps_4_0"),
         ("preview", "ps_4_0"),
+        ("subtitle", "ps_4_0"),
     ] {
         let status = Command::new(&fxc)
             .args(["/nologo", "/O3", "/T", profile, "/E", entry, "/Fo"])

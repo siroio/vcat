@@ -281,6 +281,28 @@ impl Presenter {
         self.redraw()
     }
 
+    /// Place a cropped premultiplied BGRA8 subtitle on the video canvas.
+    /// The canvas follows zoom and pan. Frame exports omit the entire layer.
+    pub fn set_subtitle(
+        &mut self,
+        pixels: &[u8],
+        size: (u32, u32),
+        origin: (u32, u32),
+        canvas: (u32, u32),
+    ) -> Result<(), String> {
+        self.gpu
+            .set_subtitle(pixels, size, origin, canvas)
+            .map_err(|e| self.device_error("Subtitle overlay", e))?;
+        self.redraw()
+    }
+
+    pub fn clear_subtitle(&mut self) -> Result<(), String> {
+        if self.gpu.clear_subtitle() {
+            self.redraw()?;
+        }
+        Ok(())
+    }
+
     /// Overlay a top-down BGRA8 timeline thumbnail at a horizontal fraction of
     /// the video window (0 = left, 1 = right). Hidden on native HDR10 output.
     pub fn set_preview(

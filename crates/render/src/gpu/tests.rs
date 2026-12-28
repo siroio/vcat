@@ -141,6 +141,48 @@ fn comparison_uses_each_frames_color_conversion_and_stays_behind_preview() -> Re
 }
 
 #[test]
+fn subtitles_preserve_alpha_placement_and_clean_frame_exports() -> Result<()> {
+    let mut gpu = Gpu::new()?;
+    let blue = [200, 0, 0, 255];
+    let pic = gpu.upload_bgra(&blue.repeat(8), 4, 2)?;
+    assert!(gpu.set_subtitle(&[], (2, 1), (1, 0), (4, 2)).is_err());
+    let pixels = [0, 0, 128, 128, 0, 255, 0, 255];
+    assert!(gpu.set_subtitle(&pixels, (2, 1), (3, 0), (4, 2)).is_err());
+    assert!(gpu.subtitle.is_none());
+    gpu.set_subtitle(&pixels, (2, 1), (1, 0), (4, 2))?;
+    let image = render(&gpu, &pic, 4, 4)?;
+    assert_eq!(image[0..4], [[0, 0, 0, 255]; 4]);
+    assert_eq!(
+        image[4..8],
+        [blue, [100, 0, 128, 255], [0, 255, 0, 255], blue]
+    );
+    assert_eq!(image[8..12], [blue; 4]);
+    assert!(gpu.capture(&pic.0)?.rows().flatten().all(|&p| p == blue));
+    gpu.view = View::new(2.0, 1.0, -1.0);
+    assert_eq!(render(&gpu, &pic, 2, 1)?, [[0, 255, 0, 255], blue]);
+    gpu.view = View::new(2.0, 1.0, 1.0);
+    assert_eq!(render(&gpu, &pic, 2, 1)?, [blue; 2]);
+    assert!(gpu.clear_subtitle());
+    assert!(!gpu.clear_subtitle());
+    gpu.view = View::FULL;
+    assert_eq!(render(&gpu, &pic, 4, 2)?, [blue; 8]);
+    Ok(())
+}
+
+#[test]
+fn hdr_subtitle_white_uses_reference_luminance() -> Result<()> {
+    let mut gpu = Gpu::new()?;
+    let pic = gpu.upload_bgra(&[0, 0, 0, 255], 1, 1)?;
+    gpu.set_subtitle(&[255; 4], (1, 1), (0, 0), (1, 1))?;
+    let pq = u32::from_le_bytes(render_to(&gpu, &pic, 1, 1, true)?[0]);
+    for shift in [0, 10, 20] {
+        assert!(((pq >> shift) & 1023).abs_diff((pq_code(203.) * 1023.).round() as u32) <= 1);
+    }
+    assert_eq!(render(&gpu, &pic, 1, 1)?, [[255; 4]]);
+    Ok(())
+}
+
+#[test]
 fn preview_is_bounded_and_visible_only_on_the_sdr_display() -> Result<()> {
     let mut gpu = Gpu::new()?;
     let base = [20, 40, 60, 255];
