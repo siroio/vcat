@@ -100,7 +100,8 @@ pub(super) struct ReviewState {
     pub info: Arc<ReviewInfo>,
     pub map: FrameIndex,
     pub pending: Option<u64>,
-    loaded: bool,
+    chapters_loaded: bool,
+    markers_loaded: bool,
 }
 
 fn frame_stamp(movie: &Movie, map: &FrameIndex, n: u64) -> Option<(i64, usize)> {
@@ -157,16 +158,26 @@ impl Player {
         self.notice = (self.notice.0.wrapping_add(1), msg.into());
     }
     pub(super) fn review_details(&mut self) -> Result<(), String> {
-        if self.review.loaded {
+        self.load_chapters()?;
+        self.load_markers()
+    }
+    pub(super) fn load_chapters(&mut self) -> Result<(), String> {
+        if self.review.chapters_loaded {
             return Ok(());
         }
         let movie = self.movie.as_ref().ok_or("open a video first")?;
+        Arc::make_mut(&mut self.review.info).chapters = movie.decoder.chapters().into();
+        self.review.chapters_loaded = true;
+        Ok(())
+    }
+    pub(super) fn load_markers(&mut self) -> Result<(), String> {
+        if self.review.markers_loaded {
+            return Ok(());
+        }
+        self.movie.as_ref().ok_or("open a video first")?;
         let file = self.playlist.as_ref().unwrap().current();
-        let info = Arc::make_mut(&mut self.review.info);
-        info.chapters = movie.decoder.chapters().into();
-        info.markers = Marker::load(file)?.into();
-        self.review.loaded = true;
-        self.update();
+        Arc::make_mut(&mut self.review.info).markers = Marker::load(file)?.into();
+        self.review.markers_loaded = true;
         Ok(())
     }
     pub(super) fn cancel_jump(&mut self) {
@@ -174,7 +185,29 @@ impl Player {
             self.review.map.cancel();
         }
     }
+    // Ordinary viewing does not need a second decoder for a time seek.
+    // Reuse known timestamps, but scan only when a frame number is requested.
+    pub(super) fn resolve_visible_frame(&mut self) -> Result<(), String> {
+        if self.frame_numbers || self.dock == Dock::Review {
+            return self.identify_after_seek();
+        }
+        if self.review.pending.is_none() && self.review.map.target.is_some() {
+            self.review.map.cancel();
+        }
+        if let Some(m) = self.movie.as_mut()
+            && let Some(s) = m.current()
+            && s.number.is_none()
+            && let Some(n) = self.review.map.number(s.us, s.occurrence())
+        {
+            m.identify_current(n);
+        }
+        Ok(())
+    }
+
     pub(super) fn identify_after_seek(&mut self) -> Result<(), String> {
+        if self.review.pending.is_some() {
+            return Ok(());
+        }
         let Some(m) = self.movie.as_mut() else {
             return Ok(());
         };
@@ -191,6 +224,7 @@ impl Player {
             self.review
                 .map
                 .request(path, Target::Time(sample.us, sample.occurrence()))?;
+            self.last_error.clear();
         }
         Ok(())
     }
@@ -198,7 +232,7 @@ impl Player {
         let movie = self.movie.as_mut().ok_or("open a video first")?;
         let display = self.display.as_mut().ok_or("no display")?;
         movie.seek_occurrence(us, occurrence, number, display)?;
-        self.identify_after_seek()?;
+        self.resolve_visible_frame()?;
         self.notify("seek");
         Ok(())
     }
@@ -247,12 +281,6 @@ impl Player {
             if let Some(n) = self.review.map.number(sample.us, sample.occurrence()) {
                 m.identify_current(n);
             } else if self.review.map.target.is_none()
-                && m.playing()
-                && self
-                    .review
-                    .map
-                    .time(self.review.map.len())
-                    .is_some_and(|(last, _)| last < sample.us)
                 && let Err(e) = self.identify_after_seek()
             {
                 self.last_error = e;
@@ -299,8 +327,9 @@ impl Player {
         match action {
             Panel(mode) => {
                 self.dock = mode;
+                self.resolve_visible_frame()?;
                 if mode == Dock::Review && self.movie.is_some() {
-                    self.review_details()?
+                    self.review_details()?;
                 }
                 return Ok(String::new());
             }
@@ -326,8 +355,13 @@ impl Player {
                 return Ok(String::new());
             }
             FrameSeek(n) => return self.frame_seek(n),
-            Mark(_) | GoMark(_) | DeleteMark(_) | NextMark | PrevMark | Chapter(_)
-            | NextChapter | PrevChapter => self.review_details()?,
+            SaveFrame(_) | CopyFrame | Mark(_) | Pin | Loop(LoopAction::A | LoopAction::B)
+                if self.review.pending.is_some() =>
+            {
+                return Err("コマ番号を照合中です。移動完了後に実行してください".into());
+            }
+            Mark(_) | GoMark(_) | DeleteMark(_) | NextMark | PrevMark => self.load_markers()?,
+            Chapter(_) | NextChapter | PrevChapter => self.load_chapters()?,
             _ => {}
         }
         let movie = self.movie.as_ref().ok_or("open a video first")?;

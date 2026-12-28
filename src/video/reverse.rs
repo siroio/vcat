@@ -132,6 +132,18 @@ impl Scan {
 }
 
 impl Movie {
+    pub fn set_history_budget(&mut self, bytes: usize) {
+        if self.history.set_budget(bytes) {
+            // The queued picture used to follow a different tail. Join the
+            // new one on demand, without seeking during the budget update.
+            self.pending = None;
+            self.reverse = Reverse {
+                rejoin: true,
+                ..Reverse::default()
+            };
+        }
+    }
+
     pub fn preroll_pending(&self) -> bool {
         if self.reverse.rejoin {
             return self.reverse.scan.is_some();

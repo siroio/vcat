@@ -148,6 +148,15 @@ fn audio_controls_and_resume_survive_restart() {
 
     app.ctl(&["seek", "1.5"]);
     app.expect("position", "1.500000");
+    app.expect("audio-device", "default");
+    let devices = app.ctl(&["get", "audio-devices"]);
+    let (device, name) = devices.lines().next().unwrap().split_once('\t').unwrap();
+    assert!(!device.is_empty() && !name.is_empty());
+    app.ctl(&["audio-device", device]);
+    app.expect("audio-device", device);
+    app.expect("position", "1.500000");
+    app.ctl(&["audio-device", "default"]);
+    app.expect("audio-device", "default");
     app.ctl(&["speed", "2.0"]);
     app.expect("speed", "2.00");
     for (selection, active) in [("1", "1"), ("2", "2"), ("off", "0"), ("2", "2")] {

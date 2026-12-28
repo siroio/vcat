@@ -7,7 +7,7 @@ mod subtitles;
 mod ui;
 mod video;
 
-use vcat_controls::{Cli, Command, Config, parse_cli, send, try_send};
+use vcat_controls::{Cli, Command, Config, Review, parse_cli, send, try_send};
 
 const HELP: &str = "vcat [FILE | DIRECTORY]
 vcat ctl open PATH
@@ -46,6 +46,63 @@ vcat ctl get NAME            file state position duration frame resolution
                              reference reference-frame reference-bytes compare
                              indexing indexed-frames pending-frame prerolls preroll-hits";
 
+/// The local pipe has a single listener. Keep it available to other clients
+/// while the index is built, but make a successful CLI jump safe to chain
+/// with a subsequent capture or edit.
+fn control(cmd: &Command) -> Result<String, String> {
+    let answer = send(cmd)?;
+    if answer != "indexing" {
+        return Ok(answer);
+    }
+    let target = match cmd {
+        Command::Review(Review::FrameSeek(n)) => Some(n.to_string()),
+        Command::Get(key) if key == "frame" => None,
+        _ => return Ok(answer),
+    };
+    let get = |key: &str| send(&Command::Get(key.into()));
+    let mut delay = 8;
+    let mut indexed = String::new();
+    let mut advanced = std::time::Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        delay = (delay * 2).min(160);
+        // A large file may legitimately take minutes. Only time out if the
+        // index makes no progress, without occupying the pipe while waiting.
+        if advanced.elapsed() >= std::time::Duration::from_secs(30) {
+            let next = get("indexed-frames")?;
+            if next == indexed {
+                return Err("frame index stopped making progress".into());
+            }
+            indexed = next;
+            advanced = std::time::Instant::now();
+        }
+        if let Some(expected) = target.as_deref() {
+            let pending = get("pending-frame")?;
+            if pending == expected {
+                continue;
+            }
+            let err = get("error")?;
+            if !err.is_empty() {
+                return Err(err);
+            }
+            if pending == "0" && get("frame")? == expected {
+                return Ok(String::new());
+            }
+            return Err("frame seek was superseded".into());
+        }
+        if get("indexing")? == "false" {
+            let error = get("error")?;
+            if !error.is_empty() {
+                return Err(error);
+            }
+            let frame = get("frame")?;
+            if frame != "indexing" {
+                return Ok(frame);
+            }
+        }
+    }
+}
+
 fn run() -> Result<(), String> {
     let args = std::env::args_os().skip(1);
     let initial = if args.len() == 0 {
@@ -57,7 +114,7 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             Cli::Ctl(cmd) => {
-                let answer = send(&cmd)?;
+                let answer = control(&cmd)?;
                 if !answer.is_empty() {
                     println!("{answer}");
                 }

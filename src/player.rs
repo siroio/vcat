@@ -268,6 +268,7 @@ fn seconds(us: i64) -> String {
 type Answer = Result<String, String>;
 enum Action {
     Command(Command, Option<Sender<Answer>>),
+    FrameNumbers(bool),
     Preview(Option<(i64, f32)>),
     Resize(i32, u32, u32),
 }
@@ -294,6 +295,7 @@ impl Handle {
             let mut player = Player {
                 movie: None,
                 dock: Dock::Off,
+                frame_numbers: false,
                 review: ReviewState::default(),
                 preview: Preview::default(),
                 notice: Default::default(),
@@ -359,6 +361,9 @@ impl Handle {
     pub fn preview(&self, position: Option<(i64, f32)>) {
         let _ = self.tx.send(Action::Preview(position));
     }
+    pub fn frame_numbers(&self, enabled: bool) {
+        let _ = self.tx.send(Action::FrameNumbers(enabled));
+    }
     /// Keep deliberate presses in order, but do not queue key repeats
     /// behind a slow reverse seek.
     pub fn step(&mut self, n: i32, held: bool) {
@@ -390,6 +395,7 @@ impl Drop for Handle {
 
 struct Player {
     dock: Dock,
+    frame_numbers: bool,
     review: ReviewState,
     preview: Preview,
     notice: (u64, Arc<str>),
@@ -501,7 +507,7 @@ impl Player {
                     info.usage_bytes,
                 )
             });
-            movie.history.set_budget(budget);
+            movie.set_history_budget(budget);
         }
     }
     fn notify(&mut self, name: &str) {
@@ -605,6 +611,11 @@ impl Player {
             && let Err(e) = self.review_details()
         {
             eprintln!("Review: {e}");
+        }
+        if (self.frame_numbers || self.dock == Dock::Review)
+            && let Err(e) = self.identify_after_seek()
+        {
+            eprintln!("Frame number: {e}");
         }
         self.notify("open");
         if self.movie.as_ref().is_some_and(Movie::playing) {
@@ -825,11 +836,26 @@ impl Player {
             }
             Review(action) => return self.review_command(action),
             Get(key) => {
-                if matches!(key.as_str(), "markers" | "chapters") {
-                    self.review_details()?;
+                if key == "frame"
+                    && self
+                        .movie
+                        .as_ref()
+                        .and_then(Movie::current)
+                        .is_some_and(|s| s.number.is_none() || self.review.pending.is_some())
+                {
+                    if self.review.pending.is_none() {
+                        self.identify_after_seek()?;
+                        self.update();
+                    }
+                    if self.review.map.target.is_some() || self.review.pending.is_some() {
+                        return Ok("indexing".into());
+                    }
                 }
-                if key == "playlist" {
-                    self.complete_scan(true);
+                match key.as_str() {
+                    "markers" => self.load_markers()?,
+                    "chapters" => self.load_chapters()?,
+                    "playlist" => self.complete_scan(true),
+                    _ => {}
                 }
                 return self.snapshot().get(&key);
             }
@@ -856,7 +882,22 @@ impl Player {
                         }
                         movie.play();
                     }
-                    Step(n) if n.unsigned_abs() <= 1000 => movie.step(n, display)?,
+                    Step(n) if n.unsigned_abs() <= 1000 => {
+                        // Large backwards jumps can reuse an index even when the
+                        // regular playback prefix ended before the last seek.
+                        let count = n.unsigned_abs() as usize;
+                        if n < -1
+                            && count > movie.history.before()
+                            && let Some(number) = movie.current().and_then(|s| s.number)
+                            && let dest = number.saturating_sub(count as u64).max(1)
+                            && let Some((us, repeat)) = self.review.map.time(dest)
+                        {
+                            movie.pause();
+                            movie.seek_occurrence(us, repeat, Some(dest), display)?;
+                        } else {
+                            movie.step(n, display)?;
+                        }
+                    }
                     Step(_) => return Err("maximum frame-step count is 1000".into()),
                     Seek(t) => movie.seek(t, display)?,
                     _ => unreachable!(),
@@ -869,9 +910,12 @@ impl Player {
                     self.notify(if playing { "play" } else { "pause" });
                 }
                 match other {
-                    Step(_) => self.notify("step"),
+                    Step(_) => {
+                        self.resolve_visible_frame()?;
+                        self.notify("step");
+                    }
                     Seek(_) => {
-                        self.identify_after_seek()?;
+                        self.resolve_visible_frame()?;
                         self.notify("seek");
                     }
                     _ => (),
@@ -957,6 +1001,13 @@ impl Player {
                 delay = delay.min(Duration::from_millis(6))
             }
             match rx.recv_timeout(delay) {
+                Ok(Action::FrameNumbers(enabled)) => {
+                    self.frame_numbers = enabled;
+                    if let Err(e) = self.resolve_visible_frame() {
+                        self.last_error = e;
+                    }
+                    self.update();
+                }
                 Ok(Action::Preview(point)) => {
                     if let (Some(display), Some(list)) = (&mut self.display, &self.playlist) {
                         if let Some((us, x)) = point

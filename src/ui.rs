@@ -109,8 +109,7 @@ impl View {
         let initial_rect = opening_media.then(|| {
             let size = window.viewport_size();
             let width = f32::from(size.width);
-            let height =
-                (f32::from(size.height) - HEADER - RULER - transport::height(width)).max(0.);
+            let height = (f32::from(size.height) - HEADER - RULER - TRANSPORT).max(0.);
             video_rect(HEADER, width, height, window.scale_factor())
         });
         let player = Handle::start(raw.hwnd.get(), config.clone(), initial, initial_rect);
@@ -379,7 +378,7 @@ impl View {
         let size = window.viewport_size();
         let (x, y): (f32, f32) = (event.position.x.into(), event.position.y.into());
         let w = f32::from(size.width);
-        let top = f32::from(size.height) - transport::height(w) - self.ruler_height();
+        let top = f32::from(size.height) - TRANSPORT - self.ruler_height();
         self.over_controls = y >= top;
         let old = (self.probe, self.scrub, self.volume_drag, self.hidden);
         self.hidden = false;
@@ -489,7 +488,7 @@ impl Render for View {
         let dock = if self.hidden || !loaded {
             0.
         } else {
-            self.ruler_height() + transport::height(w)
+            self.ruler_height() + TRANSPORT
         };
         let content = (height - top - dock).max(0.);
         let side = self.dock_width(w);
@@ -557,7 +556,7 @@ impl Render for View {
                 }),
             )
             .on_drop(cx.listener(Self::drop_files))
-            .when(!self.fullscreen, |s| s.child(self.titlebar(w, window, cx)))
+            .when(!self.fullscreen, |s| s.child(self.titlebar(window, cx)))
             .child(
                 row()
                     .w_full()

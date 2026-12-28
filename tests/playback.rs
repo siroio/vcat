@@ -69,6 +69,8 @@ impl Drop for Player {
             "duplicate.mkv",
             "config.toml",
             "config.positions.toml",
+            "config.markers.toml",
+            "確認用 72.png",
             "plugins/review.lua",
         ] {
             let _ = fs::remove_file(self.dir.join(path));
@@ -149,6 +151,32 @@ fn controls_seek_rewind_and_file_boundaries() {
     player.ctl(&["volume-up"]);
     assert_eq!(player.get("volume"), "48");
     assert_eq!(player.get("muted"), "false");
+
+    // A fresh, unindexed absolute jump must finish before the next CLI
+    // command. Shell pipelines must never save the old picture.
+    player.ctl(&["frame-seek", "72"]);
+    let still = player.dir.join("確認用 72.png");
+    player.ctl(&["snapshot", still.to_str().unwrap()]);
+    assert_eq!(player.get("pending-frame"), "0");
+    assert_eq!(player.get("frame"), "72");
+    assert_eq!(player.get("position"), "2.840000");
+    assert_eq!(&fs::read(&still).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
+    player.ctl(&["mark", "フレーム 72"]);
+    player.ctl(&["frame-step", "-30"]);
+    assert_eq!(player.get("frame"), "42");
+    player.ctl(&["mark-go", "1"]);
+    assert_eq!(player.get("frame"), "72");
+    player.ctl(&["seek", "3.2"]);
+    // A previous, unrelated error must not poison a new index request.
+    let out = vcat()
+        .args(["ctl", "playlist-select", "50"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(player.get("frame"), "81");
+    let out = vcat().args(["ctl", "frame-seek", "200"]).output().unwrap();
+    assert!(!out.status.success());
+    assert_eq!(player.get("frame"), "81");
 
     player.ctl(&["seek", "3.95"]);
     player.ctl(&["play"]);

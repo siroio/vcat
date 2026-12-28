@@ -128,7 +128,7 @@ fn duplicate_pts_seek_and_reverse_with_and_without_history() -> Result<(), Strin
     for slots in [0, 5] {
         let movie = &mut Movie::open(&clip.0, &Config::default(), display, false)?;
         let bytes = movie.current().unwrap().image.bytes();
-        movie.history.set_budget(bytes * slots);
+        movie.set_history_budget(bytes * slots);
         assert_eq!(movie.known_time(0), None);
         assert_eq!(movie.known_time(1), Some(0));
         assert_eq!(movie.known_time(2), None);
@@ -204,9 +204,7 @@ fn repeated_pts_spanning_random_access_points() -> Result<(), String> {
         );
         for slots in [0, 4] {
             let movie = &mut Movie::open(&clip.0, &Config::default(), display, false)?;
-            movie
-                .history
-                .set_budget(movie.current().unwrap().image.bytes() * slots);
+            movie.set_history_budget(movie.current().unwrap().image.bytes() * slots);
             movie.step(2, display)?;
             movie.seek(160_000, display)?;
             assert_eq!(movie.current().unwrap().occurrence(), 0);
@@ -231,7 +229,7 @@ fn b_frames_reverse_at_partial_and_full_idle_boundaries() -> Result<(), String> 
     let movie = &mut Movie::open(&clip.0, &Config::default(), display, false)?;
     let bytes = movie.current().unwrap().image.bytes();
     for turns in [0, 1, 50, 53, 60, 200] {
-        movie.history.set_budget(6 * bytes);
+        movie.set_history_budget(6 * bytes);
         movie.seek(0, display)?;
         movie.step(60, display)?;
         for _ in 0..6 {
@@ -242,7 +240,7 @@ fn b_frames_reverse_at_partial_and_full_idle_boundaries() -> Result<(), String> 
         }
         at(movie, 55, 2_160_000, 0);
         if turns == 53 {
-            movie.history.set_budget(0);
+            movie.set_history_budget(0);
         }
         movie.step(8, display)?;
         at(movie, 63, 2_480_000, 0);
@@ -258,7 +256,7 @@ fn b_frames_reverse_at_partial_and_full_idle_boundaries() -> Result<(), String> 
     movie.step(-1, display)?;
     movie.step(-1, display)?;
     movie.preroll(display);
-    movie.history.set_budget(0);
+    movie.set_history_budget(0);
     idle(movie, display);
     movie.step(-1, display)?;
     at(movie, 67, 2_640_000, 0);
@@ -284,9 +282,7 @@ fn sparse_vfr_preroll_preserves_nearest_predecessor() -> Result<(), String> {
     let display = &mut parent.presenter()?;
     for slots in [0, 2] {
         let movie = &mut Movie::open(&clip.0, &Config::default(), display, false)?;
-        movie
-            .history
-            .set_budget(movie.current().unwrap().image.bytes() * slots);
+        movie.set_history_budget(movie.current().unwrap().image.bytes() * slots);
         movie.step(3, display)?;
         for n in [3, 2, 1] {
             movie.step(-1, display)?;
@@ -308,7 +304,7 @@ fn small_history_keeps_exact_neighbors_across_idle_scans_and_direction_changes()
     let movie = &mut Movie::open(&clip.0, &Config::default(), display, false)?;
     let bytes = movie.current().unwrap().image.bytes();
     for slots in [2, 6] {
-        movie.history.set_budget(slots * bytes);
+        movie.set_history_budget(slots * bytes);
         movie.seek(0, display)?;
         movie.step(70, display)?;
         movie.step(-1, display)?;

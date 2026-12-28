@@ -209,8 +209,20 @@ fn exercise(dir: &Path) {
     assert_eq!(p.run("get indexed-frames"), "0");
     assert_eq!(p.run("get audio"), "false");
     assert_eq!(p.run("get playlist").lines().count(), 2);
+    // A corrupt, optional local file must not prevent chapter queries.
+    let marker_path = dir.join("config.markers.toml");
+    fs::write(&marker_path, "broken = [").unwrap();
+    assert!(p.send("get markers").is_err());
+    assert!(p.run("get chapters").is_empty());
+    fs::write(&marker_path, "").unwrap();
 
     p.run("seek 2.56");
+    p.run("frame-step 1");
+    assert_eq!(p.run("get position"), "2.600000");
+    p.run("frame-step -1");
+    assert_eq!(p.run("get indexed-frames"), "0");
+    assert_eq!(p.run("get indexing"), "false");
+    p.run("panel review");
     p.frame(65, 2_560_000);
     p.run("loop a");
     p.run("frame-step 5");
@@ -264,6 +276,12 @@ fn exercise(dir: &Path) {
     assert!(p.run("get cache-bytes").parse::<usize>().unwrap() <= 2 * 1024 * 1024);
     p.run("cache-limit 0");
     assert_eq!(p.run("get reference-bytes"), "0");
+    assert_eq!(p.run("get cache-bytes"), "0");
+    p.run("frame-step 1");
+    p.frame(164, 6_520_000);
+    p.run("frame-step -1");
+    p.frame(163, 6_480_000);
+    assert_eq!(p.run("get cache-bytes"), "0");
     assert!(p.send("compare pin").is_err());
     p.run("cache-limit 2");
     p.run("compare pin");

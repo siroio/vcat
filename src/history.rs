@@ -75,9 +75,18 @@ impl<T> History<T> {
         self.trim(self.budget);
         true
     }
-    pub fn set_budget(&mut self, budget: usize) {
+    /// Reclaim the far end of a rewound window if dropping staged and
+    /// earlier pictures wasn't enough. The caller must realign the decoder
+    /// when the last picture in the window changes.
+    pub fn set_budget(&mut self, budget: usize) -> bool {
         self.budget = budget;
         self.trim(budget);
+        let shortened = self.extra_bytes() > budget;
+        while self.extra_bytes() > budget {
+            debug_assert!(!self.at_end());
+            self.bytes -= self.frames.pop_back().unwrap().1;
+        }
+        shortened
     }
     pub fn clear(&mut self) {
         self.frames.clear();
@@ -178,11 +187,27 @@ mod tests {
             h.append(n, 20);
         }
         h.advance(true);
-        h.set_budget(0);
+        assert!(h.set_budget(0));
         assert_eq!(h.current(), Some(&3));
+        assert!(!h.advance(false));
+        assert_eq!(h.extra_bytes(), 0);
+    }
+
+    #[test]
+    fn lower_limit_keeps_the_nearest_forward_steps() {
+        let mut h = History::new(60);
+        for n in 1..=7 {
+            h.append(n, 10);
+        }
+        assert!(h.select(|&n| n == 3));
+        assert!(!h.set_budget(40));
+        assert!(h.set_budget(25));
+        assert_eq!(h.current(), Some(&3));
+        assert_eq!(h.last(), Some(&5));
+        assert_eq!(h.extra_bytes(), 20);
         assert!(h.advance(false));
         assert_eq!(h.current(), Some(&4));
-        assert_eq!(h.extra_bytes(), 0);
+        assert!(!h.set_budget(25));
     }
 
     #[test]

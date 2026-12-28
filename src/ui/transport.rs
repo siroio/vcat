@@ -10,10 +10,6 @@ use gpui::{
 };
 use vcat_controls::{Command, Dock, Repeat};
 
-pub(super) fn height(_width: f32) -> f32 {
-    TRANSPORT
-}
-
 impl View {
     fn position_display(&self, width: f32, cx: &Context<Self>) -> Div {
         let state = &self.state;
@@ -66,6 +62,7 @@ impl View {
                             v.focus_field = Some(super::dock::Field::Frame);
                         } else {
                             v.show_frames = !v.show_frames;
+                            v.player.frame_numbers(v.show_frames);
                         }
                         cx.notify();
                     })),
@@ -336,7 +333,7 @@ impl View {
                 );
         row()
             .w_full()
-            .h(px(height(width)))
+            .h(px(TRANSPORT))
             .px(px(13.))
             .pb(px(6.))
             .bg(rgb(BG))

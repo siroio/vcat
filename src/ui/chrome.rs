@@ -5,7 +5,7 @@ use gpui::{
 use vcat_controls::{Dock, Review};
 
 impl View {
-    pub(super) fn titlebar(&self, _width: f32, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let state = &self.state;
         let active = state.size.0 != 0;
         let (text, color) = if !state.error.is_empty() {

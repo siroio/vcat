@@ -73,6 +73,14 @@ impl FrameIndex {
         if self.complete {
             return Err("frame not found in this video".into());
         }
+        // Only unresolved targets reach this point. A gap behind the
+        // high-water mark cannot be filled by decoding more pictures.
+        if self
+            .time(self.len())
+            .is_some_and(|s| target.reached(self.len(), s))
+        {
+            return Err("frame timestamp not found in the display index".into());
+        }
         if self.target == Some(target) {
             return Ok(());
         }
@@ -151,9 +159,14 @@ fn scan(
     let mut decoder = Decoder::open_worker(&path)?;
     if let Some((us, repeat)) = last {
         // Re-open at the tail after an idle period. Never assume average fps.
-        decoder.seek(us)?;
+        decoder.seek(us.saturating_sub(1))?;
         let mut seen = 0;
         loop {
+            match requests.try_recv() {
+                Ok(request) => goal = request,
+                Err(TryRecvError::Disconnected) => return Ok(()),
+                Err(TryRecvError::Empty) => {}
+            }
             let t = decoder.next_timestamp()?.ok_or("missing index anchor")?;
             if t > us {
                 return Err("could not recover frame index anchor".into());
@@ -219,6 +232,19 @@ fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_timestamp_behind_index_tail_does_not_restart_a_scan() {
+        let mut index = FrameIndex {
+            times: vec![0, 40_000, 80_000],
+            ..Default::default()
+        };
+        for t in [Target::Time(40_000, 1), Target::Time(60_000, 0)] {
+            assert!(index.request(Path::new("unused"), t).is_err());
+            assert!(index.worker.is_none());
+            assert!(index.target.is_none());
+        }
+    }
+
     #[test]
     fn ordinals_are_one_based_and_disambiguate_duplicates() {
         let times = [0, 33_333, 50_000, 50_000, 50_000, 499_500, 2_000_000];
