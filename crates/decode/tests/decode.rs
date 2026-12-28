@@ -57,6 +57,7 @@ fn reordered_video_seek_drain_and_frame_lifetime() {
     );
     let mut d = unsafe { Decoder::open(&clip.0, ptr::null_mut()) }.unwrap();
     assert!(!d.hardware());
+    assert!(d.has_audio());
     assert_eq!(d.fps(), 25.);
     assert_eq!(d.duration_us(), Some(2_000_000));
 
@@ -110,6 +111,7 @@ fn variable_frame_spacing_uses_pts() {
         ],
     );
     let mut d = unsafe { Decoder::open(&clip.0, ptr::null_mut()) }.unwrap();
+    assert!(!d.has_audio());
     for tick in [0, 1, 3, 4, 7, 8, 9] {
         assert_eq!(d.next_frame().unwrap().unwrap().pts_us, tick * 100_000);
     }

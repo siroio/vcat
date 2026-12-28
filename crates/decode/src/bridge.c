@@ -135,6 +135,16 @@ static int open_codec(Input *d, const AVCodec *codec, ID3D11Device *device) {
     return avcodec_open2(ctx, codec, NULL);
 }
 
+// Requesting a decoder excludes tracks for which FFmpeg has no audio codec.
+static int select_audio(AVFormatContext *file, int video, const AVCodec **codec) {
+    return av_find_best_stream(file, AVMEDIA_TYPE_AUDIO, -1, video >= 0 ? video : -1, codec, 0);
+}
+
+int vcat_has_audio(const Input *d) {
+    const AVCodec *codec = NULL;
+    return select_audio(d->file, d->stream->index, &codec) >= 0;
+}
+
 int vcat_open(Input **out, const char *path, ID3D11Device *device, int rate,
               int64_t *duration_us, double *fps) {
     Input *d = *out = av_mallocz(sizeof(*d));
@@ -151,8 +161,7 @@ int vcat_open(Input **out, const char *path, ID3D11Device *device, int rate,
         return ret;
     const AVCodec *codec = NULL;
     int video = av_find_best_stream(d->file, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
-    int index = rate ? av_find_best_stream(d->file, AVMEDIA_TYPE_AUDIO, -1,
-                                           video >= 0 ? video : -1, &codec, 0) : video;
+    int index = rate ? select_audio(d->file, video, &codec) : video;
     if (index < 0)
         return index;
     AVStream *stream = d->stream = d->file->streams[index];
