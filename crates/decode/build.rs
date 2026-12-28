@@ -18,6 +18,7 @@ fn ffmpeg_dir() -> PathBuf {
 fn main() {
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
     println!("cargo:rerun-if-changed=src/bridge.c");
+    println!("cargo:rerun-if-changed=src/subtitles.c");
     let sdk = ffmpeg_dir();
     println!(
         "cargo:rustc-env=VCAT_TEST_FFMPEG={}",
@@ -27,6 +28,7 @@ fn main() {
     cc::Build::new()
         .std("c11")
         .file("src/bridge.c")
+        .file("src/subtitles.c")
         .include(sdk.join("include"))
         .compile("vcat_ffmpeg");
 
