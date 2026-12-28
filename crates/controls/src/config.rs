@@ -1,9 +1,22 @@
 use crate::{
-    Command, Repeat, Track,
+    Device, Repeat, Track,
+    bindings::Bindings,
     command::{delay, plugin_name, speed, volume},
-    parse_command,
 };
-use std::{collections::BTreeMap, env, fs, io, path::PathBuf, str::FromStr};
+use std::{env, fs, io, path::PathBuf, str::FromStr, sync::Arc};
+use toml_edit::{DocumentMut, TableLike};
+
+pub const DEFAULT_PROFILE: &str = "default";
+
+pub(crate) fn profile_name(name: &str) -> Result<&str, &'static str> {
+    if name.trim() != name
+        || !(1..=64).contains(&name.chars().count())
+        || name.chars().any(char::is_control)
+    {
+        return Err("プロファイル名は前後に空白を含まない1～64文字で指定してください");
+    }
+    Ok(name)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -28,12 +41,13 @@ pub struct Config {
     pub hwdec: bool,
     /// Ordered names of scripts in `plugins/<name>.lua` next to the config file.
     pub plugins: Vec<String>,
-    bindings: BTreeMap<String, Command>,
+    pub profile: String,
+    pub profiles: Arc<[String]>,
+    pub(crate) bindings: Bindings,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        use Command::*;
         Self {
             resume: true,
             speed: 100,
@@ -55,47 +69,10 @@ impl Default for Config {
             backstep_rate: 15,
             hwdec: true,
             plugins: Vec::new(),
-            bindings: [
-                ("space", Toggle),
-                ("up", VolumeUp),
-                ("down", VolumeDown),
-                ("m", Mute),
-                ("a", NextAudio),
-                ("s", NextSubtitle),
-                ("[", SpeedDown),
-                ("]", SpeedUp),
-                ("0", Speed(100)),
-                (",", Step(-1)),
-                (".", Step(1)),
-                ("left", Step(-1)),
-                ("right", Step(1)),
-                ("n", Next),
-                ("p", Prev),
-                ("i", Review(crate::Review::Loop(crate::LoopAction::A))),
-                ("o", Review(crate::Review::Loop(crate::LoopAction::B))),
-                ("u", Review(crate::Review::Loop(crate::LoopAction::Clear))),
-                ("l", Review(crate::Review::Loop(crate::LoopAction::Toggle))),
-                ("k", Review(crate::Review::Mark(String::new()))),
-                ("r", Review(crate::Review::Pin)),
-                ("c", Review(crate::Review::ToggleComparison)),
-                ("f8", Review(crate::Review::SaveFrame(None))),
-                ("esc", Quit),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.to_owned(), v))
-            .collect(),
+            profile: DEFAULT_PROFILE.into(),
+            profiles: Arc::new([DEFAULT_PROFILE.into()]),
+            bindings: Bindings::default(),
         }
-    }
-}
-
-fn key_name(key: &str) -> String {
-    let name = key.to_ascii_lowercase();
-    match name.as_str() {
-        " " => "space".into(),
-        "comma" => ",".into(),
-        "period" => ".".into(),
-        "escape" => "esc".into(),
-        _ => name,
     }
 }
 
@@ -125,24 +102,49 @@ impl Config {
         }
     }
 
-    pub fn binding(&self, key: &str) -> Option<Command> {
-        self.bindings.get(&key_name(key)).cloned()
-    }
-
-    /// Active bindings after applying user overrides and removals.
-    pub fn bindings(&self) -> impl Iterator<Item = (&str, &Command)> {
-        self.bindings.iter().map(|(key, cmd)| (key.as_str(), cmd))
-    }
-}
-
-impl FromStr for Config {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, String> {
-        let root = text
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|e| e.to_string())?;
+    pub(crate) fn from_document(doc: &DocumentMut, selected: Option<&str>) -> Result<Self, String> {
+        let active = match selected {
+            Some(name) => profile_name(name)?,
+            None => doc
+                .get("profile")
+                .map(|v| v.as_table_like().ok_or("[profile] must be a table"))
+                .transpose()?
+                .and_then(|t| t.get("active"))
+                .map(|v| v.as_str().ok_or("profile.active must be a name"))
+                .transpose()?
+                .unwrap_or(DEFAULT_PROFILE),
+        };
         let mut cfg = Self::default();
+        cfg.apply(doc.as_table())?;
+        if let Some(profiles) = doc.get("profiles") {
+            let table = profiles
+                .as_table_like()
+                .ok_or("[profiles] must be a table")?;
+            let mut names = vec![DEFAULT_PROFILE.to_owned()];
+            for (name, value) in table.iter() {
+                if profile_name(name)? == DEFAULT_PROFILE {
+                    return Err("default は標準設定の予約名です".into());
+                }
+                let profile = value
+                    .as_table_like()
+                    .ok_or_else(|| format!("profiles.{name} must be a table"))?;
+                names.push(name.to_owned());
+                if name == active {
+                    cfg.profile = name.to_owned();
+                    cfg.apply(profile)
+                        .map_err(|e| format!("profiles.{name}: {e}"))?;
+                }
+            }
+            cfg.profiles = names.into();
+        }
+        if cfg.profile != active {
+            return Err(format!("プロファイルが見つかりません: {active}"));
+        }
+        Ok(cfg)
+    }
+
+    fn apply(&mut self, root: &dyn TableLike) -> Result<(), String> {
+        let cfg = self;
         let section = |name: &str| {
             root.get(name)
                 .map(|v| {
@@ -249,7 +251,10 @@ impl FromStr for Config {
                 }
             }
         }
-        if let Some(v) = section("plugins")?.and_then(|t| t.get("enabled")) {
+        // Script enablement is global. Merely switching profiles must never run new code.
+        if cfg.profile == DEFAULT_PROFILE
+            && let Some(v) = section("plugins")?.and_then(|t| t.get("enabled"))
+        {
             let expected = "plugins.enabled must be an array of plugin names";
             for entry in v.as_array().ok_or(expected)? {
                 let name = plugin_name(entry.as_str().ok_or(expected)?)
@@ -261,21 +266,28 @@ impl FromStr for Config {
                 cfg.plugins.push(name.into());
             }
         }
-        if let Some(t) = section("keybinds")? {
-            for (key, v) in t.iter() {
-                let action = v
-                    .as_str()
-                    .ok_or_else(|| format!("keybinds.{key} must be a command string"))?
-                    .trim();
-                if action.is_empty() {
-                    cfg.bindings.remove(&key_name(key));
-                } else {
-                    let cmd = parse_command(action).map_err(|e| format!("keybinds.{key}: {e}"))?;
-                    cfg.bindings.insert(key_name(key), cmd);
+        for device in [Device::Keyboard, Device::Mouse] {
+            let name = device.section();
+            if let Some(t) = section(name)? {
+                for (key, v) in t.iter() {
+                    let action = v
+                        .as_str()
+                        .ok_or_else(|| format!("{name}.{key} must be a command string"))?;
+                    cfg.bind(device, key, action)
+                        .map_err(|e| format!("{name}.{key}: {e}"))?;
                 }
             }
         }
-        Ok(cfg)
+        Ok(())
+    }
+}
+
+impl FromStr for Config {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let root = text.parse::<DocumentMut>().map_err(|e| e.to_string())?;
+        Self::from_document(&root, None)
     }
 }
 
@@ -292,6 +304,7 @@ fn track(v: &toml_edit::Item) -> Result<Track, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Command;
 
     #[test]
     fn overrides_keep_untouched_defaults() {

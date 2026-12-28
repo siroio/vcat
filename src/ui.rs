@@ -2,6 +2,7 @@ mod chrome;
 mod dock;
 mod entry;
 mod icons;
+mod input;
 mod ruler;
 mod settings;
 mod theme;
@@ -9,9 +10,9 @@ mod transport;
 
 use crate::player::{Handle, Snapshot};
 use gpui::{
-    App, Bounds, Context, DisplayId, Entity, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent,
-    MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions, ScrollEvent, TitlebarOptions,
-    Window, WindowBounds, WindowHandle, WindowOptions, div, prelude::*, px, rgb, size,
+    App, Bounds, Context, DisplayId, Entity, ExternalPaths, FocusHandle, FontWeight, MouseButton,
+    MouseMoveEvent, MouseUpEvent, PathPromptOptions, TitlebarOptions, Window, WindowBounds,
+    WindowHandle, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
@@ -248,123 +249,8 @@ impl View {
         let visibility_changed = self.hidden != hide;
         self.hidden = hide;
         if state != self.state || visibility_changed {
-            if state.saved
-                && !self.state.saved
-                && let Some(config) = state.settings.as_deref()
-            {
-                self.config = config.clone();
-            }
             self.state = state;
             cx.notify();
-        }
-    }
-
-    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
-        let mods = event.keystroke.modifiers;
-        let escape = matches!(key, "esc" | "escape");
-        self.last_motion = Instant::now();
-        if self.page.is_none() && escape && self.state.dock != Dock::Off {
-            if !event.is_held {
-                self.review(Review::Panel(Dock::Off));
-            }
-            return;
-        }
-        if key == "f3" || key == "f4" {
-            if !event.is_held {
-                self.toggle_dock(if key == "f3" {
-                    Dock::List
-                } else {
-                    Dock::Review
-                });
-            }
-            return;
-        }
-        if mods.control && matches!(key, "g" | "f") {
-            if !event.is_held {
-                let (mode, field) = if key == "g" {
-                    (Dock::Review, dock::Field::Frame)
-                } else {
-                    (Dock::List, dock::Field::Search)
-                };
-                self.focus_field = Some(field);
-                self.review(Review::Panel(mode));
-                cx.notify();
-            }
-            return;
-        }
-        if mods.control && matches!(key, "c" | "+" | "=" | "-" | "0") {
-            if !event.is_held {
-                self.review(match key {
-                    "c" => Review::CopyFrame,
-                    "-" => Review::ZoomOut,
-                    "0" => Review::Zoom(100),
-                    _ => Review::ZoomIn,
-                });
-            }
-            return;
-        }
-        if key == "f2"
-            || (matches!(key, "," | "comma") && mods.control)
-            || (self.page.is_some() && escape)
-        {
-            if !event.is_held {
-                self.show_settings(self.page.is_none().then_some(0), cx);
-            }
-            return;
-        }
-        if key == "f1" {
-            if !event.is_held {
-                self.show_settings(Some(settings::KEYS), cx);
-            }
-            return;
-        }
-        if key == "o" && mods.control {
-            if !event.is_held {
-                let src = if mods.shift {
-                    Source::Folder
-                } else {
-                    Source::File
-                };
-                pick(cx.entity(), src, cx);
-            }
-            return;
-        }
-        if key == "f" || (escape && window.is_fullscreen()) {
-            if !event.is_held {
-                window.toggle_fullscreen();
-            }
-            return;
-        }
-        let Some(command) = self.config.binding(key) else {
-            return;
-        };
-        if let Command::Step(n) = command {
-            let rate = if n < 0 {
-                self.config.backstep_rate
-            } else {
-                self.config.step_rate
-            };
-            if event.is_held
-                && self.last_step.is_some_and(|last| {
-                    last.elapsed() < Duration::from_secs_f64(1. / rate.max(1) as f64)
-                })
-            {
-                return;
-            }
-            self.last_step = Some(Instant::now());
-            self.player.step(n, event.is_held);
-            return;
-        }
-        if event.is_held && !matches!(command, Command::VolumeUp | Command::VolumeDown) {
-            return;
-        }
-        if command == Command::Quit {
-            if !self.player.request_quit() {
-                cx.quit();
-            }
-        } else {
-            self.player.command(command);
         }
     }
 
@@ -530,22 +416,7 @@ impl Render for View {
         surface()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .on_scroll(cx.listener(|view, event: &ScrollEvent, _, _| {
-                let dy = event.delta.pixel_delta(px(1.)).y;
-                if event.modifiers.control && dy != px(0.) {
-                    view.review(if dy > px(0.) {
-                        Review::ZoomIn
-                    } else {
-                        Review::ZoomOut
-                    });
-                } else if dy != px(0.) {
-                    view.player.command(if dy > px(0.) {
-                        Command::VolumeUp
-                    } else {
-                        Command::VolumeDown
-                    });
-                }
-            }))
+            .on_scroll(cx.listener(Self::wheel))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up_out(
@@ -580,35 +451,7 @@ impl Render for View {
                                     .overflow_hidden()
                                     .bg(rgb(0x0d0e11))
                                     .when(loaded, |s| {
-                                        s.on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(
-                                                |v, ev: &gpui::MouseDownEvent, window, cx| {
-                                                    v.focus.focus(window, cx);
-                                                    if ev.modifiers.shift
-                                                        && v.state.review.reference.is_some()
-                                                        && !v.state.native_hdr_active
-                                                    {
-                                                        v.place_split(ev.position.x.into(), window);
-                                                    } else if ev.modifiers.control
-                                                        && v.state.review.zoom > 100
-                                                    {
-                                                        v.drag_pan = Some((
-                                                            ev.position.x.into(),
-                                                            ev.position.y.into(),
-                                                            v.state.review.x,
-                                                            v.state.review.y,
-                                                        ));
-                                                    } else {
-                                                        v.player.command(Command::Toggle)
-                                                    }
-                                                },
-                                            ),
-                                        )
-                                        .on_mouse_down(
-                                            MouseButton::Right,
-                                            cx.listener(|v, _, _, _| v.toggle_dock(Dock::Review)),
-                                        )
+                                        s.on_any_mouse_down(cx.listener(Self::mouse_button))
                                     })
                                     .when(!loaded && !self.opening_media, |s| {
                                         s.child(self.welcome(cx))

@@ -1,6 +1,6 @@
 use super::{Source, View, icons::Icon, pick, theme::*};
 use gpui::{Context, Div, MouseButton, Window, WindowControlArea, div, prelude::*, px, rgb};
-use vcat_controls::{Dock, Review};
+use vcat_controls::{Dock, InputAction, Review};
 
 impl View {
     pub(super) fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -48,7 +48,8 @@ impl View {
                 s.child(
                     tool(
                         "open",
-                        "ファイルを開く  Ctrl+O     右クリックでフォルダー",
+                        self.key_hint("ファイルを開く", InputAction::OpenFile)
+                            + "     右クリックでフォルダー",
                         Icon::Folder,
                         false,
                     )
@@ -61,7 +62,9 @@ impl View {
                 .child(
                     tool(
                         "side",
-                        "再生リスト  F3     レビュー  F4",
+                        self.key_hint("再生リスト", InputAction::Playlist)
+                            + "     "
+                            + &self.key_hint("レビュー", InputAction::Review),
                         Icon::SidePanel,
                         state.dock != Dock::Off,
                     )
@@ -75,7 +78,13 @@ impl View {
                 )
             })
             .child(
-                tool("settings", "設定  F2", Icon::Sliders, self.page.is_some()).on_click(
+                tool(
+                    "settings",
+                    self.key_hint("設定", InputAction::Settings),
+                    Icon::Sliders,
+                    self.page.is_some(),
+                )
+                .on_click(
                     cx.listener(|v, _, _, cx| v.show_settings(v.page.is_none().then_some(0), cx)),
                 ),
             )
@@ -96,17 +105,17 @@ impl View {
                 "welcome-file",
                 Source::File,
                 "ファイルを開く…",
-                "ファイルを開く  Ctrl+O",
+                self.key_hint("ファイルを開く", InputAction::OpenFile),
             ),
             (
                 "welcome-folder",
                 Source::Folder,
                 "フォルダーを開く…",
-                "フォルダーを開く  Ctrl+Shift+O",
+                self.key_hint("フォルダーを開く", InputAction::OpenFolder),
             ),
         ] {
             commands = commands.child(
-                button(id, tip)
+                button(id, tip.clone())
                     .h(px(24.))
                     .px(px(8.))
                     .text_color(rgb(SUBTLE))

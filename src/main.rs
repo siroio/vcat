@@ -22,7 +22,10 @@ vcat ctl subtitle auto|off|N | subtitle-next | subtitle-add PATH
 vcat ctl subtitle-delay MS | subtitle-size PX
 vcat ctl tone-mapping auto|off | native-hdr on|off | hwdec auto|no | cache-limit MIB
 vcat ctl autoplay on|off | auto-next on|off | resume on|off | save-settings
-vcat ctl settings [playback|video|audio|subtitle|keys|off]
+vcat ctl settings [playback|video|audio|subtitle|keys|profiles|off]
+vcat ctl bind KEY COMMAND | unbind KEY
+vcat ctl mouse-bind BUTTON COMMAND | mouse-unbind BUTTON
+vcat ctl profile NAME | profile-save NAME | profile-delete NAME
 vcat ctl frame-step N        signed number of frames
 vcat ctl frame-seek N        exact frame number starting at 1
 vcat ctl loop a|b|on|off|toggle|clear | loop START END
@@ -42,6 +45,7 @@ vcat ctl get NAME            file state position duration frame resolution
                              speed audio-track audio-tracks audio-delay audio-device hdr tone-mapping native-hdr output
                              subtitle subtitle-tracks subtitle-text subtitle-delay subtitle-size
                              auto-next autoplay resume hwdec cache-limit
+                             profile profiles keybinds mouse
                              playlist markers chapters loop-a loop-b loop zoom pan
                              reference reference-frame reference-bytes compare
                              indexing indexed-frames pending-frame prerolls preroll-hits";

@@ -8,7 +8,7 @@ use gpui::{
     Context, Div, MouseButton, MouseDownEvent, Role, Stateful, bounds, canvas, div, fill, point,
     prelude::*, px, rgb, size,
 };
-use vcat_controls::{Command, Dock, Repeat};
+use vcat_controls::{Command, Dock, InputAction, Repeat};
 
 impl View {
     fn position_display(&self, width: f32, cx: &mut Context<Self>) -> Div {
@@ -33,17 +33,20 @@ impl View {
         } else {
             clock(time, hours)
         };
-        let hint = if review {
-            "コマ番号を指定  Ctrl+G"
-        } else {
-            "時間とコマ番号を切替     コマ指定  Ctrl+G"
-        };
+        let hint = self.key_hint(
+            if review {
+                "コマ番号を指定"
+            } else {
+                "時間とコマ番号を切替     コマ指定"
+            },
+            InputAction::GoToFrame,
+        );
         let digits = if frame {
             10
         } else {
             (if hours { 8 } else { 5 }) + if review { 4 } else { 0 }
         };
-        let display = button("time-format", hint)
+        let display = button("time-format", hint.clone())
             .w(px(14. + digits as f32 * 8.5))
             .h(px(25.))
             .ml(px(7.))
@@ -83,7 +86,11 @@ impl View {
                         .text_color(rgb(ACCENT))
                         .child(format!("{:.2}×", f64::from(self.cfg().speed) / 100.))
                         .on_click(cx.listener(|v, _, _, cx| v.show_settings(Some(0), cx)))
-                        .tooltip(tooltip("再生速度  [  ]")),
+                        .tooltip(tooltip(
+                            self.key_hint("減速", Command::SpeedDown)
+                                + "     "
+                                + &self.key_hint("加速", Command::SpeedUp),
+                        )),
                 )
             })
             .when(width >= 750. && state.repeat != Repeat::Off, |s| {
@@ -109,9 +116,9 @@ impl View {
     fn transport_keys(&self, width: f32, cx: &Context<Self>) -> Div {
         let state = &self.state;
         let (play, hint) = if state.playing {
-            (Icon::Pause, "一時停止  Space")
+            (Icon::Pause, "一時停止")
         } else {
-            (Icon::Play, "再生  Space")
+            (Icon::Play, "再生")
         };
         let mut bank = row()
             .h(px(26.))
@@ -123,29 +130,23 @@ impl View {
         for (id, label, icon, command, enabled) in [
             (
                 "prev",
-                "前の動画  P",
+                "前の動画",
                 Icon::Previous,
                 Command::Prev,
                 state.index > 1,
             ),
-            (
-                "back",
-                "1コマ戻す  ←",
-                Icon::StepBack,
-                Command::Step(-1),
-                true,
-            ),
+            ("back", "1コマ戻す", Icon::StepBack, Command::Step(-1), true),
             ("toggle", hint, play, Command::Toggle, true),
             (
                 "forward",
-                "1コマ進める  →",
+                "1コマ進める",
                 Icon::StepForward,
                 Command::Step(1),
                 true,
             ),
             (
                 "next",
-                "次の動画  N",
+                "次の動画",
                 Icon::Next,
                 Command::Next,
                 state.index < state.count,
@@ -154,6 +155,7 @@ impl View {
             if !files && matches!(id, "prev" | "next") {
                 continue;
             }
+            let hint = self.key_hint(label, command.clone());
             let primary = id == "toggle";
             let lit = primary && state.playing;
             let color = if lit {
@@ -194,7 +196,7 @@ impl View {
                                 v.player.command(command.clone())
                             }))
                     })
-                    .tooltip(tooltip(label)),
+                    .tooltip(tooltip(hint)),
             );
         }
         bank
@@ -293,9 +295,9 @@ impl View {
                     tool(
                         "sound",
                         if muted {
-                            "ミュート解除  M"
+                            self.key_hint("ミュート解除", Command::Mute)
                         } else {
-                            "ミュート  M     右クリックで音声設定"
+                            self.key_hint("ミュート", Command::Mute) + "     右クリックで音声設定"
                         },
                         speaker,
                         muted,
@@ -311,15 +313,20 @@ impl View {
                 })
                 .when(self.state.subtitle > 0 && width >= 810., |s| {
                     s.child(
-                        tool("subtitle", "字幕設定  S", Icon::Subtitle, true)
-                            .on_click(cx.listener(|v, _, _, cx| v.show_settings(Some(3), cx))),
+                        tool(
+                            "subtitle",
+                            self.key_hint("字幕設定", Command::Settings(Some(3))),
+                            Icon::Subtitle,
+                            true,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| v.show_settings(Some(3), cx))),
                     )
                 })
                 .when(self.fullscreen, |s| {
                     s.child(
                         tool(
                             "full-settings",
-                            "設定  F2",
+                            self.key_hint("設定", InputAction::Settings),
                             Icon::Sliders,
                             self.page.is_some(),
                         )
@@ -331,7 +338,7 @@ impl View {
                 .child(
                     tool(
                         "full",
-                        "全画面  F",
+                        self.key_hint("全画面", InputAction::Fullscreen),
                         if self.fullscreen {
                             Icon::Contract
                         } else {

@@ -1,17 +1,21 @@
 //! The inspector is a separate GPUI window. It issues the same player commands
 //! as the transport and CLI; opening it never resizes the D3D video surface.
+mod inputs;
+
 use super::{Source, View, icons::Icon, pick, theme::*, title_options};
 use gpui::{
     AnyElement, Bounds, Context, Div, Entity, FocusHandle, KeyDownEvent, Role, ScrollHandle,
     Window, WindowBounds, WindowControlArea, WindowOptions, div, point, prelude::*, px, rgb, size,
 };
+use inputs::Editor;
 use vcat_controls::{Command, Config, Repeat, Track};
-use vcat_controls::{LoopAction, Review as ReviewCommand};
+use vcat_controls::{Device, InputAction};
 
-pub(super) const KEYS: usize = 4;
+const KEYS: usize = 4;
+const PROFILES: usize = 5;
 // Leave the entire playback page visible, including the resume privacy note.
 const MIN_HEIGHT: f32 = 282.;
-const PAGES: [&str; 5] = ["再生", "映像", "音声", "字幕", "キー操作"];
+const PAGES: [&str; 6] = ["再生", "映像", "音声", "字幕", "操作", "プロファイル"];
 
 pub(super) struct Settings {
     owner: Entity<View>,
@@ -19,6 +23,7 @@ pub(super) struct Settings {
     scroll: [ScrollHandle; PAGES.len()],
     devices: Outputs,
     expanded: Option<Choice>,
+    editor: Editor,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,6 +91,7 @@ impl View {
                     scroll: Default::default(),
                     devices: Outputs::default(),
                     expanded: None,
+                    editor: Editor::new(cx),
                 }
             })
         });
@@ -183,12 +189,30 @@ impl Settings {
         }
         let page = self.owner.read(cx).page.unwrap_or(0);
         let count = PAGES.len();
+        if self.editor_key(event, cx) {
+            return;
+        }
+        let chord = super::input::chord(&event.keystroke.key, event.keystroke.modifiers);
+        let action = self
+            .owner
+            .read(cx)
+            .cfg()
+            .input(Device::Keyboard, &chord)
+            .map(|b| &b.action);
+        match action {
+            Some(InputAction::Settings | InputAction::Command(Command::Settings(None))) => {
+                window.remove_window();
+                return;
+            }
+            Some(InputAction::Command(Command::Settings(Some(page)))) => {
+                self.select(*page, cx);
+                return;
+            }
+            _ => (),
+        }
         match event.keystroke.key.as_str() {
             "esc" | "escape" if self.expanded.take().is_some() => cx.notify(),
-            "f2" | "esc" | "escape" => window.remove_window(),
-            "f1" => self.select(KEYS, cx),
-            "," | "comma" if event.keystroke.modifiers.control => window.remove_window(),
-            "s" if event.keystroke.modifiers.control => self.command(Command::SaveSettings, cx),
+            "esc" | "escape" => window.remove_window(),
             "tab" if event.keystroke.modifiers.shift => self.select((page + count - 1) % count, cx),
             "tab" | "down" | "right" => self.select((page + 1) % count, cx),
             "up" | "left" => self.select((page + count - 1) % count, cx),
@@ -205,7 +229,11 @@ impl Settings {
                 scroll.set_offset(point(px(0.), y.clamp(bottom, px(0.))));
                 cx.notify();
             }
-            "space" if self.owner.read(cx).state.size.0 > 0 => self.command(Command::Toggle, cx),
+            _ if matches!(action, Some(InputAction::Command(Command::Toggle)))
+                && self.owner.read(cx).state.size.0 > 0 =>
+            {
+                self.command(Command::Toggle, cx)
+            }
             _ => {}
         }
     }
@@ -215,11 +243,6 @@ impl Settings {
         for (i, title) in PAGES.into_iter().enumerate() {
             tabs = tabs.child(
                 tab(("page", i), title, page == i)
-                    .when(i == KEYS, |s| {
-                        s.tooltip(tooltip(
-                            "キー割り当ては config.toml の [keybinds] で変更できます。",
-                        ))
-                    })
                     .on_click(cx.listener(move |s, _, _, cx| s.select(i, cx))),
             );
         }
@@ -676,7 +699,7 @@ fn tracks(owner: &View, sub: bool, settings: &Settings, cx: &Context<Settings>) 
     };
     let mut items = if sub {
         vec![stepper(
-            "文字サイズ",
+            "下欄の文字サイズ",
             format!("{} px", cfg.subtitle_size),
             Command::SubtitleSize((cfg.subtitle_size - 2).max(12)),
             Command::SubtitleSize((cfg.subtitle_size + 2).min(64)),
@@ -843,112 +866,10 @@ fn tracks(owner: &View, sub: bool, settings: &Settings, cx: &Context<Settings>) 
     items
 }
 
-fn key_name(key: &str) -> String {
-    match key {
-        "space" => "Space".into(),
-        "left" => "←".into(),
-        "right" => "→".into(),
-        "down" => "↓".into(),
-        "up" => "↑".into(),
-        "esc" => "Esc".into(),
-        _ if key.len() == 1
-            || key
-                .strip_prefix('f')
-                .is_some_and(|n| n.parse::<u8>().is_ok()) =>
-        {
-            key.to_uppercase()
-        }
-        _ => key.to_owned(),
-    }
-}
-
-fn key_row(label: String, keys: Vec<String>) -> AnyElement {
-    row()
-        .w_full()
-        .h(px(24.))
-        .gap(px(6.))
-        .child(div().flex_1().min_w_0().truncate().child(label))
-        .child(
-            div()
-                .max_w(gpui::relative(0.62))
-                .truncate()
-                .font_family(LATIN)
-                .text_color(rgb(SUBTLE))
-                .child(keys.join("    ")),
-        )
-        .into_any_element()
-}
-
-fn shortcuts(cfg: &Config) -> Vec<AnyElement> {
-    use Command::*;
-    let mut items = vec![
-        key_row("ファイルを開く".into(), vec!["Ctrl + O".into()]),
-        key_row("フォルダーを開く".into(), vec!["Ctrl + Shift + O".into()]),
-        key_row("全画面切替".into(), vec!["F".into()]),
-        key_row("設定".into(), vec!["F2".into(), "Ctrl + ,".into()]),
-        key_row("キー操作".into(), vec!["F1".into()]),
-        key_row("再生リスト".into(), vec!["F3".into()]),
-        key_row("リスト内を検索".into(), vec!["Ctrl + F".into()]),
-        key_row("レビュー".into(), vec!["F4".into()]),
-        key_row("コマ番号へ移動".into(), vec!["Ctrl + G".into()]),
-        key_row("フレームをコピー".into(), vec!["Ctrl + C".into()]),
-        key_row("比較線を移動".into(), vec!["Shift + ドラッグ".into()]),
-        key_row(
-            "拡大・縮小・全体表示".into(),
-            vec!["Ctrl + ＋".into(), "Ctrl + －".into(), "Ctrl + 0".into()],
-        ),
-        key_row(
-            "拡大中の表示位置を移動".into(),
-            vec!["Ctrl + ドラッグ".into()],
-        ),
-    ];
-    let mut groups: Vec<(&Command, Vec<String>)> = Vec::new();
-    for (key, cmd) in cfg
-        .bindings()
-        .filter(|(key, _)| !matches!(*key, "f1" | "f2" | "f3" | "f4" | "f"))
-    {
-        if let Some((_, keys)) = groups.iter_mut().find(|(other, _)| *other == cmd) {
-            keys.push(key_name(key));
-        } else {
-            groups.push((cmd, vec![key_name(key)]));
-        }
-    }
-    for (cmd, keys) in groups {
-        let label = match cmd {
-            Toggle => "再生・一時停止",
-            Step(-1) => "1コマ戻す",
-            Step(1) => "1コマ進める",
-            Prev => "前の動画",
-            Next => "次の動画",
-            VolumeUp => "音量を上げる",
-            VolumeDown => "音量を下げる",
-            Mute => "ミュート",
-            NextAudio => "音声切替",
-            NextSubtitle => "字幕切替",
-            Speed(100) => "等速に戻す",
-            SpeedDown => "減速",
-            SpeedUp => "加速",
-            Review(ReviewCommand::Loop(LoopAction::A)) => "区間の開始点 A",
-            Review(ReviewCommand::Loop(LoopAction::B)) => "終了点 B を設定してリピート",
-            Review(ReviewCommand::Loop(LoopAction::Toggle)) => "A–B リピート切替",
-            Review(ReviewCommand::Loop(LoopAction::Clear)) => "区間を解除",
-            Review(ReviewCommand::Mark(_)) => "マーカーを追加",
-            Review(ReviewCommand::Pin) => "現在のコマを比較用に固定",
-            Review(ReviewCommand::ToggleComparison) => "比較表示を切り替え",
-            Review(ReviewCommand::SaveFrame(None)) => "フレームを PNG 保存",
-            Play => "再生",
-            Pause => "一時停止",
-            Quit => "終了",
-            _ => &cmd.request().unwrap_or_default(),
-        };
-        items.push(key_row(label.to_string(), keys));
-    }
-    items
-}
-
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.owner.read(cx).page.unwrap_or(0).min(PAGES.len() - 1);
+        self.sync_editor(page, window, cx);
         if page == 2
             && self.owner.read(cx).cfg().audio_device.is_some()
             && matches!(self.devices, Outputs::Unrequested)
@@ -957,19 +878,48 @@ impl Render for Settings {
         }
         let owner = self.owner.read(cx);
         let cfg = owner.cfg();
-        let dirty = cfg != &owner.config;
+        let dirty = owner.state.dirty;
+        let editing = self.editor.editing();
+        let toolbar = self.editor_toolbar(page, cx);
         let saved = owner.state.saved;
-        let err = owner.state.error.clone();
+        let err = self
+            .editor
+            .error
+            .clone()
+            .unwrap_or_else(|| owner.state.error.clone());
         let scroll = self.scroll[page].clone();
         // Build handlers after taking a snapshot of the owner's UI settings.
         let items = match page {
             0 => playback(cfg, self.expanded == Some(Choice::Speed), cx),
             1 => video(owner, self.expanded == Some(Choice::VideoInfo), cx),
             2 | 3 => tracks(owner, page == 3, self, cx),
-            _ => shortcuts(cfg),
+            KEYS => self.shortcuts(cfg, cx),
+            _ => self.profiles(cfg, cx),
         };
-        let feedback = if !err.is_empty() {
+        let conflict = self.conflict(cfg);
+        let confirm = self.editor.confirm.clone();
+        let modal = editing || confirm.is_some();
+        let primary = match &confirm {
+            Some(Command::Profile(_)) => "破棄して適用",
+            Some(_) => "削除",
+            None if conflict.is_some() => "置き換え",
+            None if editing => "適用",
+            None if saved => "保存済み",
+            None => "保存",
+        };
+        let secondary = if modal {
+            "キャンセル"
+        } else {
+            "閉じる"
+        };
+        let active_profile =
+            (cfg.profile != vcat_controls::DEFAULT_PROFILE).then(|| cfg.profile.clone());
+        let feedback = if confirm.is_some() {
+            String::new()
+        } else if !err.is_empty() {
             err.clone()
+        } else if editing {
+            conflict.unwrap_or_default()
         } else if dirty && !saved {
             "未保存の変更があります".into()
         } else {
@@ -977,6 +927,7 @@ impl Render for Settings {
         };
         surface()
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::capture_key))
             .on_key_down(cx.listener(Self::key))
             .child(
                 row()
@@ -990,7 +941,19 @@ impl Render for Settings {
                             .h_full()
                             .pl(px(11.))
                             .window_control_area(WindowControlArea::Drag)
-                            .child("環境設定"),
+                            .min_w_0()
+                            .child("環境設定")
+                            .when_some(active_profile, |s, name| {
+                                s.child(
+                                    div()
+                                        .ml(px(12.))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(rgb(MUTED))
+                                        .child(name),
+                                )
+                            }),
                     )
                     .child(window_buttons(window)),
             )
@@ -1003,12 +966,15 @@ impl Render for Settings {
                     .min_h_0()
                     .bg(rgb(PANEL))
                     .py(px(7.))
+                    .children(toolbar)
                     .child(
                         div()
                             .id(("settings-body", page))
                             .overflow_y_scroll()
                             .track_scroll(&scroll)
-                            .size_full()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
                             .flex()
                             .flex_col()
                             .px(px(14.))
@@ -1033,23 +999,40 @@ impl Render for Settings {
                             .max_h(px(32.))
                             .overflow_hidden()
                             .text_color(rgb(if err.is_empty() { MUTED } else { ERROR }))
+                            .id("feedback")
+                            .when(!feedback.is_empty(), |s| {
+                                s.tooltip(tooltip(feedback.clone()))
+                            })
                             .child(feedback),
                     )
                     .child(
-                        push_button("save-settings", "設定を保存")
-                            .w(px(82.))
-                            .when(dirty && !saved, |s| s.border_color(rgb(ACCENT)))
-                            .child(if saved { "保存済み" } else { "保存" })
-                            .tooltip(tooltip("設定を保存  Ctrl+S"))
-                            .on_click(
-                                cx.listener(|s, _, _, cx| s.command(Command::SaveSettings, cx)),
-                            ),
+                        push_button("save-settings", primary)
+                            .w(px(if confirm.is_some() { 105. } else { 82. }))
+                            .when(modal || dirty && !saved, |s| s.border_color(rgb(ACCENT)))
+                            .child(primary)
+                            .when(!modal, |s| s.tooltip(tooltip("設定を保存  Ctrl+S")))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if let Some(command) = &confirm {
+                                    s.command(command.clone(), cx);
+                                    s.cancel_edit(cx);
+                                } else if editing {
+                                    s.apply_binding(false, cx);
+                                } else {
+                                    s.command(Command::SaveSettings, cx);
+                                }
+                            })),
                     )
                     .child(
-                        push_button("dismiss", "閉じる")
+                        push_button("dismiss", secondary)
                             .w(px(82.))
-                            .child("閉じる")
-                            .on_click(|_, w, _| w.remove_window()),
+                            .child(secondary)
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                if modal {
+                                    s.cancel_edit(cx);
+                                } else {
+                                    w.remove_window();
+                                }
+                            })),
                     ),
             )
     }

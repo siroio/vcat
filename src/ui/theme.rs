@@ -107,15 +107,21 @@ pub(super) fn tint(top: u32, bottom: u32) -> Background {
     )
 }
 
-pub(super) fn button(id: impl Into<gpui::ElementId>, label: &'static str) -> Stateful<Div> {
+pub(super) fn button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+) -> Stateful<Div> {
     button_base(id, label).hover(|s| s.bg(rgb(HOVER)))
 }
 
-pub(super) fn button_base(id: impl Into<gpui::ElementId>, label: &'static str) -> Stateful<Div> {
+pub(super) fn button_base(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+) -> Stateful<Div> {
     centered()
         .id(id)
         .role(gpui::Role::Button)
-        .aria_label(label)
+        .aria_label(label.into())
         .cursor_pointer()
         .rounded(px(2.))
         .text_color(rgb(TEXT))
@@ -124,11 +130,12 @@ pub(super) fn button_base(id: impl Into<gpui::ElementId>, label: &'static str) -
 
 pub(super) fn tool(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
     glyph: Icon,
     active: bool,
 ) -> Stateful<Div> {
-    button(id, label)
+    let label = label.into();
+    button(id, label.clone())
         .size(px(25.))
         .when(active, |s| s.bg(rgb(SELECTED)))
         .child(glyph.draw(16., if active { ACCENT } else { SUBTLE }))

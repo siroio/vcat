@@ -317,5 +317,68 @@ fn exercise(dir: &Path) {
     p.run("playlist-remove 1");
     assert_eq!(p.run("get count"), "1");
     assert!(first.is_file());
+    exercise_profiles(&p);
     assert!(!unsafe { IsWindowVisible(p.parent) }.as_bool());
+}
+
+fn exercise_profiles(p: &Session) {
+    let position = p.run("get position");
+    p.run("save-settings");
+    assert_eq!(p.run("get profile"), "default");
+    p.run("bind ctrl+j frame-step -8");
+    p.run("unbind n");
+    p.run("mouse-bind middle fullscreen");
+    p.run("mouse-unbind wheel-up");
+    p.run("volume 23");
+    p.run("mute");
+    p.run("speed 1.50");
+    p.run("subtitle-delay 400");
+    p.run("cache-limit 0");
+    assert!(p.handle.snapshot().dirty);
+    assert!(
+        p.run("get keybinds")
+            .lines()
+            .any(|s| s == "ctrl+j\tframe-step -8")
+    );
+    assert!(
+        p.run("get mouse")
+            .lines()
+            .any(|s| s == "middle\tfullscreen")
+    );
+    p.run("profile-save 動画 確認");
+    assert_eq!(p.run("get profiles"), "default\n動画 確認");
+    assert!(!p.handle.snapshot().dirty);
+    assert!(p.send("profile missing").is_err());
+    assert_eq!(Config::load().unwrap().profile, "動画 確認");
+    p.run("profile default");
+    assert_eq!(p.run("get volume"), "100");
+    assert_eq!(p.run("get muted"), "false");
+    assert_eq!(p.run("get speed"), "1.00");
+    assert_eq!(p.run("get subtitle-delay"), "0");
+    assert_eq!(p.run("get cache-limit"), "2");
+    assert!(p.run("get keybinds").lines().any(|s| s == "n\tnext"));
+    assert!(
+        p.run("get mouse")
+            .lines()
+            .any(|s| s == "wheel-up\tvolume-up")
+    );
+    assert_eq!(Config::load().unwrap().profile, "default");
+    p.run("profile 動画 確認");
+    assert_eq!(p.run("get volume"), "23");
+    assert_eq!(p.run("get muted"), "true");
+    assert_eq!(p.run("get speed"), "1.50");
+    assert_eq!(p.run("get subtitle-delay"), "400");
+    assert_eq!(p.run("get cache-limit"), "0");
+    assert!(!p.run("get keybinds").lines().any(|s| s.starts_with("n\t")));
+    assert!(
+        !p.run("get mouse")
+            .lines()
+            .any(|s| s.starts_with("wheel-up\t"))
+    );
+    assert_eq!(p.run("get position"), position);
+    assert_eq!(p.run("get state"), "paused");
+    p.run("profile default");
+    p.run("profile-delete 動画 確認");
+    assert_eq!(p.run("get profiles"), "default");
+    assert!(!p.handle.snapshot().dirty);
 }
