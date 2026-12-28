@@ -1,0 +1,197 @@
+use crate::{Command, command::parse_command};
+use std::{collections::BTreeMap, env, fs, io, path::PathBuf, str::FromStr};
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub auto_next: bool,
+    pub autoplay: bool,
+    pub frame_limit_mib: usize,
+    pub step_rate: u32,
+    pub backstep_rate: u32,
+    pub hwdec: bool,
+    bindings: BTreeMap<String, Command>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        use Command::*;
+        Self {
+            autoplay: true,
+            auto_next: true,
+            frame_limit_mib: 128,
+            step_rate: 30,
+            backstep_rate: 15,
+            hwdec: true,
+            bindings: [
+                ("space", Toggle),
+                (",", Step(-1)),
+                (".", Step(1)),
+                ("left", Step(-1)),
+                ("right", Step(1)),
+                ("n", Next),
+                ("p", Prev),
+                ("esc", Quit),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+        }
+    }
+}
+
+fn key_name(key: &str) -> String {
+    let name = key.to_ascii_lowercase();
+    match name.as_str() {
+        " " => "space".into(),
+        "comma" => ",".into(),
+        "period" => ".".into(),
+        "escape" => "esc".into(),
+        _ => name,
+    }
+}
+
+impl Config {
+    /// Read VCAT_CONFIG, or %APPDATA%\vcat\config.toml. A missing default file is fine.
+    pub fn load() -> Result<Self, String> {
+        let explicit = env::var_os("VCAT_CONFIG");
+        let path = if let Some(ref path) = explicit {
+            PathBuf::from(path)
+        } else if let Some(dir) = env::var_os("APPDATA") {
+            PathBuf::from(dir).join("vcat").join("config.toml")
+        } else {
+            return Ok(Self::default());
+        };
+        match fs::read_to_string(&path) {
+            Ok(text) => text
+                .parse()
+                .map_err(|e: String| format!("{}: {e}", path.display())),
+            Err(e) if explicit.is_none() && e.kind() == io::ErrorKind::NotFound => {
+                Ok(Self::default())
+            }
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    pub fn binding(&self, key: &str) -> Option<Command> {
+        self.bindings.get(&key_name(key)).cloned()
+    }
+}
+
+impl FromStr for Config {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let root = text.parse::<toml::Table>().map_err(|e| e.to_string())?;
+        let mut cfg = Self::default();
+        let section = |name: &str| {
+            root.get(name)
+                .map(|v| {
+                    v.as_table()
+                        .ok_or_else(|| format!("[{name}] must be a table"))
+                })
+                .transpose()
+        };
+        if let Some(t) = section("playback")? {
+            if let Some(v) = t.get("autoplay") {
+                cfg.autoplay = v.as_bool().ok_or("playback.autoplay must be a boolean")?;
+            }
+            if let Some(v) = t.get("auto_next") {
+                cfg.auto_next = v.as_bool().ok_or("playback.auto_next must be a boolean")?;
+            }
+        }
+        if let Some(v) = section("video")?.and_then(|t| t.get("hwdec")) {
+            cfg.hwdec = match v.as_str() {
+                Some("auto") => true,
+                Some("no") => false,
+                _ => return Err("video.hwdec must be 'auto' or 'no'".into()),
+            };
+        }
+        if let Some(v) = section("cache")?.and_then(|t| t.get("frame_limit_mib")) {
+            cfg.frame_limit_mib = v
+                .as_integer()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n <= usize::MAX / (1024 * 1024))
+                .ok_or("cache.frame_limit_mib must be nonnegative and fit in usize bytes")?;
+        }
+        if let Some(t) = section("frame")? {
+            for (name, rate) in [
+                ("step_rate", &mut cfg.step_rate),
+                ("backstep_rate", &mut cfg.backstep_rate),
+            ] {
+                if let Some(v) = t.get(name) {
+                    *rate = v
+                        .as_integer()
+                        .filter(|n| (1..=1000).contains(n))
+                        .ok_or_else(|| format!("frame.{name} must be an integer in 1..=1000"))?
+                        as u32;
+                }
+            }
+        }
+        if let Some(t) = section("keybinds")? {
+            for (key, v) in t {
+                let action = v
+                    .as_str()
+                    .ok_or_else(|| format!("keybinds.{key} must be a command string"))?
+                    .trim();
+                if action.is_empty() {
+                    cfg.bindings.remove(&key_name(key));
+                } else {
+                    let cmd = parse_command(action).map_err(|e| format!("keybinds.{key}: {e}"))?;
+                    cfg.bindings.insert(key_name(key), cmd);
+                }
+            }
+        }
+        Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overrides_keep_untouched_defaults() {
+        let cfg: Config = r#"
+            [playback]
+            autoplay = false
+            [video]
+            hwdec = "no"
+            [cache]
+            frame_limit_mib = 64
+            [frame]
+            backstep_rate = 10
+            [keybinds]
+            "," = "frame-step -2"
+            n = ""
+            K = "pause"
+            [plugins]
+            enabled = []
+        "#
+        .parse()
+        .unwrap();
+        assert!(cfg.auto_next && !cfg.autoplay && !cfg.hwdec);
+        assert_eq!(
+            (cfg.frame_limit_mib, cfg.step_rate, cfg.backstep_rate),
+            (64, 30, 10)
+        );
+        assert_eq!(cfg.binding("k"), Some(Command::Pause));
+        assert_eq!(cfg.binding("n"), None);
+        assert_eq!(cfg.binding("comma"), Some(Command::Step(-2)));
+        assert_eq!(cfg.binding("Space"), Some(Command::Toggle));
+    }
+
+    #[test]
+    fn reports_bad_config() {
+        for bad in [
+            "[",
+            "playback.autoplay=1",
+            "frame=3",
+            "cache.frame_limit_mib=-1",
+            "frame.step_rate=0",
+            "video.hwdec='yes'",
+            "keybinds.a='unknown'",
+        ] {
+            assert!(bad.parse::<Config>().is_err(), "{bad}");
+        }
+    }
+}
