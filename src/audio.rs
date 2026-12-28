@@ -7,6 +7,85 @@ const RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
 const SAMPLE_BYTES: u16 = (CHANNELS * size_of::<f32>()) as u16;
 
+// Keep pending levels separate from the visible meter. WASAPI can accept
+// 80 ms of audio before any of those samples have actually played.
+const METER_BINS: usize = 32;
+
+struct PeakMeter {
+    queued: [[f32; CHANNELS]; METER_BINS],
+    levels: [f32; CHANNELS],
+    hold_until: [i64; CHANNELS],
+    next_bin: i64,
+    bin_frames: i64,
+    decay: f32,
+}
+
+impl PeakMeter {
+    fn new(capacity: u32) -> Self {
+        // Target 5 ms bins. Leave space for a partial bin at the read cursor
+        // even on devices that allocate more than the requested buffer size.
+        let frames = (RATE / 200).max(capacity.div_ceil(METER_BINS as u32 - 1));
+        Self {
+            queued: [[0.; CHANNELS]; METER_BINS],
+            levels: [0.; CHANNELS],
+            hold_until: [0; CHANNELS],
+            next_bin: 0,
+            bin_frames: i64::from(frames),
+            // 48 dB/s at the device sample rate, independent of playback speed.
+            decay: 10_f32.powf(-48. / 20. * frames as f32 / RATE as f32),
+        }
+    }
+
+    fn clear(&mut self, written: i64) {
+        self.queued.fill([0.; CHANNELS]);
+        self.levels = [0.; CHANNELS];
+        self.hold_until = [0; CHANNELS];
+        self.next_bin = written / self.bin_frames;
+    }
+
+    fn record(&mut self, mut written: i64, samples: &[f32], gain: f32) {
+        let (mut frames, remainder) = samples.as_chunks::<CHANNELS>();
+        debug_assert!(remainder.is_empty());
+        while !frames.is_empty() {
+            let bin = written / self.bin_frames;
+            let room = self.bin_frames - written % self.bin_frames;
+            let (block, rest) = frames.split_at(frames.len().min(room as usize));
+            let mut left = 0_f32;
+            let mut right = 0_f32;
+            for [l, r] in block {
+                left = left.max(l.abs());
+                right = right.max(r.abs());
+            }
+            // Gain is constant during a write, so apply it once per channel.
+            let peak = &mut self.queued[bin as usize % METER_BINS];
+            peak[0] = peak[0].max(left * gain).min(1.);
+            peak[1] = peak[1].max(right * gain).min(1.);
+            written += block.len() as i64;
+            frames = rest;
+        }
+    }
+
+    fn advance(&mut self, played: i64) {
+        while self.next_bin < played / self.bin_frames {
+            let peak = std::mem::take(&mut self.queued[self.next_bin as usize % METER_BINS]);
+            self.next_bin += 1;
+            let end = self.next_bin * self.bin_frames;
+            for (ch, sample) in peak.into_iter().enumerate() {
+                let level = &mut self.levels[ch];
+                if sample >= *level {
+                    *level = sample;
+                    self.hold_until[ch] = end + i64::from(RATE / 25); // 40 ms
+                } else if end > self.hold_until[ch] {
+                    *level = sample.max(*level * self.decay);
+                    if *level < 0.001 {
+                        *level = 0.;
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub struct ComApartment;
 
 impl ComApartment {
@@ -37,6 +116,7 @@ pub struct Audio {
     playing: bool,
     exhausted: bool,
     gain: f32,
+    meter: PeakMeter,
 }
 
 impl Audio {
@@ -84,11 +164,17 @@ impl Audio {
             playing: false,
             exhausted: false,
             gain: 1.0,
+            meter: PeakMeter::new(capacity),
         })
     }
 
     pub fn track(&self) -> usize {
         self.stream.track()
+    }
+
+    /// Linear post-gain left and right peaks, synchronized to played audio.
+    pub fn peaks(&self) -> [f32; 2] {
+        self.meter.levels
     }
 
     pub fn set_volume(&mut self, volume: u8, muted: bool) {
@@ -97,6 +183,9 @@ impl Audio {
         } else {
             f32::from(volume.min(100)) / 100.0
         };
+        if self.gain == 0. {
+            self.meter.clear(self.written);
+        }
     }
 
     pub fn stop(&mut self) {
@@ -109,6 +198,7 @@ impl Audio {
         }
         self.pending.clear();
         self.offset = 0;
+        self.meter.clear(0);
     }
 
     pub fn start(&mut self, us: i64) -> Result<(), String> {
@@ -132,6 +222,7 @@ impl Audio {
     pub fn pump(&mut self) -> Result<Option<i64>, String> {
         let queued = unsafe { self.client.GetCurrentPadding() }.map_err(|e| e.to_string())?;
         let played = self.written - i64::from(queued);
+        self.meter.advance(played);
         let mut room = self.capacity.saturating_sub(queued);
         while room > 0 && !self.exhausted {
             if self.offset == self.pending.len() {
@@ -166,16 +257,78 @@ impl Audio {
                     .ReleaseBuffer(count, 0)
                     .map_err(|e| e.to_string())?;
             }
+            let end = self.offset + count as usize * CHANNELS;
+            if self.gain > 0. {
+                self.meter
+                    .record(self.written, &self.pending[self.offset..end], self.gain);
+            }
             room -= count;
-            self.offset += count as usize * CHANNELS;
+            self.offset = end;
             self.written += i64::from(count);
         }
-        Ok((!self.exhausted || self.written > played).then(|| self.stream.media_time_us(played)))
+        if self.exhausted && self.written == played {
+            self.meter.clear(self.written);
+            return Ok(None);
+        }
+        Ok(Some(self.stream.media_time_us(played)))
     }
 }
 
 impl Drop for Audio {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meter_waits_for_playback_and_combines_partial_writes_after_gain() {
+        let mut meter = PeakMeter::new(3840);
+        let bin = meter.bin_frames;
+        meter.record(0, &[-0.8, 0.3, 0.1, -0.2], 0.5);
+        meter.record(bin - 1, &[0.1, -0.7, 1.5, 0.2], 1.);
+        meter.advance(bin - 1);
+        assert_eq!(meter.levels, [0., 0.]);
+        meter.advance(bin);
+        assert_eq!(meter.levels, [0.4, 0.7]);
+        meter.advance(2 * bin);
+        assert_eq!(meter.levels, [1., 0.7]);
+    }
+
+    #[test]
+    fn meter_holds_then_decays_at_device_rate_and_forgets_consumed_bins() {
+        let mut meter = PeakMeter::new(3840);
+        let bin = meter.bin_frames;
+        meter.record(0, &[1., 0.], 1.);
+        meter.advance(bin + 1920);
+        assert_eq!(meter.levels, [1., 0.]);
+        meter.advance(bin + 1920 + 12_000);
+        // 250 ms after the hold, a full-scale impulse has fallen by 12 dB.
+        assert!((meter.levels[0] - 0.2512).abs() < 0.001);
+        meter.advance(2 * i64::from(RATE));
+        assert_eq!(meter.levels, [0., 0.]);
+    }
+
+    #[test]
+    fn mute_and_seek_clear_queued_audio_and_hold_state() {
+        let mut meter = PeakMeter::new(3840);
+        let bin = meter.bin_frames;
+        meter.record(0, &[1., 0.8], 1.);
+        meter.record(bin, &[0.8, 1.], 1.);
+        meter.advance(bin);
+        meter.clear(2 * bin);
+        assert_eq!(meter.levels, [0., 0.]);
+        meter.advance(2 * bin);
+        assert_eq!(meter.levels, [0., 0.]);
+        meter.record(2 * bin, &[0.1, 0.2], 1.);
+        meter.advance(3 * bin);
+        assert_eq!(meter.levels, [0.1, 0.2]);
+        meter.clear(0);
+        meter.record(0, &[0., 0.1], 1.);
+        meter.advance(bin);
+        assert_eq!(meter.levels, [0., 0.1]);
     }
 }
