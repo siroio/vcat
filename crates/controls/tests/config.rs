@@ -1,5 +1,78 @@
 use std::{env, fs, process};
-use vcat_controls::{Cli, Command, Config, parse_cli, parse_command};
+use vcat_controls::{Cli, Command, Config, Repeat, VOLUME_STEP, parse_cli, parse_command};
+
+#[test]
+fn volume_mute_and_repeat_have_matching_config_and_key_commands() {
+    let defaults = Config::default();
+    assert_eq!(
+        (defaults.volume, defaults.muted, defaults.repeat),
+        (100, false, Repeat::Off)
+    );
+    assert_eq!(VOLUME_STEP, 5);
+    assert_eq!(defaults.binding("up"), Some(Command::VolumeUp));
+    assert_eq!(defaults.binding("down"), Some(Command::VolumeDown));
+    assert_eq!(defaults.binding("M"), Some(Command::Mute));
+    let cfg: Config = r#"
+        [audio]
+        volume = 0
+        muted = true
+        [playback]
+        repeat = "one"
+        [keybinds]
+        up = "volume 50"
+        r = "repeat all"
+    "#
+    .parse()
+    .unwrap();
+    assert_eq!((cfg.volume, cfg.muted, cfg.repeat), (0, true, Repeat::One));
+    assert_eq!(cfg.binding("up"), Some(Command::Volume(50)));
+    assert_eq!(cfg.binding("r"), Some(Command::Repeat(Repeat::All)));
+    for text in [
+        "audio.volume=-1",
+        "audio.volume=101",
+        "audio.volume=0.5",
+        "audio.muted=1",
+        "audio.volume='50'",
+        "playback.repeat='yes'",
+        "playback.repeat=false",
+        "keybinds.m='volume 101'",
+    ] {
+        assert!(text.parse::<Config>().is_err(), "{text}");
+    }
+}
+
+#[test]
+fn playback_commands_validate_values_at_the_cli() {
+    for (text, cmd) in [
+        ("volume 0", Command::Volume(0)),
+        ("volume 50", Command::Volume(50)),
+        ("volume 100", Command::Volume(100)),
+        ("volume-up", Command::VolumeUp),
+        ("volume-down", Command::VolumeDown),
+        ("mute", Command::Mute),
+        ("repeat one", Command::Repeat(Repeat::One)),
+        ("repeat all", Command::Repeat(Repeat::All)),
+        ("repeat off", Command::Repeat(Repeat::Off)),
+    ] {
+        assert_eq!(parse_command(text).unwrap(), cmd);
+        let args = std::iter::once("ctl")
+            .chain(text.split_whitespace())
+            .map(Into::into);
+        assert_eq!(parse_cli(args).unwrap(), Cli::Ctl(cmd));
+    }
+    for bad in [
+        "volume",
+        "volume 101",
+        "volume -1",
+        "volume 0.1",
+        "mute on",
+        "volume-up 5",
+        "repeat",
+        "repeat once",
+    ] {
+        assert!(parse_command(bad).is_err(), "{bad}");
+    }
+}
 
 #[test]
 fn plugins_are_opt_in_and_share_the_control_parser() {

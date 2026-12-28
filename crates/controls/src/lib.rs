@@ -4,14 +4,19 @@ mod config;
 mod pipe;
 mod playlist;
 
-pub use command::{Cli, Command, parse_cli, parse_command};
+pub use command::{Cli, Command, Repeat, VOLUME_STEP, parse_cli, parse_command};
 pub use config::Config;
 #[cfg(windows)]
-pub use pipe::{send, serve};
+pub use pipe::{send, serve, try_send};
 pub use playlist::Playlist;
 
 #[cfg(not(windows))]
 pub fn send(_: &Command) -> Result<String, String> {
+    Err("vcat ctl requires Windows".into())
+}
+
+#[cfg(not(windows))]
+pub fn try_send(_: &Command) -> Result<Option<String>, String> {
     Err("vcat ctl requires Windows".into())
 }
 

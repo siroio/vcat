@@ -1,10 +1,56 @@
-use std::{ffi::OsString, path::PathBuf};
+use std::{ffi::OsString, fmt, path::PathBuf, str::FromStr};
+
+/// Change in percentage points for volume-up and volume-down.
+pub const VOLUME_STEP: u8 = 5;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Repeat {
+    #[default]
+    Off,
+    One,
+    All,
+}
+
+impl FromStr for Repeat {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "off" => Ok(Self::Off),
+            "one" => Ok(Self::One),
+            "all" => Ok(Self::All),
+            _ => Err("repeat must be 'off', 'one' or 'all'"),
+        }
+    }
+}
+
+impl fmt::Display for Repeat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Off => "off",
+            Self::One => "one",
+            Self::All => "all",
+        })
+    }
+}
+
+pub(crate) fn volume(value: Option<i64>) -> Result<u8, &'static str> {
+    match value {
+        Some(n @ 0..=100) => Ok(n as u8),
+        _ => Err("volume must be an integer in 0..=100"),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Toggle,
     Pause,
     Play,
+    Volume(u8),
+    VolumeUp,
+    VolumeDown,
+    Mute,
+    Repeat(Repeat),
     Step(i32),
     /// Absolute playback position in microseconds.
     Seek(i64),
@@ -88,6 +134,11 @@ fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
         ("toggle", None) => Toggle,
         ("pause", None) => Pause,
         ("play", None) => Play,
+        ("volume", Some(n)) => Volume(volume(n.parse().ok())?),
+        ("volume-up", None) => VolumeUp,
+        ("volume-down", None) => VolumeDown,
+        ("mute", None) => Mute,
+        ("repeat", Some(mode)) => Repeat(mode.parse()?),
         ("next", None) => Next,
         ("prev", None) => Prev,
         ("status", None) => Status,
@@ -135,6 +186,11 @@ impl Command {
             Toggle => "toggle".into(),
             Pause => "pause".into(),
             Play => "play".into(),
+            Volume(n) => format!("volume {}", volume(Some(i64::from(*n)))?),
+            VolumeUp => "volume-up".into(),
+            VolumeDown => "volume-down".into(),
+            Mute => "mute".into(),
+            Repeat(mode) => format!("repeat {mode}"),
             Next => "next".into(),
             Prev => "prev".into(),
             Status => "status".into(),

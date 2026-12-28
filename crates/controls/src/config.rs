@@ -1,10 +1,17 @@
-use crate::{Command, command::plugin_name, parse_command};
+use crate::{
+    Command, Repeat,
+    command::{plugin_name, volume},
+    parse_command,
+};
 use std::{collections::BTreeMap, env, fs, io, path::PathBuf, str::FromStr};
 
 #[derive(Clone, Debug)]
 pub struct Config {
     pub auto_next: bool,
     pub autoplay: bool,
+    pub volume: u8,
+    pub muted: bool,
+    pub repeat: Repeat,
     pub frame_limit_mib: usize,
     pub step_rate: u32,
     pub backstep_rate: u32,
@@ -20,6 +27,9 @@ impl Default for Config {
         Self {
             autoplay: true,
             auto_next: true,
+            volume: 100,
+            muted: false,
+            repeat: crate::Repeat::Off,
             frame_limit_mib: 128,
             step_rate: 30,
             backstep_rate: 15,
@@ -27,6 +37,9 @@ impl Default for Config {
             plugins: Vec::new(),
             bindings: [
                 ("space", Toggle),
+                ("up", VolumeUp),
+                ("down", VolumeDown),
+                ("m", Mute),
                 (",", Step(-1)),
                 (".", Step(1)),
                 ("left", Step(-1)),
@@ -104,6 +117,21 @@ impl FromStr for Config {
             }
             if let Some(v) = t.get("auto_next") {
                 cfg.auto_next = v.as_bool().ok_or("playback.auto_next must be a boolean")?;
+            }
+            if let Some(v) = t.get("repeat") {
+                cfg.repeat = v
+                    .as_str()
+                    .ok_or("playback.repeat must be a string")?
+                    .parse()
+                    .map_err(|e| format!("playback.{e}"))?;
+            }
+        }
+        if let Some(t) = section("audio")? {
+            if let Some(v) = t.get("volume") {
+                cfg.volume = volume(v.as_integer()).map_err(|e| format!("audio.{e}"))?;
+            }
+            if let Some(v) = t.get("muted") {
+                cfg.muted = v.as_bool().ok_or("audio.muted must be a boolean")?;
             }
         }
         if let Some(v) = section("video")?.and_then(|t| t.get("hwdec")) {
