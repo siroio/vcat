@@ -1,4 +1,7 @@
-use crate::{audio::ComApartment, history::available_history, plugins::Plugins, video::Movie};
+use crate::{
+    audio::ComApartment, history::available_history, plugins::Plugins, subtitles::Subtitles,
+    video::Movie,
+};
 use std::{
     path::PathBuf,
     sync::{
@@ -8,7 +11,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use vcat_controls::{Command, Config, Playlist, VOLUME_STEP};
+use vcat_controls::{Command, Config, Playlist, Positions, Track, VOLUME_STEP};
 use vcat_render::{MemoryBudget, Presenter};
 
 #[derive(Clone, Default, PartialEq)]
@@ -23,6 +26,16 @@ pub struct Snapshot {
     pub count: usize,
     pub hardware: bool,
     pub audio: bool,
+    pub settings: Option<Arc<Config>>,
+    pub saved: bool,
+    pub panel_request: (u64, Option<usize>),
+    pub hdr: &'static str,
+    pub native_hdr_active: bool,
+    pub audio_track: usize,
+    pub audio_labels: Arc<[String]>,
+    pub subtitle: usize,
+    pub sub_labels: Arc<[String]>,
+    pub caption: String,
     pub volume: u8,
     pub muted: bool,
     pub repeat: vcat_controls::Repeat,
@@ -36,7 +49,39 @@ pub struct Snapshot {
 
 impl Snapshot {
     fn get(&self, key: &str) -> Result<String, String> {
+        let cfg = self.settings.as_deref().ok_or("player initializing")?;
+        let labels = |values: &[String]| {
+            values
+                .iter()
+                .enumerate()
+                .map(|(i, s)| format!("{}\t{}", i + 1, s.replace(['\n', '\r', '\t'], " ")))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         Ok(match key {
+            "speed" => format!("{:.2}", f64::from(cfg.speed) / 100.),
+            "audio-track" => self.audio_track.to_string(),
+            "audio-tracks" => labels(&self.audio_labels),
+            "audio-delay" => cfg.audio_delay.to_string(),
+            "subtitle" => self.subtitle.to_string(),
+            "subtitle-tracks" => labels(&self.sub_labels),
+            "subtitle-text" => self.caption.clone(),
+            "subtitle-delay" => cfg.subtitle_delay.to_string(),
+            "subtitle-size" => cfg.subtitle_size.to_string(),
+            "hdr" => self.hdr.to_string(),
+            "tone-mapping" => if cfg.tone_mapping { "auto" } else { "off" }.into(),
+            "native-hdr" => cfg.native_hdr.to_string(),
+            "output" => if self.native_hdr_active {
+                "hdr10"
+            } else {
+                "sdr"
+            }
+            .into(),
+            "hwdec" => if cfg.hwdec { "auto" } else { "no" }.into(),
+            "resume" => cfg.resume.to_string(),
+            "auto-next" => cfg.auto_next.to_string(),
+            "autoplay" => cfg.autoplay.to_string(),
+            "cache-limit" => cfg.frame_limit_mib.to_string(),
             "file" => self.file.clone(),
             "state" => if self.file.is_empty() {
                 "idle"
@@ -89,6 +134,21 @@ impl Snapshot {
             "resolution",
             "decoder",
             "audio",
+            "speed",
+            "audio-track",
+            "audio-delay",
+            "subtitle",
+            "subtitle-delay",
+            "subtitle-size",
+            "hdr",
+            "tone-mapping",
+            "native-hdr",
+            "output",
+            "resume",
+            "auto-next",
+            "autoplay",
+            "cache-limit",
+            "hwdec",
             "volume",
             "muted",
             "repeat",
@@ -140,7 +200,13 @@ impl Handle {
                 movie: None,
                 playlist: None,
                 display,
-                config,
+                config: Arc::new(config),
+                positions: Positions::new(),
+                subtitles: Subtitles::default(),
+                sub_labels: Arc::default(),
+                caption: String::new(),
+                saved: false,
+                panel_request: Default::default(),
                 plugins,
                 gpu: None,
                 view: shared,
@@ -168,6 +234,13 @@ impl Handle {
             view,
             last_step: None,
         }
+    }
+    pub fn request_quit(&self) -> bool {
+        self.tx.send(Action::Command(Command::Quit, None)).is_ok()
+    }
+    pub fn on_close(&self) -> impl Fn() -> bool + use<> {
+        let tx = self.tx.clone();
+        move || tx.send(Action::Command(Command::Quit, None)).is_err()
     }
     pub fn command(&self, cmd: Command) {
         let _ = self.tx.send(Action::Command(cmd, None));
@@ -208,7 +281,13 @@ struct Player {
     display: Presenter,
     plugins: Plugins,
     gpu: Option<MemoryBudget>,
-    config: Config,
+    config: Arc<Config>,
+    positions: Positions,
+    subtitles: Subtitles,
+    sub_labels: Arc<[String]>,
+    caption: String,
+    saved: bool,
+    panel_request: (u64, Option<usize>),
     view: Arc<Mutex<Snapshot>>,
     has_com: bool,
     last_error: String,
@@ -222,6 +301,14 @@ impl Player {
             volume: self.config.volume,
             muted: self.config.muted,
             repeat: self.config.repeat,
+            settings: Some(self.config.clone()),
+            saved: self.saved,
+            panel_request: self.panel_request,
+            subtitle: self.subtitles.index(),
+            sub_labels: self.sub_labels.clone(),
+            caption: self.caption.clone(),
+            hdr: "none",
+            native_hdr_active: self.display.native_hdr_active(),
             ..Default::default()
         };
         if let Some(list) = &self.playlist {
@@ -235,10 +322,17 @@ impl Player {
             snapshot.hardware = movie.decoder.hardware();
             snapshot.size = movie.size;
             snapshot.audio = movie.audio.is_some();
+            snapshot.audio_track = movie.audio.as_ref().map_or(0, |a| a.track());
+            snapshot.audio_labels = movie.audio_tracks.clone();
             snapshot.cache = movie.history.extra_bytes();
             snapshot.hits = movie.cache_hits;
             snapshot.refills = movie.refills;
             if let Some(sample) = movie.current() {
+                snapshot.hdr = match sample.transfer {
+                    16 => "pq",
+                    18 => "hlg",
+                    _ => "sdr",
+                };
                 snapshot.position = sample.us;
                 snapshot.frame = sample.number;
             }
@@ -268,12 +362,83 @@ impl Player {
             self.plugins.notify(name, &self.snapshot());
         }
     }
-    fn on_open(&mut self) {
+    fn checkpoint(&self) {
+        if self.config.resume
+            && let (Some(movie), Some(list)) = (&self.movie, &self.playlist)
+            && let Some(frame) = movie.current()
+        {
+            let pos = if movie.ended { 0 } else { frame.us };
+            if let Err(e) = self.positions.save(list.current(), pos) {
+                eprintln!("Resume: {e}");
+            }
+        }
+    }
+    fn poll_subtitles(&mut self) -> bool {
+        let Some(movie) = &self.movie else {
+            return false;
+        };
+        let time = movie
+            .media_time()
+            .saturating_sub(i64::from(self.config.subtitle_delay) * 1000);
+        let mut changed = self.subtitles.poll(time);
+        if changed || self.sub_labels.len() != self.subtitles.count() {
+            self.sub_labels = self.subtitles.tracks().into();
+        }
+        if let Some(error) = self.subtitles.take_error() {
+            self.last_error = error;
+            changed = true;
+        }
+        if self.subtitles.index() == 0 && self.caption.is_empty() {
+            return changed;
+        }
+        let text = self.subtitles.text_at(time);
+        if text == self.caption {
+            return changed;
+        }
+        text.clone_into(&mut self.caption);
+        true
+    }
+    fn load_current(&mut self, auto: bool) -> Result<(), String> {
+        // Release the previous decoder pool and subtitle workers before opening
+        // the next file, even if the next decoder cannot be initialized.
+        self.movie = None;
+        self.subtitles = Subtitles::default();
+        self.sub_labels = Arc::default();
+        self.caption.clear();
+        let path = self.playlist.as_ref().unwrap().current();
+        self.display.set_tone_mapping(self.config.tone_mapping)?;
+        self.display.set_native_hdr(self.config.native_hdr)?;
+        let movie = self.movie.insert(Movie::open(
+            path,
+            &self.config,
+            &mut self.display,
+            self.has_com,
+        )?);
+        self.subtitles = Subtitles::open(path);
+        if let Err(e) = self
+            .subtitles
+            .select(&self.config.subtitle_track.to_string())
+        {
+            eprintln!("Subtitles: {e}");
+        }
+        if !auto
+            && self.config.resume
+            && let Some(pos) = self.positions.lookup(path)
+            && movie.decoder.duration_us().is_none_or(|d| pos < d)
+            && let Err(e) = movie.seek(pos, &mut self.display)
+        {
+            eprintln!("Resume: {e}");
+            movie.seek(0, &mut self.display)?;
+        }
+        if auto || self.config.autoplay {
+            movie.play();
+        }
         self.refresh_memory();
         self.notify("open");
         if self.movie.as_ref().is_some_and(Movie::playing) {
             self.notify("play");
         }
+        Ok(())
     }
     fn open(&mut self, path: PathBuf) -> Result<(), String> {
         let single = path.is_file();
@@ -282,27 +447,19 @@ impl Player {
         } else {
             Playlist::open(&path)?
         };
-        // Avoid two simultaneous decoder pools on file switches.
+        self.checkpoint();
         // Dropping a scan's private receiver also discards any stale results.
         self.scanning = None;
-        self.movie = None;
         self.playlist = Some(list);
-        let path = self.playlist.as_ref().unwrap().current();
-        self.movie = Some(Movie::open(
-            path,
-            &self.config,
-            &mut self.display,
-            self.has_com,
-        )?);
+        self.load_current(false)?;
         if single {
-            let path = path.to_owned();
+            let path = self.playlist.as_ref().unwrap().current().to_owned();
             let (tx, rx) = mpsc::channel();
             self.scanning = Some(rx);
             thread::spawn(move || {
                 let _ = tx.send(Playlist::open(&path));
             });
         }
-        self.on_open();
         Ok(())
     }
     fn complete_scan(&mut self, wait: bool) {
@@ -330,6 +487,9 @@ impl Player {
     }
     fn change(&mut self, back: bool, auto: bool) -> Result<(), String> {
         self.complete_scan(true);
+        if !auto {
+            self.checkpoint();
+        }
         let list = self.playlist.as_mut().ok_or("no playlist")?;
         let target = if back {
             list.prev_file()
@@ -341,17 +501,13 @@ impl Player {
         } else {
             list.next_file()
         };
-        let Some(path) = target else { return Ok(()) };
-        self.movie = None;
-        let mut movie = Movie::open(path, &self.config, &mut self.display, self.has_com)?;
-        if auto {
-            movie.play();
+        if target.is_some() {
+            self.load_current(auto)?;
         }
-        self.movie = Some(movie);
-        self.on_open();
         Ok(())
     }
     fn end_of_file(&mut self) -> Result<(), String> {
+        self.checkpoint();
         self.notify("eof");
         if self.config.repeat == vcat_controls::Repeat::One {
             self.execute(Command::Play)?;
@@ -361,15 +517,99 @@ impl Player {
         Ok(())
     }
     fn volume(&mut self, volume: u8, muted: bool) {
-        self.config.volume = volume.min(100);
-        self.config.muted = muted;
+        let cfg = Arc::make_mut(&mut self.config);
+        cfg.volume = volume.min(100);
+        cfg.muted = muted;
         if let Some(a) = self.movie.as_mut().and_then(|m| m.audio.as_mut()) {
             a.set_volume(self.config.volume, muted);
         }
     }
+    fn audio_settings(
+        &mut self,
+        speed: u16,
+        track: Track,
+        delay: i32,
+        explicit: bool,
+    ) -> Result<(), String> {
+        let mut cfg = (*self.config).clone();
+        cfg.speed = speed.clamp(25, 400);
+        cfg.audio_track = track;
+        cfg.audio_delay = delay;
+        if let (Some(list), Some(movie)) = (&self.playlist, &mut self.movie) {
+            movie.configure_audio(list.current(), &cfg, self.has_com, explicit)?;
+        }
+        self.config = Arc::new(cfg);
+        Ok(())
+    }
     fn execute(&mut self, cmd: Command) -> Answer {
         use Command::*;
         match cmd {
+            Speed(n) => {
+                self.audio_settings(n, self.config.audio_track, self.config.audio_delay, false)?
+            }
+            SpeedUp => return self.execute(Speed((self.config.speed + 25).min(400))),
+            SpeedDown => return self.execute(Speed(self.config.speed.saturating_sub(25).max(25))),
+            AudioTrack(track) => {
+                self.audio_settings(self.config.speed, track, self.config.audio_delay, true)?
+            }
+            AudioDelay(ms) => {
+                self.audio_settings(self.config.speed, self.config.audio_track, ms, false)?
+            }
+            NextAudio => {
+                let m = self.movie.as_ref().ok_or("open a video first")?;
+                let n = m.audio.as_ref().map_or(0, |a| a.track());
+                return self.execute(AudioTrack(if n < m.audio_tracks.len() {
+                    Track::Number(n + 1)
+                } else {
+                    Track::Off
+                }));
+            }
+            Subtitle(track) => {
+                if self.movie.is_some() {
+                    self.subtitles.select(&track.to_string())?;
+                }
+                Arc::make_mut(&mut self.config).subtitle_track = track;
+            }
+            NextSubtitle => {
+                let n = self.subtitles.index();
+                return self.execute(Subtitle(if n < self.subtitles.count() {
+                    Track::Number(n + 1)
+                } else {
+                    Track::Off
+                }));
+            }
+            SubtitleAdd(path) => {
+                if self.movie.is_none() {
+                    return Err("open a video first".into());
+                }
+                self.subtitles.add(&path)?;
+                self.sub_labels = self.subtitles.tracks().into();
+            }
+            SubtitleDelay(ms) => Arc::make_mut(&mut self.config).subtitle_delay = ms,
+            SubtitleSize(size) => Arc::make_mut(&mut self.config).subtitle_size = size,
+            ToneMapping(auto) => {
+                self.display.set_tone_mapping(auto)?;
+                Arc::make_mut(&mut self.config).tone_mapping = auto;
+            }
+            NativeHdr(enabled) => {
+                self.display.set_native_hdr(enabled)?;
+                Arc::make_mut(&mut self.config).native_hdr = enabled;
+            }
+            Resume(value) => Arc::make_mut(&mut self.config).resume = value,
+            AutoNext(value) => Arc::make_mut(&mut self.config).auto_next = value,
+            Autoplay(value) => Arc::make_mut(&mut self.config).autoplay = value,
+            Hwdec(value) => Arc::make_mut(&mut self.config).hwdec = value,
+            CacheLimit(mib) => {
+                Arc::make_mut(&mut self.config).frame_limit_mib = mib;
+                self.refresh_memory();
+            }
+            SaveSettings => {
+                self.config.save()?;
+                self.saved = true;
+            }
+            Settings(tab) => {
+                self.panel_request = (self.panel_request.0.wrapping_add(1), tab);
+            }
             Open(path) => self.open(path)?,
             Next => self.change(false, false)?,
             Prev => self.change(true, false)?,
@@ -377,7 +617,7 @@ impl Player {
             VolumeUp => self.volume(self.config.volume.saturating_add(VOLUME_STEP), false),
             VolumeDown => self.volume(self.config.volume.saturating_sub(VOLUME_STEP), false),
             Mute => self.volume(self.config.volume, !self.config.muted),
-            Repeat(mode) => self.config.repeat = mode,
+            Repeat(mode) => Arc::make_mut(&mut self.config).repeat = mode,
             Plugin(name) => {
                 if let Some(builtin) = self.plugins.run(&name, &self.snapshot())? {
                     return self.execute(builtin);
@@ -385,7 +625,7 @@ impl Player {
             }
             Get(key) => return self.snapshot().get(&key),
             Status => return Ok(self.snapshot().status()),
-            Quit => (),
+            Quit => self.checkpoint(),
             other => {
                 let movie = self.movie.as_mut().ok_or("open a file first")?;
                 let was_playing = movie.playing();
@@ -404,6 +644,9 @@ impl Player {
                     _ => unreachable!(),
                 }
                 let playing = movie.playing();
+                if was_playing && !playing {
+                    self.checkpoint();
+                }
                 if playing != was_playing {
                     self.notify(if playing { "play" } else { "pause" });
                 }
@@ -418,12 +661,16 @@ impl Player {
     }
     fn dispatch(&mut self, cmd: Command, reply: Option<Sender<Answer>>) {
         let query = matches!(cmd, Command::Status | Command::Get(_));
+        if !query {
+            self.saved = false;
+        }
         let result = self.execute(cmd);
         if !query {
             self.last_error = result.as_ref().err().cloned().unwrap_or_default();
             if let Err(err) = &result {
                 eprintln!("{err}");
             }
+            self.poll_subtitles();
             self.update();
         }
         if let Some(tx) = reply {
@@ -436,9 +683,15 @@ impl Player {
         loop {
             self.display.pump();
             self.complete_scan(false);
+            if self.poll_subtitles() {
+                self.update();
+            }
             if self.movie.is_some() && checked.elapsed() >= Duration::from_millis(500) {
                 self.refresh_memory();
                 checked = Instant::now();
+                if self.movie.as_ref().is_some_and(|m| !m.playing()) {
+                    self.update();
+                }
             }
             let mut delay = Duration::from_millis(24);
             if let Some(movie) = self.movie.as_mut().filter(|m| m.playing()) {
@@ -482,7 +735,10 @@ impl Player {
                         break;
                     }
                 }
-                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.checkpoint();
+                    break;
+                }
                 Err(RecvTimeoutError::Timeout) => (),
             }
         }

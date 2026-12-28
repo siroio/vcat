@@ -58,6 +58,7 @@ vcat.exe ctl get subtitle-text
 | `auto-next on` / `auto-next off` | 動画の末尾で次のファイルに自動で移るかを指定 |
 | `resume on` / `resume off` | 再生位置を記録し、手動で開き直したときに続きから再生するかを指定 |
 | `save-settings` | 現在の再生・音声・字幕・映像・キャッシュ設定を TOML に保存 |
+| `settings playback` / `settings video` / `settings audio` / `settings subtitle` | 設定パネルの該当タブを開く。引数の省略で再生タブ、`settings off` で閉じる |
 
 `resume` は既定でオン。一時停止、ファイル切り替え、終了時などに再生位置を自動で記録し、最後まで再生した動画の位置は消去する。設定の変更を次回の起動にも反映するには `save-settings` を実行する。
 
@@ -77,6 +78,7 @@ vcat.exe ctl save-settings
 | --- | --- |
 | `hwdec auto` / `hwdec no` | 次に動画を開くときから反映。`auto` は D3D11VA を試して利用できなければ CPU に切り替える。`no` は最初から CPU を使う |
 | `tone-mapping auto` / `tone-mapping off` | PQ・HLG の HDR 映像を SDR 向けにトーンマッピングするかを指定 |
+| `native-hdr on` / `native-hdr off` | 対応ディスプレイで10ビット PQ・BT.2020 映像の HDR10 出力を試す。既定はオフ |
 | `cache-limit 64` | 現在のコマを除くフレームキャッシュの上限を MiB 単位で変更。既定は128、0で追加キャッシュを無効化。GPU メモリの余裕に応じて実際の上限は下がる |
 
 ```powershell
@@ -107,6 +109,7 @@ vcat.exe ctl get gpu-bytes
 | `subtitle-size` / `subtitle-text` | 字幕サイズ（px）、現在の字幕本文（改行を含む） |
 | `hwdec` / `decoder` | 設定（`auto` / `no`）、使用中のデコーダー（`d3d11va` / `cpu`） |
 | `hdr` / `tone-mapping` | 入力映像の種別（`pq` / `hlg` / `sdr`、表示前は `none`）、変換設定（`auto` / `off`） |
+| `native-hdr` / `output` | HDR10 出力の設定値（真偽値）と実際の出力形式（`hdr10` / `sdr`） |
 | `cache-limit` / `cache-bytes` | フレームキャッシュの設定上限（MiB）、使用量（バイト） |
 | `cache-hits` / `refills` | キャッシュのヒット回数、再読み込み回数 |
 | `gpu-bytes` / `gpu-budget` | GPU メモリの使用量と予算（バイト） |

@@ -4,6 +4,61 @@ use std::{ffi::OsString, fmt, path::PathBuf, str::FromStr};
 pub const VOLUME_STEP: u8 = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Track {
+    #[default]
+    Auto,
+    Off,
+    Number(usize),
+}
+
+impl fmt::Display for Track {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Off => f.write_str("off"),
+            Self::Number(n) => write!(f, "{n}"),
+        }
+    }
+}
+impl FromStr for Track {
+    type Err = &'static str;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "off" => Ok(Self::Off),
+            _ => s
+                .parse()
+                .ok()
+                .filter(|n| *n > 0)
+                .map(Self::Number)
+                .ok_or("expected auto, off or a positive track number"),
+        }
+    }
+}
+
+pub(crate) fn speed(value: f64) -> Result<u16, &'static str> {
+    let percent = value * 100.;
+    if !(0.25..=4.).contains(&value) || (percent - percent.round()).abs() > 1e-6 {
+        return Err("speed must be 0.25..4.00 with at most two decimals");
+    }
+    Ok(percent.round() as u16)
+}
+
+pub(crate) fn delay(ms: Option<i64>) -> Result<i32, &'static str> {
+    ms.filter(|n| (-600_000..=600_000).contains(n))
+        .map(|n| n as i32)
+        .ok_or("delay must be -600000..600000 milliseconds")
+}
+
+fn toggle(s: &str) -> Result<bool, &'static str> {
+    match s {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("expected on or off"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Repeat {
     #[default]
     Off,
@@ -43,6 +98,26 @@ pub(crate) fn volume(value: Option<i64>) -> Result<u8, &'static str> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
+    Speed(u16),
+    SpeedUp,
+    SpeedDown,
+    AudioTrack(Track),
+    NextAudio,
+    AudioDelay(i32),
+    Subtitle(Track),
+    NextSubtitle,
+    SubtitleAdd(PathBuf),
+    SubtitleDelay(i32),
+    SubtitleSize(u8),
+    ToneMapping(bool),
+    NativeHdr(bool),
+    Autoplay(bool),
+    AutoNext(bool),
+    Resume(bool),
+    Hwdec(bool),
+    CacheLimit(usize),
+    SaveSettings,
+    Settings(Option<usize>),
     Toggle,
     Pause,
     Play,
@@ -80,8 +155,13 @@ pub fn parse_cli(mut args: impl Iterator<Item = OsString>) -> Result<Cli, String
         Some("ctl") => {
             let name = args.next().ok_or("expected a command after ctl")?;
             let arg = args.next();
-            Cli::Ctl(if name == "open" {
-                Command::Open(path_arg(arg)?)
+            Cli::Ctl(if name == "open" || name == "subtitle-add" {
+                let path = path_arg(arg)?;
+                if name == "open" {
+                    Command::Open(path)
+                } else {
+                    Command::SubtitleAdd(path)
+                }
             } else {
                 let arg = arg
                     .as_deref()
@@ -131,6 +211,42 @@ pub(crate) fn plugin_name(name: &str) -> Result<&str, &'static str> {
 fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
     use Command::*;
     Ok(match (name, arg) {
+        ("speed", Some(n)) => Speed(speed(n.parse().map_err(|_| "expected speed multiplier")?)?),
+        ("speed-up", None) => SpeedUp,
+        ("speed-down", None) => SpeedDown,
+        ("audio-track", Some(n)) => AudioTrack(n.parse()?),
+        ("audio-next", None) => NextAudio,
+        ("audio-delay", Some(n)) => AudioDelay(delay(n.parse().ok())?),
+        ("subtitle", Some(n)) => Subtitle(n.parse()?),
+        ("subtitle-next", None) => NextSubtitle,
+        ("subtitle-add", Some(path)) if !path.is_empty() => SubtitleAdd(path.into()),
+        ("subtitle-delay", Some(n)) => SubtitleDelay(delay(n.parse().ok())?),
+        ("subtitle-size", Some(n)) => SubtitleSize(
+            n.parse()
+                .ok()
+                .filter(|x| (12..=64).contains(x))
+                .ok_or("subtitle-size must be 12..64")?,
+        ),
+        ("tone-mapping", Some("auto")) => ToneMapping(true),
+        ("native-hdr", Some(s)) => NativeHdr(toggle(s)?),
+        ("tone-mapping", Some("off")) => ToneMapping(false),
+        ("hwdec", Some("auto")) => Hwdec(true),
+        ("hwdec", Some("no")) => Hwdec(false),
+        ("autoplay", Some(n)) => Autoplay(toggle(n)?),
+        ("auto-next", Some(n)) => AutoNext(toggle(n)?),
+        ("resume", Some(n)) => Resume(toggle(n)?),
+        ("cache-limit", Some(n)) => CacheLimit(
+            n.parse()
+                .ok()
+                .filter(|n| *n <= usize::MAX / 1048576)
+                .ok_or("expected a valid MiB limit")?,
+        ),
+        ("save-settings", None) => SaveSettings,
+        ("settings", None | Some("playback")) => Settings(Some(0)),
+        ("settings", Some("video")) => Settings(Some(1)),
+        ("settings", Some("audio")) => Settings(Some(2)),
+        ("settings", Some("subtitle")) => Settings(Some(3)),
+        ("settings", Some("off")) => Settings(None),
         ("toggle", None) => Toggle,
         ("pause", None) => Pause,
         ("play", None) => Play,
@@ -183,6 +299,31 @@ impl Command {
     pub(crate) fn request(&self) -> Result<String, String> {
         use Command::*;
         Ok(match self {
+            Speed(n) => format!("speed {}.{:02}", n / 100, n % 100),
+            SpeedUp => "speed-up".into(),
+            SpeedDown => "speed-down".into(),
+            AudioTrack(t) => format!("audio-track {t}"),
+            NextAudio => "audio-next".into(),
+            AudioDelay(n) => format!("audio-delay {n}"),
+            Subtitle(t) => format!("subtitle {t}"),
+            NextSubtitle => "subtitle-next".into(),
+            SubtitleDelay(n) => format!("subtitle-delay {n}"),
+            SubtitleSize(n) => format!("subtitle-size {n}"),
+            ToneMapping(auto) => format!("tone-mapping {}", if *auto { "auto" } else { "off" }),
+            NativeHdr(v) => format!("native-hdr {}", if *v { "on" } else { "off" }),
+            Hwdec(auto) => format!("hwdec {}", if *auto { "auto" } else { "no" }),
+            Autoplay(v) => format!("autoplay {}", if *v { "on" } else { "off" }),
+            AutoNext(v) => format!("auto-next {}", if *v { "on" } else { "off" }),
+            Resume(v) => format!("resume {}", if *v { "on" } else { "off" }),
+            CacheLimit(n) => format!("cache-limit {n}"),
+            SaveSettings => "save-settings".into(),
+            Settings(None) => "settings off".into(),
+            Settings(Some(i)) => format!(
+                "settings {}",
+                ["playback", "video", "audio", "subtitle"]
+                    .get(*i)
+                    .ok_or("unknown settings tab")?
+            ),
             Toggle => "toggle".into(),
             Pause => "pause".into(),
             Play => "play".into(),
@@ -200,10 +341,15 @@ impl Command {
             Seek(_) => return Err("negative seek".into()),
             Get(key) => format!("get {key}"),
             Plugin(name) => format!("plugin {}", plugin_name(name)?),
-            Open(path) => {
+            Open(path) | SubtitleAdd(path) => {
                 // The caller and the player need not have the same working directory.
                 let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-                format!("open {}", path.to_str().ok_or("invalid Unicode path")?)
+                let verb = if matches!(self, Self::Open(_)) {
+                    "open"
+                } else {
+                    "subtitle-add"
+                };
+                format!("{verb} {}", path.to_str().ok_or("invalid Unicode path")?)
             }
         })
     }
@@ -257,6 +403,64 @@ mod tests {
             &["ctl", "seek", "99999999999999999"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn media_commands_round_trip_over_the_pipe() {
+        for input in [
+            "speed 0.25",
+            "speed 1.33",
+            "speed 4",
+            "speed-up",
+            "speed-down",
+            "audio-track auto",
+            "audio-track 2",
+            "audio-delay -300",
+            "audio-next",
+            "subtitle off",
+            "subtitle-next",
+            "subtitle 3",
+            "subtitle-size 40",
+            "subtitle-delay 200",
+            "subtitle-add C:\\字幕 1\\日本語.ass",
+            "resume off",
+            "autoplay off",
+            "auto-next on",
+            "hwdec no",
+            "cache-limit 0",
+            "tone-mapping auto",
+            "native-hdr on",
+            "save-settings",
+            "settings",
+            "settings off",
+            "settings video",
+            "settings audio",
+            "settings subtitle",
+        ] {
+            let cmd = parse_command(input).unwrap();
+            assert_eq!(
+                parse_command(&cmd.request().unwrap()).unwrap(),
+                cmd,
+                "{input}"
+            );
+        }
+        for input in [
+            "speed 0",
+            "speed 4.1",
+            "speed NaN",
+            "speed 1.012",
+            "subtitle 0",
+            "audio-track -1",
+            "subtitle-size 65",
+            "audio-delay 600001",
+            "resume false",
+            "native-hdr auto",
+            "settings exit",
+            "cache-limit -1",
+        ] {
+            assert!(parse_command(input).is_err(), "{input}");
         }
     }
 }

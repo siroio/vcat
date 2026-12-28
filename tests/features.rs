@@ -132,6 +132,11 @@ impl Drop for Session {
 fn audio_controls_and_resume_survive_restart() {
     let mut app = Session::new();
     app.launch();
+    for page in ["playback", "video", "audio", "subtitle", "off"] {
+        app.ctl(&["settings", page]);
+        sleep(Duration::from_millis(100));
+        app.expect("state", "paused");
+    }
     let tracks = app.ctl(&["get", "audio-tracks"]);
     let lines: Vec<_> = tracks.lines().collect();
     assert_eq!(lines.len(), 2, "{tracks}");

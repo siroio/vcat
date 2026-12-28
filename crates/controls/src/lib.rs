@@ -3,8 +3,10 @@ mod config;
 #[cfg(windows)]
 mod pipe;
 mod playlist;
+mod storage;
+pub use storage::Positions;
 
-pub use command::{Cli, Command, Repeat, VOLUME_STEP, parse_cli, parse_command};
+pub use command::{Cli, Command, Repeat, Track, VOLUME_STEP, parse_cli, parse_command};
 pub use config::Config;
 #[cfg(windows)]
 pub use pipe::{send, serve, try_send};

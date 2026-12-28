@@ -46,6 +46,13 @@ impl Callback {
         t.set("playing", state.playing)?;
         t.set("index", state.index)?;
         t.set("count", state.count)?;
+        if let Some(cfg) = state.settings.as_ref() {
+            t.set("speed", f64::from(cfg.speed) / 100.)?;
+            t.set("audio_track", state.audio_track)?;
+            t.set("subtitle", state.subtitle)?;
+            t.set("subtitle_text", state.caption.as_str())?;
+            t.set("hdr", state.hdr)?;
+        }
         limit(&self.lua)?;
         self.function.call(t)
     }

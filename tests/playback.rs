@@ -68,6 +68,7 @@ impl Drop for Player {
             "sparse.mkv",
             "duplicate.mkv",
             "config.toml",
+            "config.positions.toml",
             "plugins/review.lua",
         ] {
             let _ = fs::remove_file(self.dir.join(path));

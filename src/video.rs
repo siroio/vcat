@@ -1,8 +1,9 @@
 use std::{
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
-use vcat_controls::Config;
+use vcat_controls::{Config, Track};
 use vcat_decode::{Decoder, Frame};
 use vcat_render::{Picture, Presenter};
 
@@ -13,6 +14,7 @@ pub struct Sample {
     pub us: i64,
     pub duration: i64,
     pub number: Option<u64>,
+    pub transfer: i32,
     repeat: usize,
 }
 
@@ -22,6 +24,9 @@ pub struct Movie {
     pending: Option<Frame>,
     pub size: (u32, u32),
     pub audio: Option<Audio>,
+    pub audio_tracks: Arc<[String]>,
+    speed: f64,
+    audio_offset: i64,
     clock: Option<(Instant, i64)>,
     // Exact timestamps of the known prefix. No fps-based frame estimates.
     prefix: Vec<i64>,
@@ -52,7 +57,11 @@ impl Movie {
         } else {
             open(std::ptr::null_mut())?
         };
+        let audio_tracks = decoder.audio_tracks().into();
         let mut movie = Self {
+            audio_tracks,
+            speed: f64::from(config.speed) / 100.,
+            audio_offset: i64::from(config.audio_delay) * 1000,
             decoder,
             history: History::new(config.frame_limit_mib.saturating_mul(1024 * 1024)),
             pending: None,
@@ -67,18 +76,55 @@ impl Movie {
         };
         movie.append(first, display)?;
         movie.show(display)?;
-        if audio_enabled && movie.decoder.has_audio() {
-            movie.audio = Audio::open(path)
-                .map_err(|e| eprintln!("No audio: {e}"))
-                .ok();
-            if let Some(audio) = &mut movie.audio {
-                audio.set_volume(config.volume, config.muted);
-            }
-        }
-        if config.autoplay {
-            movie.play();
+        if let Err(err) = movie.configure_audio(path, config, audio_enabled, false) {
+            eprintln!("Audio unavailable: {err}");
         }
         Ok(movie)
+    }
+
+    /// Open the replacement before stopping a working track. A saved track
+    /// number that does not exist in the next file falls back to its default.
+    pub fn configure_audio(
+        &mut self,
+        path: &Path,
+        config: &Config,
+        enabled: bool,
+        explicit_track: bool,
+    ) -> Result<(), String> {
+        let track = match config.audio_track {
+            Track::Number(n) if n <= self.audio_tracks.len() => Some(n),
+            Track::Number(_) if explicit_track => return Err("audio track out of range".into()),
+            _ => None,
+        };
+        let speed = f64::from(config.speed) / 100.;
+        let mut audio =
+            if enabled && !self.audio_tracks.is_empty() && config.audio_track != Track::Off {
+                match Audio::open(path, track, speed) {
+                    Ok(mut a) => {
+                        a.set_volume(config.volume, config.muted);
+                        Some(a)
+                    }
+                    Err(e) if explicit_track || self.audio.is_some() => return Err(e),
+                    Err(e) => {
+                        eprintln!("Audio unavailable: {e}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+        let offset = i64::from(config.audio_delay) * 1000;
+        if self.playing() {
+            let pos = self.current().map_or(0, |sample| sample.us);
+            if let Some(output) = &mut audio {
+                output.start(pos.saturating_sub(offset))?;
+            }
+            self.clock = Some((Instant::now(), pos));
+        }
+        self.audio = audio;
+        self.speed = speed;
+        self.audio_offset = offset;
+        Ok(())
     }
 
     fn number(&mut self, us: i64) -> Option<u64> {
@@ -115,6 +161,8 @@ impl Movie {
             // SAFETY: This frame holds the decoder slice until the copy is submitted
             // to the same D3D11 device. The history owns only the independent copy.
             unsafe { display.upload_d3d11(texture, index, frame.width, frame.height)? }
+        } else if let Some(bytes) = frame.rgb10() {
+            display.upload_rgb10(bytes, frame.width, frame.height)?
         } else {
             display.upload_bgra(
                 frame.bgra().ok_or("No decoded pixels")?,
@@ -128,11 +176,13 @@ impl Movie {
             frame.sar_num,
             frame.sar_den,
         );
+        image.set_hdr_info(frame.color_trc, frame.color_primaries, frame.peak_nits);
         self.size = (frame.width, frame.height);
         let bytes = image.bytes();
         let us = frame.pts_us;
         self.history.append(
             Sample {
+                transfer: frame.color_trc,
                 image,
                 us,
                 duration: frame.duration_us,
@@ -156,6 +206,14 @@ impl Movie {
     pub fn playing(&self) -> bool {
         self.clock.is_some()
     }
+    pub fn media_time(&self) -> i64 {
+        match self.clock {
+            Some((at, us)) => {
+                us.saturating_add((at.elapsed().as_secs_f64() * 1e6 * self.speed) as i64)
+            }
+            None => self.current().map_or(0, |s| s.us),
+        }
+    }
     pub fn pause(&mut self) {
         self.clock = None;
         if let Some(a) = &mut self.audio {
@@ -171,7 +229,7 @@ impl Movie {
         };
         let pos = sample.us;
         if let Some(a) = &mut self.audio
-            && let Err(err) = a.start(pos)
+            && let Err(err) = a.start(pos.saturating_sub(self.audio_offset))
         {
             eprintln!("Audio unavailable: {err}");
             self.audio = None;
@@ -184,6 +242,7 @@ impl Movie {
         if let Some(a) = &mut self.audio {
             match a.pump() {
                 Ok(Some(pos)) => {
+                    let pos = pos.saturating_add(self.audio_offset);
                     self.clock = Some((Instant::now(), pos));
                     return pos;
                 }
@@ -194,7 +253,7 @@ impl Movie {
                 }
             }
         }
-        us + at.elapsed().as_micros() as i64
+        us.saturating_add((at.elapsed().as_secs_f64() * 1e6 * self.speed) as i64)
     }
 
     /// Refill from a random access point, decoding in presentation order.
@@ -336,7 +395,9 @@ impl Movie {
             return Ok(None);
         };
         if next > now {
-            return Ok(Some(Duration::from_micros((next - now) as u64)));
+            return Ok(Some(Duration::from_micros(
+                (next.saturating_sub(now) as f64 / self.speed).ceil() as u64,
+            )));
         }
         if !self.history.advance(false) {
             let frame = self.pending.take().expect("queued frame");

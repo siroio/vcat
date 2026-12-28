@@ -97,6 +97,8 @@ struct Window {
     end: i64,
     cues: Vec<Cue>,
     latest_end: Vec<i64>,
+    valid: std::ops::Range<i64>,
+    text: String,
 }
 
 impl Window {
@@ -116,16 +118,27 @@ impl Window {
             end,
             cues,
             latest_end,
+            ..Self::default()
         }
     }
 
-    fn text_at(&self, us: i64) -> String {
+    fn text_at(&mut self, us: i64) -> &str {
+        // Polling at audio-clock frequency and pausing mid-cue should not
+        // rebuild the same text. A backward seek invalidates the interval.
+        if self.valid.contains(&us) {
+            return &self.text;
+        }
         let first = self.latest_end.partition_point(|&end| end <= us);
         let past = self.cues.partition_point(|c| c.start_us <= us);
+        let mut next = self.cues.get(past).map_or(i64::MAX, |c| c.start_us);
         let mut lines = Vec::new();
         let mut bytes = 0;
         for c in &self.cues[first..past] {
-            if c.end_us <= us || lines.contains(&c.text.as_str()) {
+            if c.end_us <= us {
+                continue;
+            }
+            next = next.min(c.end_us);
+            if lines.contains(&c.text.as_str()) {
                 continue;
             }
             bytes += c.text.len();
@@ -134,7 +147,9 @@ impl Window {
             }
             lines.push(c.text.as_str());
         }
-        lines.join("\n")
+        self.valid = us..next;
+        self.text = lines.join("\n");
+        &self.text
     }
 }
 
@@ -283,7 +298,7 @@ impl Subtitles {
     pub fn take_error(&mut self) -> Option<String> {
         self.error.take()
     }
-    pub fn text_at(&self, position_us: i64) -> String {
+    pub fn text_at(&mut self, position_us: i64) -> &str {
         self.window.text_at(position_us)
     }
 

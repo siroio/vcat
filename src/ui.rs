@@ -1,3 +1,4 @@
+mod settings;
 use crate::player::{Handle, Snapshot};
 use gpui::{
     App, Bounds, Context, ExternalPaths, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -24,6 +25,8 @@ struct View {
     last_step: Option<Instant>,
     scrub: Option<i64>,
     title: String,
+    panel: bool,
+    page: usize,
 }
 
 fn clock(us: i64) -> String {
@@ -35,7 +38,7 @@ fn clock(us: i64) -> String {
     }
 }
 
-fn pick(cx: &mut Context<View>, folder: bool) {
+fn pick(cx: &mut Context<View>, folder: bool, subtitle: bool) {
     let prompt = cx.prompt_for_paths(PathPromptOptions {
         files: !folder,
         directories: folder,
@@ -46,7 +49,13 @@ fn pick(cx: &mut Context<View>, folder: bool) {
         if let Ok(Ok(Some(paths))) = prompt.await
             && let Some(path) = paths.into_iter().next()
         {
-            let _ = this.update(cx, |view, _| view.player.command(Command::Open(path)));
+            let _ = this.update(cx, |view, _| {
+                view.player.command(if subtitle {
+                    Command::SubtitleAdd(path)
+                } else {
+                    Command::Open(path)
+                })
+            });
         }
     })
     .detach();
@@ -66,6 +75,8 @@ impl View {
             unreachable!("Windows renderer")
         };
         let player = Handle::start(raw.hwnd.get(), config.clone(), initial);
+        let close = player.on_close();
+        window.on_window_should_close(cx, move |_, _| close());
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         cx.spawn(async move |this, cx| {
@@ -81,6 +92,12 @@ impl View {
                             return;
                         }
                         if state != view.state {
+                            if state.panel_request != view.state.panel_request {
+                                view.panel = state.panel_request.1.is_some();
+                                if let Some(tab) = state.panel_request.1 {
+                                    view.page = tab;
+                                }
+                            }
                             if state.file != view.state.file {
                                 view.scrub = None;
                             }
@@ -104,13 +121,25 @@ impl View {
             last_step: None,
             scrub: None,
             title: String::new(),
+            panel: false,
+            page: 0,
         }
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke.key;
+        if key == "f2"
+            || (matches!(key.as_str(), "," | "comma") && event.keystroke.modifiers.control)
+            || (self.panel && matches!(key.as_str(), "esc" | "escape"))
+        {
+            if !event.is_held {
+                self.panel = !self.panel;
+                cx.notify();
+            }
+            return;
+        }
         if key == "o" && event.keystroke.modifiers.control && !event.is_held {
-            pick(cx, event.keystroke.modifiers.shift);
+            pick(cx, event.keystroke.modifiers.shift, false);
             return;
         }
         if key == "f" && !event.is_held {
@@ -140,7 +169,9 @@ impl View {
             return;
         }
         if command == Command::Quit {
-            cx.quit();
+            if !self.player.request_quit() {
+                cx.quit();
+            }
         } else {
             self.player.command(command);
         }
@@ -181,13 +212,30 @@ impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let size = window.viewport_size();
         let w = f32::from(size.width);
-        let h = (f32::from(size.height) - BAR).max(0.);
+        let content_h = (f32::from(size.height) - BAR).max(0.);
         let scale = window.scale_factor();
         let state = &self.state;
-        let rect = if state.size.0 == 0 {
+        let cfg = state.settings.as_deref().unwrap_or(&self.config);
+        let side = if self.panel {
+            if w >= 720. { 326. } else { w }
+        } else {
+            0.
+        };
+        let movie_w = w - side;
+        let font = f32::from(cfg.subtitle_size)
+            .min(movie_w / 12.)
+            .min(content_h / 6.)
+            .max(12.);
+        let sub_h = if state.subtitle > 0 && movie_w > 0. {
+            font * 2.6 + 12.
+        } else {
+            0.
+        };
+        let h = (content_h - sub_h).max(0.);
+        let rect = if state.size.0 == 0 || movie_w == 0. {
             (0, 0)
         } else {
-            ((w * scale).round() as u32, (h * scale).round() as u32)
+            ((movie_w * scale).round() as u32, (h * scale).round() as u32)
         };
         if self.rect != rect {
             self.player.resize(rect.0, rect.1);
@@ -224,6 +272,9 @@ impl Render for View {
                 state.count
             )
         };
+        if state.hdr == "pq" || state.hdr == "hlg" {
+            info = format!("HDR {}   {}", state.hdr.to_uppercase(), info);
+        }
         if !state.error.is_empty() {
             info = state.error.clone();
         }
@@ -250,7 +301,7 @@ impl Render for View {
                 .bg(rgb(0x222936))
                 .hover(|s| s.bg(rgb(0x343f4d)))
                 .text_color(rgb(0xdde5f1))
-                .on_click(cx.listener(move |_, _, _, cx| pick(cx, folder)))
+                .on_click(cx.listener(move |_, _, _, cx| pick(cx, folder, false)))
                 .child(label)
         };
         let file_button = open("file", "開く", false);
@@ -258,7 +309,11 @@ impl Render for View {
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .on_scroll(cx.listener(|view, event: &ScrollEvent, _, _| {
+            .on_scroll(cx.listener(move |view, event: &ScrollEvent, _, _| {
+                if f32::from(event.position.x) >= movie_w && f32::from(event.position.y) < content_h
+                {
+                    return;
+                }
                 let dy = event.delta.pixel_delta(px(1.)).y;
                 if dy != px(0.) {
                     view.player.command(if dy > px(0.) {
@@ -298,7 +353,16 @@ impl Render for View {
             )
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, _| {
                 if let Some(p) = paths.0.first() {
-                    v.player.command(Command::Open(p.clone()))
+                    let subtitle = p.extension().is_some_and(|ext| {
+                        ["srt", "vtt", "webvtt", "ass", "ssa"]
+                            .iter()
+                            .any(|x| ext.eq_ignore_ascii_case(x))
+                    });
+                    v.player.command(if subtitle {
+                        Command::SubtitleAdd(p.clone())
+                    } else {
+                        Command::Open(p.clone())
+                    })
                 }
             }))
             .flex()
@@ -311,38 +375,89 @@ impl Render for View {
             .child(
                 div()
                     .w_full()
-                    .h(px(h))
+                    .h(px(content_h))
                     .flex_none()
                     .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(14.))
-                    .overflow_hidden()
-                    .bg(rgb(0x090b10))
-                    .when(state.size.0 != 0, |s| {
-                        s.on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|view, _, _, _| view.player.command(Command::Toggle)),
-                        )
-                    })
-                    .when(state.size.0 == 0, |s| {
-                        s.child(
-                            div()
-                                .text_size(px(36.))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(rgb(ACCENT))
-                                .child("vcat"),
-                        )
-                        .child(
-                            div()
-                                .text_color(rgb(MUTED))
-                                .child("動画またはフォルダをドロップ"),
-                        )
-                        .when(!state.error.is_empty(), |s| {
-                            s.child(div().text_color(rgb(0xff9e93)).child(state.error.clone()))
-                        })
-                    }),
+                    .child(
+                        div()
+                            .w(px(movie_w))
+                            .h_full()
+                            .flex_none()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(h))
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(14.))
+                                    .overflow_hidden()
+                                    .bg(rgb(0x090b10))
+                                    .when(state.size.0 != 0, |s| {
+                                        s.on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|view, _, _, _| {
+                                                view.player.command(Command::Toggle)
+                                            }),
+                                        )
+                                    })
+                                    .when(state.size.0 == 0, |s| {
+                                        s.child(
+                                            div()
+                                                .text_size(px(36.))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(ACCENT))
+                                                .child("vcat"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(rgb(MUTED))
+                                                .child("動画またはフォルダをドロップ"),
+                                        )
+                                        .when(
+                                            !state.error.is_empty(),
+                                            |s| {
+                                                s.child(
+                                                    div()
+                                                        .text_color(rgb(0xff9e93))
+                                                        .child(state.error.clone()),
+                                                )
+                                            },
+                                        )
+                                    }),
+                            )
+                            .when(sub_h > 0., |s| {
+                                s.child(
+                                    div()
+                                        .w_full()
+                                        .h(px(sub_h))
+                                        .flex_none()
+                                        .bg(rgb(0x07090d))
+                                        .px(px(10.))
+                                        .flex()
+                                        .justify_center()
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .max_w_full()
+                                                .text_center()
+                                                .text_size(px(font))
+                                                .line_height(px(font * 1.3))
+                                                .font_family("Yu Gothic UI")
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xffffff))
+                                                .child(state.caption.clone()),
+                                        ),
+                                )
+                            }),
+                    )
+                    .when(self.panel, |s| s.child(self.settings_panel(side, cx))),
             )
             .child(
                 div()
@@ -493,8 +608,43 @@ impl Render for View {
                                         })),
                                 )
                             })
-                            .child(file_button)
-                            .when(w >= 680., |s| s.child(dir_button))
+                            .when(w >= 925., |s| {
+                                s.child(
+                                    div()
+                                        .id("speed")
+                                        .cursor_pointer()
+                                        .px(px(5.))
+                                        .text_color(rgb(if cfg.speed == 100 {
+                                            MUTED
+                                        } else {
+                                            ACCENT
+                                        }))
+                                        .font_family("Consolas")
+                                        .child(format!("{:.2}×", f64::from(cfg.speed) / 100.))
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.page = 0;
+                                            v.panel = true;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(w >= 575., |s| s.child(file_button))
+                            .when(w >= 730., |s| s.child(dir_button))
+                            .child(
+                                div()
+                                    .id("settings")
+                                    .cursor_pointer()
+                                    .font_family("Segoe MDL2 Assets")
+                                    .text_size(px(16.))
+                                    .px(px(8.))
+                                    .text_color(rgb(if self.panel { ACCENT } else { 0xdde5f1 }))
+                                    .hover(|s| s.text_color(rgb(ACCENT)))
+                                    .child("\u{e713}")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.panel = !v.panel;
+                                        cx.notify();
+                                    })),
+                            )
                             .child(
                                 div()
                                     .id("full")

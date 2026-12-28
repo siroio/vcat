@@ -72,6 +72,7 @@ impl Session {
         .unwrap();
 
         let video = self.dir.join("第2話 動画.mkv");
+        fs::write(self.dir.join("第3話 動画.mkv"), b"broken").unwrap();
         let ffmpeg = env::var_os("FFMPEG_DIR")
             .map(|dir| PathBuf::from(dir).join("bin/ffmpeg.exe"))
             .unwrap_or_else(|| "ffmpeg.exe".into());
@@ -222,4 +223,12 @@ fn paused_text_follows_track_selection_delay_and_seeks() {
     session.ctl(&["subtitle", "auto"]);
     session.wait_for("subtitle-text", "冒頭");
     assert_eq!(session.ctl(&["get", "state"]), "paused");
+
+    // A failed playlist transition must leave no cues or tracks from episode 2.
+    let next = session.vcat().args(["ctl", "next"]).output().unwrap();
+    assert!(!next.status.success());
+    assert_eq!(session.ctl(&["get", "subtitle-text"]), "");
+    assert_eq!(session.ctl(&["get", "subtitle-tracks"]), "");
+    session.ctl(&["prev"]);
+    session.wait_for("subtitle-text", "冒頭");
 }

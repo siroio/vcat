@@ -1,12 +1,21 @@
 use crate::{
-    Command, Repeat,
-    command::{plugin_name, volume},
+    Command, Repeat, Track,
+    command::{delay, plugin_name, speed, volume},
     parse_command,
 };
 use std::{collections::BTreeMap, env, fs, io, path::PathBuf, str::FromStr};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
+    pub resume: bool,
+    pub speed: u16,
+    pub audio_track: Track,
+    pub audio_delay: i32,
+    pub subtitle_track: Track,
+    pub subtitle_delay: i32,
+    pub subtitle_size: u8,
+    pub tone_mapping: bool,
+    pub native_hdr: bool,
     pub auto_next: bool,
     pub autoplay: bool,
     pub volume: u8,
@@ -25,6 +34,15 @@ impl Default for Config {
     fn default() -> Self {
         use Command::*;
         Self {
+            resume: true,
+            speed: 100,
+            audio_track: Track::Auto,
+            audio_delay: 0,
+            subtitle_track: Track::Auto,
+            subtitle_delay: 0,
+            subtitle_size: 24,
+            tone_mapping: true,
+            native_hdr: false,
             autoplay: true,
             auto_next: true,
             volume: 100,
@@ -40,6 +58,11 @@ impl Default for Config {
                 ("up", VolumeUp),
                 ("down", VolumeDown),
                 ("m", Mute),
+                ("a", NextAudio),
+                ("s", NextSubtitle),
+                ("[", SpeedDown),
+                ("]", SpeedUp),
+                ("0", Speed(100)),
                 (",", Step(-1)),
                 (".", Step(1)),
                 ("left", Step(-1)),
@@ -101,17 +124,29 @@ impl FromStr for Config {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
-        let root = text.parse::<toml::Table>().map_err(|e| e.to_string())?;
+        let root = text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| e.to_string())?;
         let mut cfg = Self::default();
         let section = |name: &str| {
             root.get(name)
                 .map(|v| {
-                    v.as_table()
+                    v.as_table_like()
                         .ok_or_else(|| format!("[{name}] must be a table"))
                 })
                 .transpose()
         };
         if let Some(t) = section("playback")? {
+            if let Some(v) = t.get("resume") {
+                cfg.resume = v.as_bool().ok_or("playback.resume must be a boolean")?;
+            }
+            if let Some(v) = t.get("speed") {
+                let value = v
+                    .as_float()
+                    .or_else(|| v.as_integer().map(|n| n as f64))
+                    .ok_or("playback.speed must be numeric")?;
+                cfg.speed = speed(value)?;
+            }
             if let Some(v) = t.get("autoplay") {
                 cfg.autoplay = v.as_bool().ok_or("playback.autoplay must be a boolean")?;
             }
@@ -127,12 +162,42 @@ impl FromStr for Config {
             }
         }
         if let Some(t) = section("audio")? {
+            if let Some(v) = t.get("track") {
+                cfg.audio_track = track(v)?;
+            }
+            if let Some(v) = t.get("delay_ms") {
+                cfg.audio_delay = delay(v.as_integer())?;
+            }
             if let Some(v) = t.get("volume") {
                 cfg.volume = volume(v.as_integer()).map_err(|e| format!("audio.{e}"))?;
             }
             if let Some(v) = t.get("muted") {
                 cfg.muted = v.as_bool().ok_or("audio.muted must be a boolean")?;
             }
+        }
+        if let Some(t) = section("subtitle")? {
+            if let Some(v) = t.get("track") {
+                cfg.subtitle_track = track(v)?;
+            }
+            if let Some(v) = t.get("delay_ms") {
+                cfg.subtitle_delay = delay(v.as_integer())?;
+            }
+            if let Some(v) = t.get("size") {
+                cfg.subtitle_size =
+                    v.as_integer()
+                        .filter(|n| (12..=64).contains(n))
+                        .ok_or("subtitle.size must be 12..64")? as u8;
+            }
+        }
+        if let Some(v) = section("video")?.and_then(|t| t.get("tone_mapping")) {
+            cfg.tone_mapping = match v.as_str() {
+                Some("auto") => true,
+                Some("off") => false,
+                _ => return Err("video.tone_mapping must be auto or off".into()),
+            };
+        }
+        if let Some(v) = section("video")?.and_then(|t| t.get("native_hdr")) {
+            cfg.native_hdr = v.as_bool().ok_or("video.native_hdr must be a boolean")?;
         }
         if let Some(v) = section("video")?.and_then(|t| t.get("hwdec")) {
             cfg.hwdec = match v.as_str() {
@@ -175,7 +240,7 @@ impl FromStr for Config {
             }
         }
         if let Some(t) = section("keybinds")? {
-            for (key, v) in t {
+            for (key, v) in t.iter() {
                 let action = v
                     .as_str()
                     .ok_or_else(|| format!("keybinds.{key} must be a command string"))?
@@ -190,6 +255,16 @@ impl FromStr for Config {
         }
         Ok(cfg)
     }
+}
+
+fn track(v: &toml_edit::Item) -> Result<Track, String> {
+    if let Some(n) = v.as_integer().filter(|n| *n > 0) {
+        return Ok(Track::Number(n as usize));
+    }
+    v.as_str()
+        .ok_or("expected track name or number")?
+        .parse::<Track>()
+        .map_err(str::to_string)
 }
 
 #[cfg(test)]
