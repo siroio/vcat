@@ -4,7 +4,22 @@ use vcat_decode::AudioStream;
 use windows::Win32::{Media::Audio::*, System::Com::*};
 
 mod endpoint;
-use endpoint::output_error;
+#[derive(Debug)]
+pub enum AudioError {
+    Media(String),
+    Device(String),
+}
+impl std::fmt::Display for AudioError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Media(s) | Self::Device(s) => f.write_str(s),
+        }
+    }
+}
+
+fn output_error(e: windows::core::Error) -> AudioError {
+    AudioError::Device(endpoint::output_error(e))
+}
 
 const RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
@@ -114,10 +129,11 @@ pub fn output_devices() -> Result<Vec<(String, String)>, String> {
     // Balance a successful COM initialization, including nested MTA calls.
     // A UI thread already in an STA keeps its existing apartment.
     let _apartment = ComApartment::open();
-    endpoint::list().map_err(output_error)
+    endpoint::list().map_err(endpoint::output_error)
 }
 
 pub struct Audio {
+    default_id: Option<String>,
     stream: AudioStream,
     client: IAudioClient,
     renderer: IAudioRenderClient,
@@ -132,7 +148,7 @@ pub struct Audio {
 }
 
 impl Audio {
-    pub fn open(path: &Path, track: Option<usize>, speed: f64) -> Result<Self, String> {
+    pub fn open(path: &Path, track: Option<usize>, speed: f64) -> Result<Self, AudioError> {
         Self::open_on(path, track, speed, None)
     }
 
@@ -143,8 +159,7 @@ impl Audio {
         track: Option<usize>,
         speed: f64,
         endpoint: Option<&str>,
-    ) -> Result<Self, String> {
-        let stream = AudioStream::open(path, RATE, track, speed)?;
+    ) -> Result<Self, AudioError> {
         let format = WAVEFORMATEX {
             wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
             nChannels: CHANNELS as u16,
@@ -170,11 +185,18 @@ impl Audio {
                 )?;
                 let capacity = client.GetBufferSize()?;
                 let renderer: IAudioRenderClient = client.GetService()?;
-                Ok((client, renderer, capacity))
+                let default_id = if endpoint.is_none() {
+                    endpoint::device_id(&device)
+                } else {
+                    None
+                };
+                Ok((client, renderer, capacity, default_id))
             }
         };
-        let (client, renderer, capacity) = init().map_err(output_error)?;
+        let (client, renderer, capacity, default_id) = init().map_err(output_error)?;
+        let stream = AudioStream::open(path, RATE, track, speed).map_err(AudioError::Media)?;
         Ok(Self {
+            default_id,
             stream,
             client,
             renderer,
@@ -191,6 +213,18 @@ impl Audio {
 
     pub fn track(&self) -> usize {
         self.stream.track()
+    }
+
+    pub fn output_changed(&self) -> bool {
+        if unsafe { self.client.GetCurrentPadding() }.is_err() {
+            return true;
+        }
+        self.default_id.as_ref().is_some_and(|old| {
+            endpoint::select(None)
+                .ok()
+                .and_then(|d| endpoint::device_id(&d))
+                .is_some_and(|current| current != *old)
+        })
     }
 
     /// Linear post-gain left and right peaks, synchronized to played audio.
@@ -222,11 +256,11 @@ impl Audio {
         self.meter.clear(0);
     }
 
-    pub fn start(&mut self, us: i64) -> Result<(), String> {
+    pub fn start(&mut self, us: i64) -> Result<(), AudioError> {
         let fresh = self.written == 0 && !self.exhausted && us == 0;
         self.stop();
         if !fresh {
-            self.stream.seek(us)?;
+            self.stream.seek(us).map_err(AudioError::Media)?;
         }
         self.exhausted = false;
         self.written = 0;
@@ -240,14 +274,14 @@ impl Audio {
 
     /// Return the media time of the next sample to be played. After the audio
     /// track drains, the video scheduler continues with its monotonic clock.
-    pub fn pump(&mut self) -> Result<Option<i64>, String> {
+    pub fn pump(&mut self) -> Result<Option<i64>, AudioError> {
         let queued = unsafe { self.client.GetCurrentPadding() }.map_err(output_error)?;
         let played = self.written - i64::from(queued);
         self.meter.advance(played);
         let mut room = self.capacity.saturating_sub(queued);
         while room > 0 && !self.exhausted {
             if self.offset == self.pending.len() {
-                let Some(block) = self.stream.next_block()? else {
+                let Some(block) = self.stream.next_block().map_err(AudioError::Media)? else {
                     self.exhausted = true;
                     break;
                 };

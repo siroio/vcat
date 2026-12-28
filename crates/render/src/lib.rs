@@ -93,6 +93,11 @@ impl Presenter {
         self.gpu.device.as_raw()
     }
 
+    /// Cheap, non-blocking DXGI health check, also valid while paused.
+    pub fn device_lost(&self) -> bool {
+        unsafe { self.gpu.device.GetDeviceRemovedReason() }.is_err()
+    }
+
     /// Sample the process budget for node zero's LOCAL segment. On unified
     /// memory GPUs this can be system RAM. NON_LOCAL is never added to it.
     /// This CPU query does not flush the context or wait for a GPU readback.

@@ -1,4 +1,5 @@
 mod preview;
+mod recovery;
 mod review;
 #[cfg(test)]
 mod tests;
@@ -7,6 +8,7 @@ use crate::{
     video::Movie,
 };
 use preview::Preview;
+use recovery::Recovery;
 pub use review::ReviewInfo;
 use review::ReviewState;
 use std::{
@@ -32,6 +34,7 @@ pub struct Snapshot {
     pub display_aspect: f32,
     pub index: usize,
     pub count: usize,
+    pub skipped: usize,
     pub playlist: Option<Playlist>,
     pub dock: Dock,
     pub review: Arc<ReviewInfo>,
@@ -80,6 +83,7 @@ impl Snapshot {
             "speed" => format!("{:.2}", f64::from(cfg.speed) / 100.),
             "audio-track" => self.audio_track.to_string(),
             "audio-tracks" => labels(&self.audio_labels),
+            "skipped" => self.skipped.to_string(),
             "audio-device" => cfg.audio_device.as_deref().unwrap_or("default").to_owned(),
             "audio-delay" => cfg.audio_delay.to_string(),
             "subtitle" => self.subtitle.to_string(),
@@ -247,6 +251,7 @@ impl Snapshot {
             "muted",
             "repeat",
             "cache-bytes",
+            "skipped",
             "cache-hits",
             "refills",
             "prerolls",
@@ -267,6 +272,10 @@ fn seconds(us: i64) -> String {
 }
 type Answer = Result<String, String>;
 enum Action {
+    #[cfg(test)]
+    RecreateVideo,
+    #[cfg(test)]
+    InvalidateAudio,
     Command(Command, Option<Sender<Answer>>),
     FrameNumbers(bool),
     Preview(Option<(i64, f32)>),
@@ -294,6 +303,8 @@ impl Handle {
             let plugins = Plugins::load(&config);
             let mut player = Player {
                 movie: None,
+                recovery: Recovery::default(),
+                skipped: 0,
                 dock: Dock::Off,
                 frame_numbers: false,
                 review: ReviewState::default(),
@@ -302,7 +313,7 @@ impl Handle {
                 playlist: None,
                 hwnd,
                 display: None,
-                initial_rect,
+                video_rect: initial_rect,
                 config: Arc::new(config),
                 positions: Positions::new(),
                 subtitles: Subtitles::default(),
@@ -404,7 +415,9 @@ struct Player {
     scanning: Option<Receiver<Result<Playlist, String>>>,
     hwnd: isize,
     display: Option<Presenter>,
-    initial_rect: Option<(i32, u32, u32)>,
+    video_rect: Option<(i32, u32, u32)>,
+    recovery: Recovery,
+    skipped: usize,
     plugins: Plugins,
     gpu: Option<MemoryBudget>,
     config: Arc<Config>,
@@ -423,6 +436,7 @@ impl Player {
     fn snapshot(&self) -> Snapshot {
         let mut snapshot = Snapshot {
             error: self.last_error.clone(),
+            skipped: self.skipped,
             gpu: self.gpu,
             volume: self.config.volume,
             muted: self.config.muted,
@@ -552,6 +566,17 @@ impl Player {
         true
     }
     fn load_current(&mut self, auto: bool) -> Result<(), String> {
+        self.load_candidate(auto, auto)
+    }
+
+    fn load_candidate(&mut self, auto: bool, skip_failed: bool) -> Result<(), String> {
+        self.recovery = Recovery::default();
+        self.skipped = 0;
+        if self.display.as_ref().is_some_and(Presenter::device_lost) {
+            self.movie = None;
+            self.display = None;
+            Arc::make_mut(&mut self.review.info).reference = None;
+        }
         self.clear_reference()?;
         // Release the previous decoder pool and subtitle workers before opening
         // the next file, even if the next decoder cannot be initialized.
@@ -566,7 +591,6 @@ impl Player {
         self.subtitles = Subtitles::default();
         self.sub_labels = Arc::default();
         self.caption.clear();
-        let path = self.playlist.as_ref().unwrap().current();
         // Keep the second D3D device, video child and swap chain off the idle
         // startup path. The GPUI thread owns hwnd and keeps pumping messages.
         if self.display.is_none() {
@@ -579,7 +603,36 @@ impl Player {
         }
         display.set_tone_mapping(self.config.tone_mapping)?;
         display.set_native_hdr(self.config.native_hdr)?;
-        let movie = self.movie.insert(Movie::open(path, &self.config, display)?);
+        let list = self.playlist.as_mut().ok_or("no playlist")?;
+        let wrap = auto && self.config.repeat == vcat_controls::Repeat::All;
+        let (decoder, first) = loop {
+            let path = list.current();
+            match Movie::read_first(path, self.config.hwdec, display) {
+                Ok(source) => break source,
+                Err(e) => {
+                    let reason = format!("{}: {e}", path.display());
+                    if !skip_failed || display.device_lost() {
+                        return Err(reason);
+                    }
+                    eprintln!("Skipping {reason}");
+                    self.skipped += 1;
+                    if self.skipped >= list.len() || (!wrap && list.index() + 1 == list.len()) {
+                        return Err(format!(
+                            "再生できるファイルがありません（{}件） {reason}",
+                            self.skipped
+                        ));
+                    }
+                    if list.next_file().is_none() {
+                        list.rewind();
+                    }
+                    display.pump();
+                }
+            }
+        };
+        let path = list.current();
+        let movie = self
+            .movie
+            .insert(Movie::from_first(decoder, first, &self.config, display)?);
         if !auto
             && self.config.resume
             && let Some(pos) = self.positions.lookup(path)
@@ -591,7 +644,7 @@ impl Player {
         }
         // Submit the first image without waiting for the UI's next poll.
         // Its exact caption/layout bounds will be reconciled in View::render.
-        if let Some((top, w, h)) = self.initial_rect.take() {
+        if let Some((top, w, h)) = self.video_rect {
             display.resize(0, top, w, h)?;
         }
         // Open the audio stream before subtitle discovery starts reading the
@@ -620,6 +673,12 @@ impl Player {
         {
             eprintln!("Frame number: {e}");
         }
+        if self.skipped > 0 {
+            self.note(format!(
+                "再生できないファイルを {} 件スキップしました",
+                self.skipped
+            ));
+        }
         self.notify("open");
         if self.movie.as_ref().is_some_and(Movie::playing) {
             self.notify("play");
@@ -637,7 +696,7 @@ impl Player {
         // Dropping a scan's private receiver also discards any stale results.
         self.scanning = None;
         self.playlist = Some(list);
-        self.load_current(false)?;
+        let opened = self.load_candidate(false, !single && self.config.auto_next);
         if single {
             let path = self.playlist.as_ref().unwrap().current().to_owned();
             let (tx, rx) = mpsc::channel();
@@ -646,7 +705,7 @@ impl Player {
                 let _ = tx.send(Playlist::open(&path));
             });
         }
-        Ok(())
+        opened
     }
     fn complete_scan(&mut self, wait: bool) {
         let Some(rx) = self.scanning.as_ref() else {
@@ -959,6 +1018,7 @@ impl Player {
                 self.update();
             }
             if self.movie.is_some() && checked.elapsed() >= Duration::from_millis(500) {
+                self.poll_devices();
                 self.refresh_memory();
                 checked = Instant::now();
                 if self.movie.as_ref().is_some_and(|m| !m.playing()) {
@@ -992,8 +1052,12 @@ impl Player {
                         self.update();
                     }
                     Err(e) => {
-                        movie.pause();
-                        self.last_error = e;
+                        if self.display.as_ref().is_some_and(Presenter::device_lost) {
+                            self.recover_display();
+                        } else {
+                            movie.pause();
+                            self.last_error = e;
+                        }
                         self.update();
                     }
                 }
@@ -1004,6 +1068,16 @@ impl Player {
                 delay = delay.min(Duration::from_millis(6))
             }
             match rx.recv_timeout(delay) {
+                #[cfg(test)]
+                Ok(Action::RecreateVideo) => self.recover_display(),
+                #[cfg(test)]
+                Ok(Action::InvalidateAudio) => {
+                    if let Some(movie) = &mut self.movie {
+                        movie.audio = None;
+                        movie.retry_output = true;
+                        self.update();
+                    }
+                }
                 Ok(Action::FrameNumbers(enabled)) => {
                     self.frame_numbers = enabled;
                     if let Err(e) = self.resolve_visible_frame() {
@@ -1023,6 +1097,7 @@ impl Player {
                     }
                 }
                 Ok(Action::Resize(top, w, h)) => {
+                    self.video_rect = Some((top, w, h));
                     if let Some(display) = &mut self.display
                         && let Err(e) = display.resize(0, top, w, h)
                     {
