@@ -27,10 +27,11 @@ cbuffer Video : register(b0) {
     float primaries;
     float peakPQ;
     float padding;
+    float2 origin;
 };
 
 float3 sampleVideo(Vertex v) {
-    float2 uv = v.uv * visible;
+    float2 uv = v.uv * visible + origin;
     float4 sample0 = source.Sample(bilinear, min(uv, lastY));
     if (scale.x == 0)
         return sample0.rgb;
