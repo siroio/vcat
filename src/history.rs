@@ -52,6 +52,14 @@ impl<T> History<T> {
     pub fn newest_first(&mut self) -> impl Iterator<Item = &mut T> {
         self.frames.iter_mut().rev().map(|(frame, _)| frame)
     }
+    pub fn select(&mut self, matches: impl Fn(&T) -> bool) -> bool {
+        let Some(index) = self.frames.iter().position(|(s, _)| matches(s)) else {
+            return false;
+        };
+        self.cursor = index;
+        self.trim(self.budget);
+        true
+    }
     pub fn extra_bytes(&self) -> usize {
         self.bytes - self.frames.get(self.cursor).map_or(0, |p| p.1)
     }

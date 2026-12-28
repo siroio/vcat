@@ -346,6 +346,8 @@ impl Movie {
     /// Only the transfer cutoff may use a nominal rate. The target is always
     /// matched against presentation timestamps and the order of equal PTS.
     fn keep_from(&self, target: Stamp, number: Option<u64>, count: usize) -> i64 {
+        // Bound speculative work even for tiny pictures and very large budgets.
+        let count = count.min(128);
         if count == 0 {
             return target.us;
         }
@@ -373,20 +375,35 @@ impl Movie {
         let keep_from = self.keep_from(target, number, capacity + usize::from(before));
         // An index can point to a later keyframe with the same PTS. Start
         // before that group to count occurrences from its first picture.
-        let mut start = if before || target.repeat > 0 || number.is_some() {
-            target.us.saturating_sub(1).max(0)
-        } else {
+        let known_unique = !before
+            && target.repeat == 0
+            && self
+                .known_number(target)
+                .and_then(|n| self.known_time(n + 1))
+                .is_some_and(|next| next > target.us);
+        let mut start = if known_unique {
             target.us
-        };
+        } else {
+            (if before { keep_from } else { target.us }).saturating_sub(1)
+        }
+        .max(0);
         loop {
             self.pending = None;
             self.decoder.seek(start)?;
             self.history.clear();
             let mut previous = None;
             let mut distant = None;
+            let mut partial = None;
             while let Some(frame) = self.decoder.next_frame()? {
                 let stamp = Stamp::next(previous, frame.pts_us);
-                if previous.is_none() {
+                if previous.is_none() && start > 0 && stamp.us > 0 && stamp.us < target.us {
+                    // The first keyframe may start partway through a PTS
+                    // group. Don't extend the prefix from a guessed ordinal.
+                    self.next_number = None;
+                    partial = Some(stamp.us);
+                } else if previous.is_none()
+                    || previous.is_some_and(|prev| partial == Some(prev.us) && prev.us != stamp.us)
+                {
                     self.next_number = self.known_number(stamp);
                 }
                 previous = Some(stamp);
@@ -395,7 +412,9 @@ impl Movie {
                     break;
                 }
                 let n = self.number(stamp.us);
-                if stamp < target && (capacity == 0 || stamp.us < keep_from) {
+                if stamp < target
+                    && (capacity == 0 || stamp.us < keep_from || partial == Some(stamp.us))
+                {
                     // Keep the nearest predecessor even for sparse VFR files.
                     distant = Some((frame, n, stamp.repeat));
                     continue;
@@ -407,6 +426,12 @@ impl Movie {
                 }
             }
             if let Some((frame, n, repeat)) = distant {
+                if before && partial == Some(frame.pts_us) && frame.pts_us <= start {
+                    // Sparse VFR can put the only predecessor before our
+                    // cutoff. Its first keyframe may be a later occurrence.
+                    start = frame.pts_us - 1;
+                    continue;
+                }
                 self.cache(frame, n, repeat, display)?;
             }
             if self.current().is_some() {
@@ -469,7 +494,18 @@ impl Movie {
         let playing = self.playing();
         self.ended = false;
         self.pause();
-        self.refill(target, false, number, display)?;
+        if self
+            .history
+            .select(|s| s.stamp() == target && number.zip(s.number).is_none_or(|(a, b)| a == b))
+        {
+            self.stop_reversing();
+            if let Some(n) = number {
+                self.identify_current(n);
+            }
+            self.cache_hits += 1;
+        } else {
+            self.refill(target, false, number, display)?;
+        }
         self.show(display)?;
         if playing {
             self.play();
