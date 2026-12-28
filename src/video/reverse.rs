@@ -3,12 +3,29 @@
 
 use super::{Frame, Movie, Presenter, Sample, Stamp};
 
+const LOOKAHEAD: usize = 12;
+
 #[derive(Default)]
 pub(super) struct Reverse {
     steps: usize,
     scan: Option<Scan>,
     ready: bool,
     rejoin: bool,
+    // D3D11VA already allocates two extra output slices. At most one
+    // can survive between decodes alongside the next candidate. Move it
+    // into the history only after the cursor frees room for a direction change.
+    lead: Option<(Frame, u64, usize)>,
+}
+
+impl Reverse {
+    pub(super) fn defer(&mut self, prior: (Frame, Option<u64>, usize), capacity: usize) {
+        let (frame, Some(n), repeat) = prior else {
+            return;
+        };
+        if n > 1 && (2..=LOOKAHEAD).contains(&capacity) && frame.d3d11().is_some() {
+            self.lead = Some((frame, n, repeat));
+        }
+    }
 }
 
 struct Scan {
@@ -34,6 +51,23 @@ impl Scan {
 
     fn stage(&mut self, movie: &mut Movie, display: &mut Presenter) -> Result<(), String> {
         if let (Some(frame), Some(stamp)) = (self.candidate.take(), self.last) {
+            // Only defer a known adjacent picture before the window.
+            // An approximate VFR cutoff cannot establish that adjacency.
+            if movie.reverse.lead.is_none()
+                && movie.history.stage_empty()
+                && movie.history.capacity() <= LOOKAHEAD
+                && frame.d3d11().is_some()
+                && let Some(n) = movie
+                    .history
+                    .first()
+                    .and_then(|s| s.number)
+                    .and_then(|n| n.checked_sub(movie.history.capacity() as u64 + 1))
+                && n > 1
+                && movie.known_stamp(n) == Some(stamp)
+            {
+                movie.reverse.lead = Some((frame, n, stamp.repeat));
+                return Ok(());
+            }
             let sample = Movie::upload(frame, None, stamp.repeat, display)?;
             let bytes = sample.image.bytes();
             if !movie.history.stage(sample, bytes) {
@@ -45,7 +79,7 @@ impl Scan {
 
     fn advance(&mut self, movie: &mut Movie, display: &mut Presenter) -> Result<bool, String> {
         if !self.at_anchor {
-            if self.last.is_some_and(|s| s.us >= self.keep_from) {
+            if movie.reverse.lead.is_some() || self.last.is_some_and(|s| s.us >= self.keep_from) {
                 self.stage(movie, display)?;
             }
             let frame = movie
@@ -113,7 +147,8 @@ impl Movie {
         // Don't seek while there is still ample history (e.g. small SD clips).
         self.reverse.steps >= 2
             && !self.reverse.ready
-            && self.history.before() <= 12
+            && (self.reverse.lead.is_none() || self.history.can_stage())
+            && self.history.before() <= LOOKAHEAD
             && self.history.capacity() >= 2
             && self.history.first().is_some_and(|s| s.number != Some(1))
     }
@@ -147,6 +182,17 @@ impl Movie {
     }
 
     fn scan_one(&mut self, display: &mut Presenter) -> Result<bool, String> {
+        // The decoder will seek below. Only now may we retire the far
+        // end of the cached future to make room for the preceding picture.
+        if self.reverse.scan.is_none()
+            && let Some((frame, n, repeat)) = self.reverse.lead.take()
+            && self.history.first().and_then(|s| s.number) == n.checked_add(1)
+            && self.history.can_stage()
+        {
+            let sample = Movie::upload(frame, Some(n), repeat, display)?;
+            let bytes = sample.image.bytes();
+            self.history.extend_front(sample, bytes);
+        }
         let first = self.history.first().ok_or("No reverse history")?;
         let anchor = first.stamp();
         let mut scan = if let Some(scan) = self.reverse.scan.take() {
@@ -155,7 +201,11 @@ impl Movie {
             }
             scan
         } else {
-            let keep_from = self.keep_from(anchor, first.number, self.history.capacity());
+            let capacity = self.history.capacity();
+            let extra = usize::from(
+                capacity <= LOOKAHEAD && self.decoder.hardware() && first.number.is_some(),
+            );
+            let keep_from = self.keep_from(anchor, first.number, capacity + extra);
             self.pending = None;
             self.decoder.seek(keep_from.saturating_sub(1))?;
             Scan::new(anchor, keep_from)
@@ -168,6 +218,7 @@ impl Movie {
     }
 
     pub(super) fn stop_reversing(&mut self) {
+        self.reverse.lead = None;
         self.reverse.steps = 0;
         self.reverse.ready = false;
         if let Some(scan) = self.reverse.scan.as_mut() {

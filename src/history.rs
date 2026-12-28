@@ -113,6 +113,20 @@ impl<T> History<T> {
         self.cursor == 0 || self.cursor + self.earlier.len() + 1 < self.capacity()
     }
 
+    pub fn stage_empty(&self) -> bool {
+        self.earlier.is_empty()
+    }
+
+    pub fn extend_front(&mut self, frame: T, bytes: usize) {
+        debug_assert!(self.earlier.is_empty());
+        if self.stage(frame, bytes)
+            && let Some(entry) = self.earlier.pop_front()
+        {
+            self.frames.push_front(entry);
+            self.cursor += 1;
+        }
+    }
+
     pub fn stage(&mut self, frame: T, bytes: usize) -> bool {
         if !self.can_stage()
             || self.frames.front().is_none_or(|f| f.1 != bytes)
@@ -215,6 +229,24 @@ mod tests {
         h.append(3, 3);
         assert_eq!(h.extra_bytes(), 0);
         assert!(!h.advance(true));
+    }
+
+    #[test]
+    fn extending_the_front_preserves_the_current_picture_and_one_forward_step() {
+        let mut h = History::new(6);
+        for n in 5..=8 {
+            h.append(n, 2);
+        }
+        assert!(h.advance(true));
+        h.extend_front(4, 2);
+        assert_eq!(h.first(), Some(&5));
+        assert!(h.advance(true));
+        h.extend_front(4, 2);
+        assert_eq!(h.first(), Some(&4));
+        assert_eq!(h.current(), Some(&6));
+        assert_eq!(h.next(), Some(&7));
+        assert_eq!(h.extra_bytes(), 6);
+        assert!(h.stage_empty());
     }
 
     #[test]

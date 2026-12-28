@@ -300,6 +300,41 @@ fn sparse_vfr_preroll_preserves_nearest_predecessor() -> Result<(), String> {
 }
 
 #[test]
+fn small_history_keeps_exact_neighbors_across_idle_scans_and_direction_changes()
+-> Result<(), String> {
+    let clip = Clip::generate("narrow", &["-c:v", "libopenh264", "-b:v", "1M", "-g", "80"]);
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let movie = &mut Movie::open(&clip.0, &Config::default(), display, false)?;
+    let bytes = movie.current().unwrap().image.bytes();
+    for slots in [2, 6] {
+        movie.history.set_budget(slots * bytes);
+        movie.seek(0, display)?;
+        movie.step(70, display)?;
+        movie.step(-1, display)?;
+        movie.step(-1, display)?;
+        idle(movie, display);
+        let first = movie.history.first().unwrap().number;
+        if movie.decoder.hardware() {
+            assert_eq!(first, Some(70 - slots as u64));
+        }
+        movie.step(1, display)?;
+        at(movie, 70, 2_760_000, 0);
+        movie.step(3, display)?;
+        at(movie, 73, 2_880_000, 0);
+        for n in (24..73).rev() {
+            movie.step(-1, display)?;
+            idle(movie, display);
+            at(movie, n, (n as i64 - 1) * 40_000, 0);
+            assert!(movie.history.extra_bytes() <= slots * bytes);
+        }
+        movie.step(8, display)?;
+        at(movie, 32, 1_240_000, 0);
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires VCAT_REVERSE_PROBE pointing to a 30 fps clip with at least 171 frames"]
 fn measure_rewind() -> Result<(), String> {
     let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
@@ -324,6 +359,8 @@ fn measure_rewind() -> Result<(), String> {
     let mut peak = movie.history.extra_bytes();
     let mut hits = Vec::new();
     let mut misses = Vec::new();
+    let mut latency = Vec::new();
+    let mut worst_command = Duration::ZERO;
     let mut worst_idle = Duration::ZERO;
     let start = Instant::now();
     for i in 1..=150 {
@@ -340,13 +377,10 @@ fn measure_rewind() -> Result<(), String> {
         }
         let before = Instant::now();
         movie.step(-1, display)?;
-        let ms = if rate == 0 {
-            before.elapsed()
-        } else {
-            due.elapsed()
-        }
-        .as_secs_f64()
-            * 1e3;
+        let elapsed = before.elapsed();
+        worst_command = worst_command.max(elapsed);
+        let ms = if rate == 0 { elapsed } else { due.elapsed() }.as_secs_f64() * 1e3;
+        latency.push(ms);
         if ms > 20.0 || movie.refills > prev {
             eprintln!(
                 "-{i}: {ms:.2}ms cmd={:.2?} available={} fills={} prepared={}",
@@ -373,6 +407,14 @@ fn measure_rewind() -> Result<(), String> {
     let total = start.elapsed();
     assert!(peak <= 128 * 1024 * 1024);
     assert_eq!(hits.len(), movie.cache_hits);
+    latency.sort_by(f64::total_cmp);
+    let pct_all = |p| latency[(latency.len() - 1) * p / 100];
+    eprintln!(
+        "all steps p50={:.2}ms p95={:.2}ms max={:.2}ms longest call={worst_command:.2?}",
+        pct_all(50),
+        pct_all(95),
+        pct_all(100)
+    );
     hits.sort_by(f64::total_cmp);
     misses.sort_by(f64::total_cmp);
     let pct = |p| hits[(hits.len() - 1) * p / 100];
