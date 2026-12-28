@@ -1,0 +1,37 @@
+# %APPDATA%\vcat\config.toml
+[playback]
+autoplay = true
+auto_next = true
+repeat = "off"          # off / one / all
+
+[audio]
+volume = 100            # 0..100
+muted = false
+
+[video]
+hwdec = "auto"          # auto / no
+
+[cache]
+frame_limit_mib = 128   # 表示中の1枚を除く履歴の上限
+
+[frame]
+step_rate = 30
+backstep_rate = 15
+
+[keybinds]
+space = "toggle"
+"," = "frame-step -1"
+"." = "frame-step 1"
+left = "frame-step -1"
+right = "frame-step 1"
+up = "volume-up"
+down = "volume-down"
+m = "mute"
+n = "next"
+p = "prev"
+esc = "quit"
+# b = "plugin mark"
+# j = "plugin jump"
+
+[plugins]
+enabled = []            # plugins/review.lua を置いたら ["review"] に変更

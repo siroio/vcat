@@ -74,4 +74,4 @@ vcat = [{ run = "vcat.exe -- %s1", orphan = true, for = "windows" }]
 prepend_rules = [{ mime = "video/*", use = "vcat" }]
 ```
 
-**確認範囲**　Neovim 0.10.3 で日本語と空白を含むパスの子プロセスへの受け渡しと `vcat.exe --help` の実行を確認した。3ツールから実際に動画を開く操作は未検証。
+**確認範囲**　Neovim 0.10.3 の `vim.system()` から日本語と空白を含む動画パスを渡し、起動済みの vcat がその動画を開いたことを確認した。Emacs と Yazi は実機未検証。

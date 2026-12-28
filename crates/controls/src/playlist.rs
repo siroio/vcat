@@ -91,6 +91,10 @@ impl Playlist {
     pub fn index(&self) -> usize {
         self.index
     }
+    pub fn rewind(&mut self) -> &Path {
+        self.index = 0;
+        self.current()
+    }
 
     pub fn next_file(&mut self) -> Option<&Path> {
         if self.index + 1 >= self.files.len() {

@@ -1,0 +1,30 @@
+[package]
+name = "vcat"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+members = ["crates/controls", "crates/decode", "crates/render"]
+resolver = "3"
+
+[dependencies]
+vcat-controls = { path = "crates/controls" }
+vcat-decode = { path = "crates/decode" }
+vcat-render = { path = "crates/render" }
+gpui = { version = "=0.3.0", default-features = false }
+gpui_platform = { version = "=0.3.0", default-features = false }
+raw-window-handle = "0.6"
+mlua = { version = "0.11", features = ["lua54", "vendored"] }
+windows = { version = "0.62", features = [
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "debuginfo"
