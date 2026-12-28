@@ -442,6 +442,32 @@ mod tests {
     }
 
     #[test]
+    fn inline_profiles_preserve_unrelated_entries_and_shadowed_aliases() {
+        let path = std::env::temp_dir().join(format!("vcat-inline-{}.toml", std::process::id()));
+        let raw = r#"
+profile = { active = "Test" }
+profiles = { Test = { audio = { volume = 40 }, keybinds = { comma = "mute", "," = "play" } }, Other = { playback = { speed = 1.5 } } }
+mouse = { left = "pause" } # keep
+"#;
+        fs::write(&path, raw).unwrap();
+        let start: Config = raw.parse().unwrap();
+        let mut live = start.clone();
+        live.bind(Device::Keyboard, "comma", "toggle").unwrap();
+        live.bind(Device::Mouse, "left", "").unwrap();
+        live.bind(Device::Mouse, "ctrl+right", "mute").unwrap();
+        let result = live.save_to(&path, "Test", Some(&start)).unwrap();
+        assert_eq!(live, result);
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("comma = \"mute\""));
+        assert!(saved.contains("# keep"));
+        let doc = read(&path).unwrap();
+        let other = Config::from_document(&doc, Some("Other")).unwrap();
+        assert_eq!(other.speed, 150);
+        assert_eq!(other.input(Device::Mouse, "left").unwrap().text, "pause");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn completed_or_replaced_files_do_not_resume() {
         let file = std::env::temp_dir().join(format!("vcat 動画 {}.mp4", std::process::id()));
         let path = file.with_extension("positions.toml");
