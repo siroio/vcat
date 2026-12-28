@@ -18,7 +18,7 @@ use windows::{
 mod compare;
 mod preview;
 mod readback;
-pub(crate) use compare::Reference;
+pub(crate) use compare::{Difference, Reference};
 pub(crate) use readback::Readback;
 
 const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;

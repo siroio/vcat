@@ -21,6 +21,7 @@ fn main() {
         ("pixel", "ps_4_0"),
         ("hdr", "ps_4_0"),
         ("divider", "ps_4_0"),
+        ("difference", "ps_4_0"),
         ("preview", "ps_4_0"),
     ] {
         let status = Command::new(&fxc)

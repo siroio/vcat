@@ -238,6 +238,15 @@ impl Presenter {
     /// Returns the retained texture size estimate, even if also in history.
     pub fn pin_reference(&mut self) -> Result<usize, String> {
         let picture = Picture(self.last.upgrade().ok_or("No video frame to pin")?);
+        self.pin_picture(&picture)
+    }
+
+    /// A separately decoded picture on this same device, shown immediately.
+    pub fn pin_picture(&mut self, image: &Picture) -> Result<usize, String> {
+        if !self.gpu.owns(image) {
+            return Err("Reference belongs to a different D3D11 device".into());
+        }
+        let picture = Picture(image.0.clone());
         let bytes = picture.bytes();
         let reference = Reference::new(&self.gpu, picture)
             .map_err(|e| self.device_error("D3D11 frame comparison", e))?;
@@ -251,26 +260,59 @@ impl Presenter {
         Ok(bytes)
     }
 
-    /// Set the reference fraction in 0..=1, or hide it without losing the pin.
-    /// Native HDR10 shows only the current frame. Comparison resumes in SDR.
-    pub fn set_comparison(&mut self, split: Option<f32>) -> Result<(), String> {
-        if split.is_some_and(|x| !(0.0..=1.0).contains(&x)) {
-            return Err("Comparison split must be between 0 and 1".into());
-        }
-        if self.gpu.reference.as_ref().and_then(|r| r.split) == split {
-            return Ok(());
+    /// Advance the reference without submitting an intermediate frame.
+    /// The next show() will present the synchronized pair in a single pass.
+    pub fn queue_reference(&mut self, image: &Picture) -> Result<(), String> {
+        if !self.gpu.owns(image) {
+            return Err("Reference belongs to a different D3D11 device".into());
         }
         let reference = self
             .gpu
             .reference
             .as_mut()
             .ok_or("No reference frame pinned")?;
+        reference.picture = Picture(image.0.clone());
+        Ok(())
+    }
+
+    /// Set the reference fraction in 0..=1, or hide it without losing the pin.
+    /// Native HDR10 shows only the current frame. Comparison resumes in SDR.
+    pub fn set_comparison(&mut self, split: Option<f32>) -> Result<(), String> {
+        self.comparison_mode(split, false)
+    }
+
+    pub fn comparison_mode(&mut self, split: Option<f32>, difference: bool) -> Result<(), String> {
+        if split.is_some_and(|x| !(0.0..=1.0).contains(&x)) {
+            return Err("Comparison split must be between 0 and 1".into());
+        }
+        let old = self.gpu.reference.as_ref();
+        if old.and_then(|r| r.split) == split
+            && old.is_some_and(|r| r.difference.is_some()) == difference
+        {
+            return Ok(());
+        }
+        let shader = if difference {
+            Some(match old.and_then(|r| r.difference.as_ref()) {
+                Some(shader) => shader.clone(),
+                None => gpu::Difference::new(&self.gpu)
+                    .map_err(|e| self.device_error("D3D11 difference", e))?,
+            })
+        } else {
+            None
+        };
+        let reference = self
+            .gpu
+            .reference
+            .as_mut()
+            .ok_or("No reference frame pinned")?;
+        let old_shader = std::mem::replace(&mut reference.difference, shader);
         let previous = std::mem::replace(&mut reference.split, split);
         if !self.native_hdr_active()
             && let Err(error) = self.redraw()
         {
             if let Some(reference) = &mut self.gpu.reference {
                 reference.split = previous;
+                reference.difference = old_shader;
             }
             return Err(error);
         }

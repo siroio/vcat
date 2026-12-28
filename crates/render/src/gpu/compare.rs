@@ -4,10 +4,61 @@ use windows::Win32::Foundation::RECT;
 /// The only extra frame ownership is the same Rc used by playback history.
 /// Rasterizer state and divider shader exist only while a reference is pinned.
 pub(crate) struct Reference {
-    picture: Picture,
+    pub(crate) picture: Picture,
+    pub(crate) difference: Option<Difference>,
     pub split: Option<f32>,
     scissor: ID3D11RasterizerState,
     divider: ID3D11PixelShader,
+}
+
+#[derive(Clone)]
+pub(crate) struct Difference {
+    shader: ID3D11PixelShader,
+    constants: ID3D11Buffer,
+}
+
+impl Difference {
+    pub fn new(gpu: &Gpu) -> Result<Self> {
+        let ps = include_bytes!(concat!(env!("OUT_DIR"), "/difference.cso"));
+        let desc = D3D11_BUFFER_DESC {
+            ByteWidth: size_of::<VideoConstants>() as u32,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        Ok(Self {
+            shader: create(|out| unsafe { gpu.device.CreatePixelShader(ps, None, Some(out)) })?,
+            constants: create(|out| unsafe { gpu.device.CreateBuffer(&desc, None, Some(out)) })?,
+        })
+    }
+
+    fn draw(
+        &self,
+        gpu: &Gpu,
+        target: &ID3D11RenderTargetView,
+        current: &Frame,
+        other: &Frame,
+        bounds: D3D11_VIEWPORT,
+    ) {
+        let ctx = &gpu.context;
+        for (buffer, frame) in [(&gpu.constants, current), (&self.constants, other)] {
+            let mut p = frame.constants(gpu.view);
+            p[15] = f32::from(gpu.tone_mapping && frame.info.get().hdr.is_some());
+            unsafe { ctx.UpdateSubresource(buffer, 0, None, p.as_ptr().cast(), 0, 0) };
+        }
+        unsafe {
+            ctx.PSSetConstantBuffers(
+                0,
+                Some(&[Some(gpu.constants.clone()), Some(self.constants.clone())]),
+            );
+            ctx.PSSetShaderResources(2, Some(&other.surface.views));
+        }
+        gpu.draw_surface(target, &current.surface, bounds, &self.shader);
+        // Let a cleared reference release every additional texture and buffer.
+        unsafe {
+            ctx.PSSetShaderResources(2, Some(&[None, None]));
+            ctx.PSSetConstantBuffers(1, Some(&[None]));
+        }
+    }
 }
 
 impl Reference {
@@ -16,6 +67,7 @@ impl Reference {
         if let Some(old) = &gpu.reference {
             return Ok(Self {
                 picture,
+                difference: None,
                 split: Some(0.5),
                 scissor: old.scissor.clone(),
                 divider: old.divider.clone(),
@@ -31,6 +83,7 @@ impl Reference {
         let ps = include_bytes!(concat!(env!("OUT_DIR"), "/divider.cso"));
         Ok(Self {
             picture,
+            difference: None,
             split: Some(0.5),
             scissor: create(|out| unsafe { gpu.device.CreateRasterizerState(&desc, Some(out)) })?,
             divider: create(|out| unsafe { gpu.device.CreatePixelShader(ps, None, Some(out)) })?,
@@ -47,6 +100,10 @@ impl Reference {
         split: f32,
     ) {
         let bounds = current.bounds(w, h);
+        if let Some(diff) = &self.difference {
+            diff.draw(gpu, target, current, &self.picture.0, bounds);
+            return;
+        }
         if split == 0.0 || (bounds.Width < 2.0 && split < 0.5) {
             gpu.draw_frame(target, current, bounds, gpu.view, gpu.tone_mapping);
             return;

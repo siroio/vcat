@@ -77,6 +77,25 @@ fn zoom_and_pan_sample_the_expected_rectangle_without_changing_export() -> Resul
 }
 
 #[test]
+fn difference_is_absolute_rgb_across_two_surfaces_and_preserves_source_export() -> Result<()> {
+    let mut gpu = Gpu::new()?;
+    let pixels = [12, 240, 83, 255];
+    let a = gpu.upload_bgra(&pixels.repeat(18), 6, 3)?;
+    let b = gpu.upload_bgra(&[130, 60, 83, 255].repeat(8), 4, 2)?;
+    let mut reference = Reference::new(&gpu, b)?;
+    reference.difference = Some(Difference::new(&gpu)?);
+    gpu.reference = Some(reference);
+    gpu.view = View::new(2., -0.4, 0.8);
+    assert_eq!(render(&gpu, &a, 8, 4)?, vec![[118, 180, 0, 255]; 32]);
+    assert!(gpu.capture(&a.0)?.rows().flatten().all(|p| p == &pixels));
+    gpu.reference.as_mut().unwrap().picture = Picture(a.0.clone());
+    assert_eq!(render(&gpu, &a, 8, 4)?, vec![[0, 0, 0, 255]; 32]);
+    gpu.reference.as_mut().unwrap().split = None;
+    assert_eq!(render(&gpu, &a, 8, 4)?, vec![pixels; 32]);
+    Ok(())
+}
+
+#[test]
 fn split_matches_unclipped_pixels_with_zoom_pan_and_letterboxing() -> Result<()> {
     let mut gpu = Gpu::new()?;
     gpu.view = View::new(2.5, 0.375, -0.625);
