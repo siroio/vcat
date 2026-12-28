@@ -19,7 +19,7 @@ typedef struct Input {
     int64_t next_us;
 
     int hardware;
-    int64_t frame_us;
+    AVRational frame_period;
     SwsContext *scale;
 
     int rate;
@@ -175,7 +175,7 @@ int vcat_open(Input **out, const char *path, ID3D11Device *device, int rate,
         if (fr.num <= 0 || fr.den <= 0)
             fr = av_make_q(30, 1);
         *fps = av_q2d(fr);
-        d->frame_us = FFMAX(1, av_rescale_q(1, av_inv_q(fr), AV_TIME_BASE_Q));
+        d->frame_period = av_inv_q(fr);
     }
     d->frame = av_frame_alloc();
     d->packet = av_packet_alloc();
@@ -197,7 +197,15 @@ int vcat_seek(Input *d, int64_t time_us) {
     int64_t target = av_rescale_q_rnd(av_sat_add64(time_us, d->origin_us),
                                       AV_TIME_BASE_Q, d->stream->time_base, AV_ROUND_DOWN);
     target = FFMAX(target, d->stream->start_time);
-    int ret = av_seek_frame(d->file, d->stream->index, target, AVSEEK_FLAG_BACKWARD);
+    int ret;
+    if (!d->rate && (d->file->iformat->flags & AVFMT_NOTIMESTAMPS)) {
+        // Elementary streams have no time index. Restart from their first
+        // packet instead of assigning the requested time to an arbitrary frame.
+        ret = av_seek_frame(d->file, -1, 0, AVSEEK_FLAG_BYTE);
+        time_us = 0;
+    } else {
+        ret = av_seek_frame(d->file, d->stream->index, target, AVSEEK_FLAG_BACKWARD);
+    }
     if (ret < 0)
         return ret;
     avcodec_flush_buffers(d->codec);
@@ -236,6 +244,10 @@ static int receive(Input *d) {
 }
 
 static int64_t frame_pts(const Input *d) {
+    // In elementary video, best_effort_timestamp can be a synthesized
+    // decode timestamp offset by a frame of reordering delay.
+    if (!d->rate && (d->file->iformat->flags & AVFMT_NOTIMESTAMPS))
+        return d->next_us;
     int64_t pts = d->frame->best_effort_timestamp;
     if (pts == AV_NOPTS_VALUE)
         pts = d->frame->pts;
@@ -281,9 +293,11 @@ int vcat_video(Input *d, VideoFrame *out) {
     out->sar_num = sar.num;
     out->sar_den = sar.den;
     out->pts_us = frame_pts(d);
-    out->duration_us = src->duration > 0 ?
-        av_rescale_q(src->duration, d->stream->time_base, AV_TIME_BASE_Q) : d->frame_us;
-    d->next_us = av_sat_add64(out->pts_us, out->duration_us);
+    // Preserve fractional frame periods when predicting a missing PTS.
+    AVRational time_base = src->duration > 0 ? d->stream->time_base : d->frame_period;
+    int64_t duration = src->duration > 0 ? src->duration : 1;
+    out->duration_us = av_rescale_q(duration, time_base, AV_TIME_BASE_Q);
+    d->next_us = av_add_stable(AV_TIME_BASE_Q, out->pts_us, time_base, duration);
 
     d->hardware = src->format == AV_PIX_FMT_D3D11;
     if (d->hardware) {
@@ -310,6 +324,11 @@ int vcat_audio(Input *d, int64_t *pts_us, const float **data) {
             return 0;
 
         AVFrame *src = got ? d->frame : NULL;
+        // When a container only stores a channel count, swresample infers a
+        // layout on init. Normalize here too, or each packet appears to change
+        // the layout and resetting the filter drops its delayed samples.
+        if (src && src->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC)
+            av_channel_layout_default(&src->ch_layout, src->ch_layout.nb_channels);
         AVFrame *dst = d->audio;
         av_frame_unref(dst);
         dst->format = AV_SAMPLE_FMT_FLT;
