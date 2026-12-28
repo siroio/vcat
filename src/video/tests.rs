@@ -1,0 +1,353 @@
+use super::*;
+use std::{env, fs, path::PathBuf, process::Command, thread};
+use windows::{
+    Win32::{Foundation::HWND, UI::WindowsAndMessaging::*},
+    core::w,
+};
+
+struct Hidden(HWND);
+
+impl Hidden {
+    fn new() -> Result<Self, String> {
+        // No WS_VISIBLE, activation, desktop capture or app window required.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1120,
+                630,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(Self(hwnd))
+    }
+
+    fn presenter(&self) -> Result<Presenter, String> {
+        // SAFETY: Hidden owns the live parent on this thread until after drop.
+        let mut display = unsafe { Presenter::new(self.0.0 as isize)? };
+        display.resize(0, 0, 1120, 630)?;
+        assert!(!unsafe { IsWindowVisible(self.0) }.as_bool());
+        Ok(display)
+    }
+}
+
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+struct Clip(PathBuf);
+
+impl Clip {
+    fn generate(name: &str, options: &[&str]) -> Self {
+        let path = env::temp_dir().join(format!("vcat-rewind-{}-{name}.mkv", std::process::id()));
+        let ffmpeg = env::var_os("FFMPEG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .ancestors()
+                    .map(|p| p.join(".local/ffmpeg-master-latest-win64-lgpl-shared"))
+                    .find(|p| p.is_dir())
+            })
+            .map(|p| p.join("bin/ffmpeg.exe"))
+            .unwrap_or_else(|| PathBuf::from("ffmpeg.exe"));
+        let result = Command::new(ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x96:r=25:d=4",
+            ])
+            .args(options)
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Self(path)
+    }
+}
+
+impl Drop for Clip {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn at(movie: &Movie, n: u64, us: i64, repeat: usize) {
+    let current = movie.current().unwrap();
+    assert_eq!(
+        (current.number, current.us, current.occurrence()),
+        (Some(n), us, repeat)
+    );
+}
+
+fn idle(movie: &mut Movie, display: &mut Presenter) {
+    let mut turns = 0;
+    while movie.preroll_pending() {
+        let before = movie.current().unwrap().stamp();
+        movie.preroll(display);
+        assert_eq!(movie.current().unwrap().stamp(), before);
+        turns += 1;
+        assert!(turns < 1000, "idle work did not stop");
+    }
+}
+
+#[test]
+fn duplicate_pts_seek_and_reverse_with_and_without_history() -> Result<(), String> {
+    let clip = Clip::generate(
+        "duplicates",
+        &[
+            "-vf",
+            "setpts=floor(N/2)*2",
+            "-fps_mode",
+            "passthrough",
+            "-c:v",
+            "ffv1",
+            "-g",
+            "20",
+        ],
+    );
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    for slots in [0, 5] {
+        let movie = &mut Movie::open(&clip.0, &Config::default(), display, false)?;
+        let bytes = movie.current().unwrap().image.bytes();
+        movie.history.set_budget(bytes * slots);
+        assert_eq!(movie.known_time(0), None);
+        assert_eq!(movie.known_time(1), Some(0));
+        assert_eq!(movie.known_time(2), None);
+        assert!(!movie.preroll_pending());
+        movie.seek(2_560_000, display)?;
+        assert_eq!(movie.current().unwrap().number, None);
+        movie.step(3, display)?;
+        if slots > 0 {
+            movie.step(-2, display)?;
+        }
+        let n = if slots > 0 { 66 } else { 68 };
+        movie.identify_current(0);
+        movie.identify_current(1);
+        assert_eq!(movie.current().unwrap().number, None);
+        movie.identify_current(n);
+        movie.identify_current(n + 1);
+        at(movie, n, (n as i64 - 1) / 2 * 80_000, 1);
+        movie.step(4, display)?;
+        at(movie, n + 4, (n as i64 + 3) / 2 * 80_000, 1);
+        movie.seek_occurrence(2_560_000, 1, Some(66), display)?;
+        at(movie, 66, 2_560_000, 1);
+        assert_eq!(movie.known_time(2), None);
+        movie.step(6, display)?;
+        at(movie, 72, 2_800_000, 1);
+        for n in (45..72).rev() {
+            movie.step(-1, display)?;
+            at(movie, n, (n as i64 - 1) / 2 * 80_000, (n as usize - 1) % 2);
+            idle(movie, display);
+            assert!(movie.history.extra_bytes() <= slots * bytes);
+        }
+        assert_eq!(movie.preroll_hits > 0, slots > 0);
+        movie.step(5, display)?;
+        at(movie, 50, 1_920_000, 1);
+        movie.seek_occurrence(0, 1, Some(2), display)?;
+        at(movie, 2, 0, 1);
+        movie.step(-1, display)?;
+        at(movie, 1, 0, 0);
+        movie.step(85, display)?;
+        at(movie, 86, 3_360_000, 1);
+        let before = movie.refills;
+        movie.step(-72, display)?;
+        at(movie, 14, 480_000, 1);
+        assert_eq!(movie.refills, before + 1);
+        movie.step(-1000, display)?;
+        at(movie, 1, 0, 0);
+        movie.step(1000, display)?;
+        at(movie, 100, 3_920_000, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn b_frames_reverse_at_partial_and_full_idle_boundaries() -> Result<(), String> {
+    let clip = Clip::generate("reordered", &["-c:v", "mpeg4", "-bf", "2", "-g", "80"]);
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let movie = &mut Movie::open(&clip.0, &Config::default(), display, false)?;
+    let bytes = movie.current().unwrap().image.bytes();
+    for turns in [0, 1, 50, 53, 60, 200] {
+        movie.history.set_budget(6 * bytes);
+        movie.seek(0, display)?;
+        movie.step(60, display)?;
+        for _ in 0..6 {
+            movie.step(-1, display)?;
+        }
+        for _ in 0..turns {
+            movie.preroll(display);
+        }
+        at(movie, 55, 2_160_000, 0);
+        if turns == 53 {
+            movie.history.set_budget(0);
+        }
+        movie.step(8, display)?;
+        at(movie, 63, 2_480_000, 0);
+        movie.step(-1, display)?;
+        movie.step(-1, display)?;
+        movie.preroll(display);
+        movie.play();
+        idle(movie, display);
+        movie.pause();
+        movie.step(9, display)?;
+        at(movie, 70, 2_760_000, 0);
+    }
+    movie.step(-1, display)?;
+    movie.step(-1, display)?;
+    movie.preroll(display);
+    movie.history.set_budget(0);
+    idle(movie, display);
+    movie.step(-1, display)?;
+    at(movie, 67, 2_640_000, 0);
+    movie.step(5, display)?;
+    at(movie, 72, 2_840_000, 0);
+    Ok(())
+}
+
+#[test]
+fn sparse_vfr_preroll_preserves_nearest_predecessor() -> Result<(), String> {
+    let clip = Clip::generate(
+        "sparse",
+        &[
+            "-vf",
+            "select='not(mod(n,25))'",
+            "-fps_mode",
+            "passthrough",
+            "-c:v",
+            "ffv1",
+        ],
+    );
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    for slots in [0, 2] {
+        let movie = &mut Movie::open(&clip.0, &Config::default(), display, false)?;
+        movie
+            .history
+            .set_budget(movie.current().unwrap().image.bytes() * slots);
+        movie.step(3, display)?;
+        for n in [3, 2, 1] {
+            movie.step(-1, display)?;
+            at(movie, n, (n as i64 - 1) * 1_000_000, 0);
+            idle(movie, display);
+        }
+        movie.step(3, display)?;
+        at(movie, 4, 3_000_000, 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires VCAT_REVERSE_PROBE pointing to a 30 fps clip with at least 171 frames"]
+fn measure_rewind() -> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let rate = env::var("VCAT_REVERSE_FPS")
+        .unwrap_or_default()
+        .parse::<u32>()
+        .unwrap_or(0);
+    let interval = Duration::from_secs_f64(if rate == 0 {
+        0.0
+    } else {
+        1.0 / f64::from(rate)
+    });
+    let mut config = Config::default();
+    config.frame_limit_mib = 128;
+    let movie = &mut Movie::open(&path, &config, display, false)?;
+    let start = Instant::now();
+    movie.step(170, display)?;
+    let forward = start.elapsed();
+    at(movie, 171, 5_666_667, 0);
+    let mut peak = movie.history.extra_bytes();
+    let mut hits = Vec::new();
+    let mut misses = Vec::new();
+    let mut worst_idle = Duration::ZERO;
+    let start = Instant::now();
+    for i in 1..=150 {
+        let prev = movie.refills;
+        let due = start + interval * (i - 1);
+        if rate != 0 {
+            while Instant::now() < due && movie.preroll_pending() {
+                let before = Instant::now();
+                movie.preroll(display);
+                worst_idle = worst_idle.max(before.elapsed());
+                peak = peak.max(movie.history.extra_bytes());
+            }
+            thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+        let before = Instant::now();
+        movie.step(-1, display)?;
+        let ms = if rate == 0 {
+            before.elapsed()
+        } else {
+            due.elapsed()
+        }
+        .as_secs_f64()
+            * 1e3;
+        if ms > 20.0 || movie.refills > prev {
+            eprintln!(
+                "-{i}: {ms:.2}ms cmd={:.2?} available={} fills={} prepared={}",
+                before.elapsed(),
+                movie.history.before(),
+                movie.refills,
+                movie.prerolls
+            );
+        }
+        if movie.refills > prev {
+            misses.push(ms);
+        } else {
+            hits.push(ms);
+        }
+        let n = 171 - i;
+        at(
+            movie,
+            u64::from(n),
+            ((i64::from(n) - 1) * 1_000_000 + 15) / 30,
+            0,
+        );
+        peak = peak.max(movie.history.extra_bytes());
+    }
+    let total = start.elapsed();
+    assert!(peak <= 128 * 1024 * 1024);
+    assert_eq!(hits.len(), movie.cache_hits);
+    hits.sort_by(f64::total_cmp);
+    misses.sort_by(f64::total_cmp);
+    let pct = |p| hits[(hits.len() - 1) * p / 100];
+    eprintln!(
+        "{:?} hw={} rate={rate} forward={forward:.1?} reversed={total:.2?} peak={peak} hits={} p50={:.2}ms p95={:.2}ms max={:.2}ms idle-max={worst_idle:.2?} prerolls={} used={} misses={misses:.1?}",
+        movie.size,
+        movie.decoder.hardware(),
+        hits.len(),
+        pct(50),
+        pct(95),
+        pct(100),
+        movie.prerolls,
+        movie.preroll_hits
+    );
+    movie.step(150, display)?;
+    let before = Instant::now();
+    movie.step(-150, display)?;
+    eprintln!("step -150 = {:.2?}", before.elapsed());
+    at(movie, 21, 666_667, 0);
+    Ok(())
+}

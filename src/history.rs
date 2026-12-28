@@ -8,10 +8,11 @@ pub fn available_history(limit: usize, current: usize, budget: u64, usage: u64) 
     limit.min(budget.saturating_sub(reserved).saturating_sub(other) as usize)
 }
 
-/// Consecutive frames in presentation order. The cursor moves independently
-/// from the decoder, which is always positioned just beyond the tail.
+/// Consecutive frames in presentation order. During a reverse scan, earlier
+/// pictures share the same budget but stay hidden until the gap is closed.
 pub struct History<T> {
     frames: VecDeque<(T, usize)>,
+    earlier: VecDeque<(T, usize)>,
     cursor: usize,
     bytes: usize,
     budget: usize,
@@ -21,6 +22,7 @@ impl<T> History<T> {
     pub fn new(budget: usize) -> Self {
         Self {
             frames: VecDeque::new(),
+            earlier: VecDeque::new(),
             cursor: 0,
             bytes: 0,
             budget,
@@ -32,16 +34,29 @@ impl<T> History<T> {
     pub fn next(&self) -> Option<&T> {
         self.frames.get(self.cursor + 1).map(|(frame, _)| frame)
     }
+    pub fn first(&self) -> Option<&T> {
+        self.frames.front().map(|(frame, _)| frame)
+    }
+    pub fn last(&self) -> Option<&T> {
+        self.frames.back().map(|(frame, _)| frame)
+    }
+    pub fn before(&self) -> usize {
+        self.cursor
+    }
+    pub fn after(&self) -> usize {
+        self.frames.len().saturating_sub(self.cursor + 1)
+    }
+    pub fn capacity(&self) -> usize {
+        self.frames.back().map_or(0, |f| self.budget / f.1.max(1))
+    }
+    pub fn newest_first(&mut self) -> impl Iterator<Item = &mut T> {
+        self.frames.iter_mut().rev().map(|(frame, _)| frame)
+    }
     pub fn extra_bytes(&self) -> usize {
         self.bytes - self.frames.get(self.cursor).map_or(0, |p| p.1)
     }
     pub fn at_end(&self) -> bool {
         self.cursor + 1 >= self.frames.len()
-    }
-    pub fn can_keep_previous(&self) -> bool {
-        self.frames
-            .back()
-            .is_some_and(|(_, bytes)| *bytes <= self.budget)
     }
     pub fn advance(&mut self, back: bool) -> bool {
         match (back, self.cursor, self.at_end()) {
@@ -58,6 +73,7 @@ impl<T> History<T> {
     }
     pub fn clear(&mut self) {
         self.frames.clear();
+        self.earlier.clear();
         self.cursor = 0;
         self.bytes = 0;
     }
@@ -74,10 +90,55 @@ impl<T> History<T> {
         self.trim(self.budget);
     }
     pub fn trim(&mut self, limit: usize) {
+        while !self.earlier.is_empty() && self.extra_bytes() > limit {
+            self.bytes -= self.earlier.pop_front().unwrap().1;
+        }
         while self.cursor > 0 && self.extra_bytes() > limit {
             self.bytes -= self.frames.pop_front().unwrap().1;
             self.cursor -= 1;
         }
+    }
+
+    /// Keep one frame for an immediate direction change until the cursor
+    /// reaches the front. Older staged frames can roll out on dense VFR.
+    pub fn can_stage(&self) -> bool {
+        self.cursor == 0 || self.cursor + self.earlier.len() + 1 < self.capacity()
+    }
+
+    pub fn stage(&mut self, frame: T, bytes: usize) -> bool {
+        if !self.can_stage()
+            || self.frames.front().is_none_or(|f| f.1 != bytes)
+            || self.budget < bytes
+        {
+            return false;
+        }
+        if !self.at_end() && self.extra_bytes().saturating_add(bytes) > self.budget {
+            self.bytes -= self.frames.pop_back().unwrap().1;
+        }
+        self.earlier.push_back((frame, bytes));
+        self.bytes += bytes;
+        self.trim(self.budget);
+        true
+    }
+
+    pub fn cancel_stage(&mut self) {
+        for (_, bytes) in self.earlier.drain(..) {
+            self.bytes -= bytes;
+        }
+    }
+
+    pub fn finish_stage(&mut self) -> bool {
+        if self.earlier.is_empty() || self.cursor != 0 {
+            return false;
+        }
+        // The decoder has reached the displayed frame, which is the new tail.
+        while self.frames.len() > 1 {
+            self.bytes -= self.frames.pop_back().unwrap().1;
+        }
+        self.cursor += self.earlier.len();
+        self.earlier.append(&mut self.frames);
+        std::mem::swap(&mut self.frames, &mut self.earlier);
+        true
     }
 }
 
@@ -146,5 +207,49 @@ mod tests {
         h.append(3, 3);
         assert_eq!(h.extra_bytes(), 0);
         assert!(!h.advance(true));
+    }
+
+    #[test]
+    fn staged_history_is_invisible_until_complete_and_shares_the_budget() {
+        let mut h = History::new(8);
+        for i in 5..=9 {
+            h.append(i, 2);
+        }
+        assert!(!h.stage(1, 2));
+        for _ in 0..2 {
+            assert!(h.advance(true));
+        }
+        assert!(h.stage(0, 2));
+        assert!(!h.can_stage());
+        assert_eq!(h.next(), Some(&8));
+        assert!(!h.finish_stage());
+        for _ in 0..2 {
+            assert!(h.advance(true));
+        }
+        assert!(!h.stage(1, 3));
+        for i in 1..5 {
+            assert!(h.stage(i, 2));
+            assert!(!h.advance(true));
+            assert_eq!(h.current(), Some(&5));
+            assert!(h.extra_bytes() <= 8);
+        }
+        h.set_budget(4);
+        assert!(h.finish_stage());
+        assert_eq!(h.before(), 2);
+        assert_eq!(h.current(), Some(&5));
+        assert!(h.advance(true));
+        assert_eq!(h.current(), Some(&4));
+        assert!(h.advance(true));
+        assert_eq!(h.current(), Some(&3));
+        assert!(!h.advance(true));
+        assert!(h.stage(2, 2));
+        h.cancel_stage();
+        assert!(!h.finish_stage());
+        assert!(h.extra_bytes() <= 4);
+        assert!(h.stage(2, 2));
+        h.set_budget(0);
+        assert!(!h.finish_stage());
+        assert!(!h.stage(2, 2));
+        assert_eq!(h.current(), Some(&3));
     }
 }
