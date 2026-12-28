@@ -119,6 +119,7 @@ impl Config {
         set("playback", "speed", (f64::from(self.speed) / 100.).into())?;
         set("playback", "repeat", self.repeat.to_string().into())?;
         set("audio", "track", self.audio_track.to_string().into())?;
+        set("audio", "layout", self.audio_layout.name().into())?;
         set(
             "audio",
             "device",

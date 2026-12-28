@@ -39,7 +39,12 @@ unsafe extern "C" {
     fn vcat_hardware(decoder: *mut c_void) -> c_int;
     fn vcat_video(decoder: *mut c_void, frame: *mut Frame, output: VideoOutput) -> c_int;
     fn vcat_thumbnail(decoder: *mut c_void, frame: *mut Frame, target_us: i64) -> c_int;
-    fn vcat_audio(decoder: *mut c_void, pts_us: *mut i64, samples: *mut *const f32) -> c_int;
+    fn vcat_audio(
+        decoder: *mut c_void,
+        mask: u32,
+        pts_us: *mut i64,
+        samples: *mut *const f32,
+    ) -> c_int;
     fn av_frame_free(frame: *mut *mut c_void);
     fn av_strerror(code: c_int, buf: *mut c_char, len: usize) -> c_int;
 }
@@ -342,6 +347,7 @@ mod tempo;
 pub use tempo::AudioStream;
 
 pub struct AudioDecoder {
+    mask: u32,
     input: Input,
     // Wide arithmetic keeps i64 PTS × sample rate in range.
     rate: i128,
@@ -351,7 +357,7 @@ pub struct AudioDecoder {
 
 pub struct AudioFrame {
     pub pts_us: i64,
-    /// Interleaved left and right samples at the requested sample rate.
+    /// Interleaved samples in ascending speaker-mask order at the requested rate.
     pub samples: Vec<f32>,
 }
 
@@ -362,6 +368,18 @@ impl AudioDecoder {
 
     /// Select one available audio track by one-based number or use FFmpeg's default.
     pub fn open_track(path: &Path, sample_rate: u32, track: Option<usize>) -> Result<Self, String> {
+        Self::open_mask(path, sample_rate, track, 3)
+    }
+
+    fn open_mask(
+        path: &Path,
+        sample_rate: u32,
+        track: Option<usize>,
+        mask: u32,
+    ) -> Result<Self, String> {
+        if mask == 0 || mask > 0x3ffff || mask.count_ones() > 8 {
+            return Err("Expected one to eight standard speaker positions".into());
+        }
         let track = match track {
             None => 0,
             Some(0) => return Err("Audio tracks start at 1".into()),
@@ -374,6 +392,7 @@ impl AudioDecoder {
         let input = unsafe { Input::open(path, ptr::null_mut(), rate, track, 0) }?;
         Ok(Self {
             input,
+            mask,
             rate: i128::from(sample_rate),
             trim_before: 0,
             next_sample: None,
@@ -399,7 +418,7 @@ impl AudioDecoder {
         loop {
             let mut pts_us = 0;
             let mut samples = ptr::null();
-            let count = unsafe { vcat_audio(self.input.raw, &mut pts_us, &mut samples) };
+            let count = unsafe { vcat_audio(self.input.raw, self.mask, &mut pts_us, &mut samples) };
             let count = check(count, "Decode audio")? as usize;
             if count == 0 {
                 return Ok(None);
@@ -422,11 +441,12 @@ impl AudioDecoder {
             // Round up so floor(pts_us * rate / 1e6) recovers the exact sample.
             let pts_us = i64::try_from((first * 1_000_000 + self.rate - 1) / self.rate)
                 .map_err(|_| "Audio timestamp out of range")?;
-            // The C context owns this stereo buffer until its next decode.
-            let data = unsafe { slice::from_raw_parts(samples, count * 2) };
+            let channels = self.mask.count_ones() as usize;
+            // The C context owns this packed f32 buffer and verifies its mask.
+            let data = unsafe { slice::from_raw_parts(samples, count * channels) };
             return Ok(Some(AudioFrame {
                 pts_us,
-                samples: data[skip * 2..].to_vec(),
+                samples: data[skip * channels..].to_vec(),
             }));
         }
     }

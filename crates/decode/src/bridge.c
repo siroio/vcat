@@ -539,7 +539,7 @@ int vcat_thumbnail(Input *d, VideoFrame *out, int64_t target_us) {
     return 1;
 }
 
-int vcat_audio(Input *d, int64_t *pts_us, const float **data) {
+int vcat_audio(Input *d, unsigned mask, int64_t *pts_us, const float **data) {
     for (;;) {
         int got = receive(d);
         if (got < 0)
@@ -557,7 +557,9 @@ int vcat_audio(Input *d, int64_t *pts_us, const float **data) {
         av_frame_unref(dst);
         dst->format = AV_SAMPLE_FMT_FLT;
         dst->sample_rate = d->rate;
-        av_channel_layout_default(&dst->ch_layout, 2);
+        if (av_channel_layout_from_mask(&dst->ch_layout, mask) < 0 ||
+            dst->ch_layout.nb_channels > 8)
+            return AVERROR(EINVAL);
 
         // The pending filter delay belongs to the preceding input frame.
         *pts_us = d->next_us;
@@ -573,6 +575,9 @@ int vcat_audio(Input *d, int64_t *pts_us, const float **data) {
         }
         if (ret < 0)
             return ret;
+        if (dst->format != AV_SAMPLE_FMT_FLT || dst->ch_layout.order != AV_CHANNEL_ORDER_NATIVE ||
+            dst->ch_layout.u.mask != mask)
+            return AVERROR_INVALIDDATA;
         if (!dst->nb_samples && got)
             continue;
         d->next_us = av_sat_add64(*pts_us, av_rescale(dst->nb_samples, AV_TIME_BASE, d->rate));

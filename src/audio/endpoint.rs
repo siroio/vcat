@@ -59,7 +59,7 @@ pub(super) fn list() -> Result<Vec<(String, String)>> {
     Ok(outputs)
 }
 
-fn device_id(device: &IMMDevice) -> Option<String> {
+pub(super) fn device_id(device: &IMMDevice) -> Option<String> {
     // GetId allocates a NUL-terminated UTF-16 string with the COM task allocator.
     unsafe {
         let raw = device.GetId().ok()?;

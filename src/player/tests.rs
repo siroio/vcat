@@ -79,10 +79,24 @@ fn clip(path: &Path, duplicates: bool) {
         "lavfi",
         "-i",
         "testsrc2=s=320x192:r=25:d=8",
-        "-an",
     ]);
     if duplicates {
-        generate.args(["-vf", "setpts=floor(N/2)*2", "-fps_mode", "passthrough"]);
+        generate.args([
+            "-an",
+            "-vf",
+            "setpts=floor(N/2)*2",
+            "-fps_mode",
+            "passthrough",
+        ]);
+    } else {
+        generate.args([
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo:d=8",
+            "-c:a",
+            "aac",
+        ]);
     }
     let output = generate
         .args(["-c:v", "libopenh264", "-b:v", "2M", "-g", "25"])
@@ -312,12 +326,21 @@ fn exercise(dir: &Path) {
     assert_eq!(p.run("get markers"), markers);
     p.run("mark-go 2");
     p.frame(42, 1_600_000);
+    // Exercise a real replacement swap chain and decoder without resetting
+    // any physical adapter or stealing focus from the desktop.
+    let notices = p.handle.snapshot().notice.0;
+    p.handle.tx.send(Action::RecreateVideo).unwrap();
+    p.until(|s| s.notice.0 != notices);
+    p.frame(42, 1_600_000);
+    assert!(!p.handle.snapshot().playing);
+    assert_eq!(p.run("get markers"), markers);
     p.run("mark-prev");
     p.frame(41, 1_600_000);
     p.run("playlist-remove 1");
     assert_eq!(p.run("get count"), "1");
     assert!(first.is_file());
     exercise_profiles(&p);
+    exercise_recovery(&p, dir, &first);
     assert!(!unsafe { IsWindowVisible(p.parent) }.as_bool());
 }
 
@@ -381,4 +404,70 @@ fn exercise_profiles(p: &Session) {
     p.run("profile-delete 動画 確認");
     assert_eq!(p.run("get profiles"), "default");
     assert!(!p.handle.snapshot().dirty);
+}
+
+fn exercise_recovery(p: &Session, dir: &Path, first: &Path) {
+    let queue = dir.join("queue");
+    fs::create_dir(&queue).unwrap();
+    let a = queue.join("01.mp4");
+    let b = queue.join("02.mkv");
+    let c = queue.join("03.mp4");
+    fs::copy(first, &a).unwrap();
+    fs::write(&b, []).unwrap();
+    fs::copy(first, &c).unwrap();
+    p.run("panel off");
+    p.run(&format!("open {}", queue.display()));
+    p.run("seek 7.96");
+    p.run("play");
+    p.until(|s| s.index == 3 && s.playing);
+    p.run("pause");
+    assert_eq!(p.run("get skipped"), "1");
+    p.run("mute");
+    if crate::audio::output_devices().is_ok_and(|v| !v.is_empty()) {
+        p.run("audio-track auto");
+        assert_eq!(p.run("get audio"), "true");
+        assert_eq!(p.run("get audio-channels"), "2");
+        assert_eq!(p.run("get audio-rate"), "48000");
+        p.run("audio-layout native");
+        assert_eq!(p.run("get audio-layout"), "native");
+        for (layout, count) in [("5.1", "6"), ("7.1", "8")] {
+            let old = p.run("get audio-layout");
+            if p.send(&format!("audio-layout {layout}")).is_ok() {
+                assert_eq!(p.run("get audio-channels"), count);
+                p.run("play");
+                p.until(|s| s.playing && s.position > 80_000);
+                p.run("pause");
+            } else {
+                assert_eq!(p.run("get audio-layout"), old);
+            }
+        }
+        p.run("audio-layout stereo");
+        let notices = p.handle.snapshot().notice.0;
+        p.handle.tx.send(Action::InvalidateAudio).unwrap();
+        p.until(|s| s.audio && s.notice.0 != notices);
+        assert!(p.handle.snapshot().muted);
+        p.run("audio-track off");
+    }
+    assert!(
+        p.send(&format!("open {}", b.display()))
+            .unwrap_err()
+            .contains("02.mkv")
+    );
+    assert_eq!(p.run("get skipped"), "0");
+    p.run("next");
+    assert_eq!(p.run("get index"), "3");
+    p.run("repeat all");
+    let invalid = queue.join("bad");
+    fs::create_dir(&invalid).unwrap();
+    for name in ["1.mp4", "2.mkv", "3.mp4"] {
+        fs::write(invalid.join(name), []).unwrap();
+    }
+    assert!(p.send(&format!("open {}", invalid.display())).is_err());
+    assert_eq!(p.run("get skipped"), "3");
+    assert_eq!(p.run("get index"), "3");
+    p.run(&format!("open {}", c.display()));
+    p.run("seek 7.96");
+    p.run("play");
+    p.until(|s| s.index == 1 && s.playing);
+    p.run("pause");
 }

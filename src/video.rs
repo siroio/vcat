@@ -7,7 +7,10 @@ use vcat_controls::{Config, Track};
 use vcat_decode::{Decoder, Frame};
 use vcat_render::{Picture, Presenter};
 
-use crate::{audio::Audio, history::History};
+use crate::{
+    audio::{Audio, AudioError},
+    history::History,
+};
 
 mod reverse;
 #[cfg(test)]
@@ -56,6 +59,7 @@ pub struct Movie {
     pending: Option<Frame>,
     pub size: (u32, u32),
     pub audio: Option<Audio>,
+    pub retry_output: bool,
     pub audio_tracks: Arc<[String]>,
     speed: f64,
     audio_offset: i64,
@@ -73,20 +77,39 @@ pub struct Movie {
 
 impl Movie {
     pub fn open(path: &Path, config: &Config, display: &mut Presenter) -> Result<Self, String> {
+        let (decoder, first) = Self::read_first(path, config.hwdec, display)?;
+        Self::from_first(decoder, first, config, display)
+    }
+
+    /// Only failures up to the first decoded picture can be skipped by the
+    /// playlist. A failed GPU upload/present is not a broken media file.
+    pub fn read_first(
+        path: &Path,
+        hwdec: bool,
+        display: &Presenter,
+    ) -> Result<(Decoder, Frame), String> {
         let open = |device| -> Result<_, String> {
             // SAFETY: The presenter outlives the decoder; both run on this thread.
             let mut decoder = unsafe { Decoder::open(path, device)? };
             let first = decoder.next_frame()?.ok_or("No video frames")?;
             Ok((decoder, first))
         };
-        let (decoder, first) = if config.hwdec {
+        if hwdec {
             open(display.device()).or_else(|err| {
                 eprintln!("Hardware decode unavailable ({err}), retrying on CPU");
                 open(std::ptr::null_mut())
-            })?
+            })
         } else {
-            open(std::ptr::null_mut())?
-        };
+            open(std::ptr::null_mut())
+        }
+    }
+
+    pub fn from_first(
+        decoder: Decoder,
+        first: Frame,
+        config: &Config,
+        display: &mut Presenter,
+    ) -> Result<Self, String> {
         let audio_tracks = decoder.audio_tracks().into();
         let mut movie = Self {
             audio_tracks,
@@ -98,6 +121,7 @@ impl Movie {
             size: (0, 0),
             clock: None,
             audio: None,
+            retry_output: false,
             prefix: Vec::new(),
             next_number: Some(1),
             reverse: Reverse::default(),
@@ -127,19 +151,24 @@ impl Movie {
             _ => None,
         };
         let speed = f64::from(config.speed) / 100.;
+        let mut retry_output = false;
         let mut audio =
             if enabled && !self.audio_tracks.is_empty() && config.audio_track != Track::Off {
-                let output = match config.audio_device.as_deref() {
-                    None => Audio::open(path, track, speed),
-                    Some(id) => Audio::open_on(path, track, speed, Some(id)),
-                };
+                let output = Audio::open_on(
+                    path,
+                    track,
+                    speed,
+                    config.audio_device.as_deref(),
+                    config.audio_layout,
+                );
                 match output {
                     Ok(mut a) => {
                         a.set_volume(config.volume, config.muted);
                         Some(a)
                     }
-                    Err(e) if explicit_track || self.audio.is_some() => return Err(e),
+                    Err(e) if explicit_track || self.audio.is_some() => return Err(e.to_string()),
                     Err(e) => {
+                        retry_output = matches!(e, AudioError::Device(_));
                         eprintln!("Audio unavailable: {e}");
                         None
                     }
@@ -149,13 +178,16 @@ impl Movie {
             };
         let offset = i64::from(config.audio_delay) * 1000;
         if self.playing() {
-            let pos = self.current().map_or(0, |sample| sample.us);
+            let pos = self.media_time();
             if let Some(output) = &mut audio {
-                output.start(pos.saturating_sub(offset))?;
+                output
+                    .start(pos.saturating_sub(offset))
+                    .map_err(|e| e.to_string())?;
             }
             self.clock = Some((Instant::now(), pos));
         }
         self.audio = audio;
+        self.retry_output = retry_output;
         self.speed = speed;
         self.audio_offset = offset;
         Ok(())
@@ -315,6 +347,7 @@ impl Movie {
             && let Err(err) = a.start(pos.saturating_sub(self.audio_offset))
         {
             eprintln!("Audio unavailable: {err}");
+            self.retry_output = matches!(err, AudioError::Device(_));
             self.audio = None;
         }
         self.clock = Some((Instant::now(), pos));
@@ -332,6 +365,7 @@ impl Movie {
                 Ok(None) => (),
                 Err(err) => {
                     eprintln!("Audio device error: {err}");
+                    self.retry_output = matches!(err, AudioError::Device(_));
                     self.audio = None;
                 }
             }
