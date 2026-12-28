@@ -1,0 +1,228 @@
+//! Direct FFmpeg decoding. Each decoder owns a local file handle and is driven
+//! on its caller's thread. Audio and video share the video stream's time origin.
+
+use std::{
+    ffi::{CStr, CString, c_char, c_int, c_void},
+    path::Path,
+    ptr, slice,
+};
+
+unsafe extern "C" {
+    fn vcat_open(
+        decoder: *mut *mut c_void,
+        path: *const c_char,
+        device: *mut c_void,
+        audio_rate: c_int,
+        duration_us: *mut i64,
+        fps: *mut f64,
+    ) -> c_int;
+    fn vcat_close(decoder: *mut c_void);
+    fn vcat_seek(decoder: *mut c_void, time_us: i64) -> c_int;
+    fn vcat_hardware(decoder: *mut c_void) -> c_int;
+    fn vcat_video(decoder: *mut c_void, frame: *mut Frame) -> c_int;
+    fn vcat_audio(decoder: *mut c_void, pts_us: *mut i64, samples: *mut *const f32) -> c_int;
+    fn av_frame_free(frame: *mut *mut c_void);
+    fn av_strerror(code: c_int, buf: *mut c_char, len: usize) -> c_int;
+}
+
+fn check(code: c_int, operation: &str) -> Result<c_int, String> {
+    if code >= 0 {
+        return Ok(code);
+    }
+    let mut buf = [0; 128];
+    // av_strerror always writes a terminated string, including on failure.
+    unsafe { av_strerror(code, buf.as_mut_ptr(), buf.len()) };
+    let reason = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
+    Err(format!("{operation}: {reason} ({code})"))
+}
+
+struct Input {
+    raw: *mut c_void,
+    duration_us: i64,
+    fps: f64,
+}
+
+impl Input {
+    unsafe fn open(path: &Path, device: *mut c_void, rate: c_int) -> Result<Self, String> {
+        let path = path.to_str().ok_or("Invalid Unicode in file path")?;
+        let name = CString::new(path).map_err(|_| "NUL in file path")?;
+        let mut input = Self {
+            raw: ptr::null_mut(),
+            duration_us: 0,
+            fps: 0.,
+        };
+        // Once allocated, even a partially initialized context belongs to input.
+        let status = unsafe {
+            vcat_open(
+                &mut input.raw,
+                name.as_ptr(),
+                device,
+                rate,
+                &mut input.duration_us,
+                &mut input.fps,
+            )
+        };
+        check(status, "Open media").map_err(|e| format!("{path}: {e}"))?;
+        Ok(input)
+    }
+
+    fn seek(&mut self, time_us: i64) -> Result<(), String> {
+        check(unsafe { vcat_seek(self.raw, time_us.max(0)) }, "Seek")?;
+        Ok(())
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        unsafe { vcat_close(self.raw) };
+    }
+}
+
+pub struct Decoder(Input);
+
+impl Decoder {
+    /// Open the best video stream. Pass null to force CPU decoding.
+    ///
+    /// # Safety
+    /// A non-null device must be a valid ID3D11Device for the duration of
+    /// this call. The decoder enables multithread protection on its immediate
+    /// context and retains its own COM reference when using D3D11VA.
+    pub unsafe fn open(path: &Path, device: *mut c_void) -> Result<Self, String> {
+        unsafe { Input::open(path, device, 0) }.map(Self)
+    }
+
+    /// Decode one frame in presentation order, including delayed frames at EOF.
+    pub fn next_frame(&mut self) -> Result<Option<Frame>, String> {
+        let mut frame = Frame::default();
+        let status = unsafe { vcat_video(self.0.raw, &mut frame) };
+        Ok((check(status, "Decode video")? > 0).then_some(frame))
+    }
+
+    /// Seek to a keyframe at or before the target. Decode forward for an exact position.
+    pub fn seek(&mut self, time_us: i64) -> Result<(), String> {
+        self.0.seek(time_us)
+    }
+
+    pub fn duration_us(&self) -> Option<i64> {
+        (self.0.duration_us > 0).then_some(self.0.duration_us)
+    }
+
+    /// Nominal rate for timing estimates. Frame identity comes from decode order and PTS.
+    pub fn fps(&self) -> f64 {
+        self.0.fps
+    }
+
+    /// Before the first frame, reports whether D3D11VA was requested successfully.
+    /// After that, reports the actual most recent frame format.
+    pub fn hardware(&self) -> bool {
+        unsafe { vcat_hardware(self.0.raw) != 0 }
+    }
+}
+
+/// Owns one FFmpeg frame. Copy textures into renderer storage before caching
+/// to avoid exhausting the decoder's fixed-size array of output surfaces.
+#[repr(C)]
+#[derive(Default)]
+pub struct Frame {
+    owner: *mut c_void,
+    texture: *mut c_void,
+    bytes: *const u8,
+    len: usize,
+    index: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pts_us: i64,
+    pub duration_us: i64,
+    /// FFmpeg AVColorSpace and AVColorRange for the original video.
+    pub color_space: i32,
+    pub color_range: i32,
+    /// Sample aspect ratio, or a zero numerator when unspecified.
+    pub sar_num: i32,
+    pub sar_den: i32,
+}
+
+impl Frame {
+    /// Borrow the ID3D11Texture2D and array slice until this frame is dropped.
+    pub fn d3d11(&self) -> Option<(*mut c_void, u32)> {
+        (!self.texture.is_null()).then_some((self.texture, self.index))
+    }
+
+    /// Tightly packed BGRA8, top row first. Hardware surfaces stay on the GPU.
+    pub fn bgra(&self) -> Option<&[u8]> {
+        // The private byte count is independent of the public dimensions.
+        (!self.bytes.is_null()).then(|| unsafe { slice::from_raw_parts(self.bytes, self.len) })
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        unsafe { av_frame_free(&mut self.owner) };
+    }
+}
+
+pub struct AudioDecoder {
+    input: Input,
+    sample_rate: u32,
+    trim_until_us: Option<i64>,
+}
+
+pub struct AudioFrame {
+    pub pts_us: i64,
+    /// Interleaved left and right samples at the requested sample rate.
+    pub samples: Vec<f32>,
+}
+
+impl AudioDecoder {
+    pub fn open(path: &Path, sample_rate: u32) -> Result<Self, String> {
+        let rate = c_int::try_from(sample_rate)
+            .ok()
+            .filter(|&r| r > 0)
+            .ok_or("Invalid output sample rate")?;
+        let input = unsafe { Input::open(path, ptr::null_mut(), rate) }?;
+        Ok(Self {
+            input,
+            sample_rate,
+            trim_until_us: Some(0),
+        })
+    }
+
+    /// Decode a short preroll for the codec and resampler. The first output
+    /// sample is at or after the requested position on the video timeline.
+    pub fn seek(&mut self, time_us: i64) -> Result<(), String> {
+        let target = time_us.max(0);
+        self.input.seek(target - 100_000)?;
+        self.trim_until_us = Some(target);
+        Ok(())
+    }
+
+    pub fn next_frame(&mut self) -> Result<Option<AudioFrame>, String> {
+        loop {
+            let mut pts_us = 0;
+            let mut samples = ptr::null();
+            let count = unsafe { vcat_audio(self.input.raw, &mut pts_us, &mut samples) };
+            let count = check(count, "Decode audio")? as usize;
+            if count == 0 {
+                return Ok(None);
+            }
+
+            let rate = i128::from(self.sample_rate);
+            let mut skip = 0;
+            if let Some(target) = self.trim_until_us {
+                let delta = i128::from(target.saturating_sub(pts_us).max(0));
+                let frames = (delta * rate + 999_999) / 1_000_000;
+                if frames >= count as i128 {
+                    continue;
+                }
+                skip = frames as usize;
+                pts_us = pts_us.saturating_add((frames * 1_000_000 / rate) as i64);
+                self.trim_until_us = None;
+            }
+            // The C context owns this stereo buffer until its next decode.
+            let data = unsafe { slice::from_raw_parts(samples, count * 2) };
+            return Ok(Some(AudioFrame {
+                pts_us,
+                samples: data[skip * 2..].to_vec(),
+            }));
+        }
+    }
+}
