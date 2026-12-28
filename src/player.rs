@@ -1,3 +1,4 @@
+mod preferences;
 mod preview;
 mod recovery;
 mod review;
@@ -51,6 +52,7 @@ pub struct Snapshot {
     pub audio_format: (usize, u32),
     pub peaks: [f32; 2],
     pub settings: Option<Arc<Config>>,
+    pub dirty: bool,
     pub saved: bool,
     pub panel_request: (u64, Option<usize>),
     pub hdr: &'static str,
@@ -83,6 +85,19 @@ impl Snapshot {
                 .join("\n")
         };
         Ok(match key {
+            "profile" => cfg.profile.clone(),
+            "profiles" => cfg.profiles.join("\n"),
+            "keybinds" | "mouse" => {
+                let device = if key == "mouse" {
+                    vcat_controls::Device::Mouse
+                } else {
+                    vcat_controls::Device::Keyboard
+                };
+                cfg.inputs(device)
+                    .map(|(key, binding)| format!("{key}\t{}", binding.text))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
             "speed" => format!("{:.2}", f64::from(cfg.speed) / 100.),
             "audio-track" => self.audio_track.to_string(),
             "audio-tracks" => labels(&self.audio_labels),
@@ -237,6 +252,7 @@ impl Snapshot {
     fn status(&self) -> String {
         [
             "state",
+            "profile",
             "file",
             "index",
             "count",
@@ -334,6 +350,7 @@ impl Handle {
         thread::spawn(move || {
             let apartment = ComApartment::open();
             let plugins = Plugins::load(&config);
+            let config = Arc::new(config);
             let mut player = Player {
                 movie: None,
                 recovery: Recovery::default(),
@@ -347,7 +364,8 @@ impl Handle {
                 hwnd,
                 display: None,
                 video_rect: initial_rect,
-                config: Arc::new(config),
+                baseline: config.clone(),
+                config,
                 positions: Positions::new(),
                 subtitles: Subtitles::default(),
                 sub_labels: Arc::default(),
@@ -454,6 +472,7 @@ struct Player {
     plugins: Plugins,
     gpu: Option<MemoryBudget>,
     config: Arc<Config>,
+    baseline: Arc<Config>,
     positions: Positions,
     subtitles: Subtitles,
     sub_labels: Arc<[String]>,
@@ -475,6 +494,7 @@ impl Player {
             muted: self.config.muted,
             repeat: self.config.repeat,
             settings: Some(self.config.clone()),
+            dirty: self.config != self.baseline,
             playlist: self.playlist.clone(),
             dock: self.dock,
             review: self.review.info.clone(),
@@ -929,9 +949,13 @@ impl Player {
                 Arc::make_mut(&mut self.config).frame_limit_mib = mib;
                 self.refresh_memory();
             }
-            SaveSettings => {
-                self.config.save()?;
-                self.saved = true;
+            Bind(device, key, text) => Arc::make_mut(&mut self.config).bind(device, &key, &text)?,
+            Profile(name) => self.select_profile(&name)?,
+            SaveProfile(name) => self.save_profile(&name)?,
+            SaveSettings => self.save_profile(&self.config.profile.clone())?,
+            DeleteProfile(name) => {
+                Arc::make_mut(&mut self.config).delete_profile(&name)?;
+                Arc::make_mut(&mut self.baseline).profiles = self.config.profiles.clone();
             }
             Settings(tab) => {
                 self.panel_request = (self.panel_request.0.wrapping_add(1), tab);

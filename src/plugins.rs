@@ -98,6 +98,7 @@ impl Callback {
         t.set("pending_frame", state.pending_frame)?;
         t.set("indexed_frames", state.indexed)?;
         if let Some(cfg) = state.settings.as_ref() {
+            t.set("profile", cfg.profile.as_str())?;
             t.set("speed", f64::from(cfg.speed) / 100.)?;
             t.set("audio_track", state.audio_track)?;
             t.set("audio_layout", cfg.audio_layout.name())?;

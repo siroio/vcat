@@ -10,7 +10,7 @@ use gpui::{
     Context, Div, Entity, FontWeight, ScrollHandle, ScrollStrategy, Stateful,
     UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
 };
-use vcat_controls::{Command, Dock, LoopAction, Playlist, Review};
+use vcat_controls::{Command, Device, Dock, InputAction, LoopAction, Playlist, Review};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Field {
@@ -154,8 +154,13 @@ fn group() -> Div {
 fn key(id: &'static str, text: &'static str) -> Stateful<Div> {
     push_button(id, text).gap(px(4.))
 }
-fn icon_button(id: impl Into<gpui::ElementId>, tip: &'static str, icon: Icon) -> Stateful<Div> {
-    button(id, tip)
+fn icon_button(
+    id: impl Into<gpui::ElementId>,
+    tip: impl Into<gpui::SharedString>,
+    icon: Icon,
+) -> Stateful<Div> {
+    let tip = tip.into();
+    button(id, tip.clone())
         .size(px(22.))
         .child(icon.draw(14., SUBTLE))
         .tooltip(tooltip(tip))
@@ -611,7 +616,8 @@ impl View {
                             .on_click(cx.listener(|v, _, _, _| v.review(Review::ZoomOut))),
                     )
                     .child(
-                        button("fit-video", "拡大を解除  Ctrl+0")
+                        button("fit-video", "拡大を解除")
+                            .tooltip(tooltip(self.key_hint("拡大を解除", Review::Zoom(100))))
                             .h(px(22.))
                             .w(px(62.))
                             .bg(rgb(INSET))
@@ -631,13 +637,17 @@ impl View {
                 row()
                     .gap(px(6.))
                     .child(
-                        review_button(cx, "png", "元解像度で保存  F8", Review::SaveFrame(None))
+                        review_button(cx, "png", "元解像度で保存", Review::SaveFrame(None))
+                            .tooltip(tooltip(
+                                self.key_hint("元解像度で保存", Review::SaveFrame(None)),
+                            ))
                             .flex_1()
                             .child(Icon::Camera.draw(14., SUBTLE))
                             .child("PNG 保存"),
                     )
                     .child(
-                        review_button(cx, "copy", "画像コピー  Ctrl+C", Review::CopyFrame)
+                        review_button(cx, "copy", "画像コピー", Review::CopyFrame)
+                            .tooltip(tooltip(self.key_hint("画像コピー", Review::CopyFrame)))
                             .flex_1()
                             .child(Icon::Copy.draw(14., SUBTLE))
                             .child("コピー"),
@@ -650,8 +660,8 @@ impl View {
         let span = info.span;
         let mut points = row().w_full().gap(px(6.));
         for (which, letter, time, tooltip_text) in [
-            (LoopAction::A, "A", span.a, "開始位置を指定  I"),
-            (LoopAction::B, "B", span.b, "終了位置を指定  O"),
+            (LoopAction::A, "A", span.a, "開始位置を指定"),
+            (LoopAction::B, "B", span.b, "終了位置を指定"),
         ] {
             points = points.child(
                 button(letter, tooltip_text)
@@ -672,7 +682,7 @@ impl View {
                             .text_color(rgb(if time.is_some() { TEXT } else { MUTED }))
                             .child(time_text(time)),
                     )
-                    .tooltip(tooltip(tooltip_text))
+                    .tooltip(tooltip(self.key_hint(tooltip_text, Review::Loop(which))))
                     .on_click(cx.listener(move |v, _, _, _| v.review(Review::Loop(which)))),
             );
         }
@@ -682,7 +692,10 @@ impl View {
                     .gap(px(6.))
                     .child(label("リピート").flex_1())
                     .child(
-                        button("toggle-region", "リピート切替  L")
+                        button("toggle-region", "リピート切替")
+                            .tooltip(tooltip(
+                                self.key_hint("リピート切替", Review::Loop(LoopAction::Toggle)),
+                            ))
                             .h(px(25.))
                             .px(px(9.))
                             .gap(px(5.))
@@ -698,7 +711,12 @@ impl View {
                             ),
                     )
                     .child(
-                        icon_button("clear-region", "区間を解除  U", Icon::Close).on_click(
+                        icon_button(
+                            "clear-region",
+                            self.key_hint("区間を解除", Review::Loop(LoopAction::Clear)),
+                            Icon::Close,
+                        )
+                        .on_click(
                             cx.listener(|v, _, _, _| v.review(Review::Loop(LoopAction::Clear))),
                         ),
                     ),
@@ -714,6 +732,9 @@ impl View {
                 .gap(px(4.))
                 .child(
                     review_button(cx, "pin", "現在のコマを基準にする", Review::Pin)
+                        .tooltip(tooltip(
+                            self.key_hint("現在のコマを基準にする", Review::Pin),
+                        ))
                         .flex_1()
                         .child("コマを固定"),
                 )
@@ -814,8 +835,18 @@ impl View {
             ),
             ("差分", Review::Difference, visible && pin.difference),
         ] {
+            let hint = if matches!(&cmd, Review::Compare(50)) {
+                self.shortcut(Device::Mouse, InputAction::Split)
+                    .map_or_else(
+                        || title.to_string(),
+                        |key| format!("境界を移動　{}", key.replace("左クリック", "ドラッグ")),
+                    )
+            } else {
+                self.key_hint(title, cmd.clone())
+            };
             modes = modes.child(
                 review_button(cx, title, title, cmd)
+                    .tooltip(tooltip(hint))
                     .flex_1()
                     .when(active, |b| {
                         b.bg(rgb(SELECTED))
@@ -852,7 +883,10 @@ impl View {
                     .gap(px(7.))
                     .child(div().flex_1().min_w_0().child(panel.label.clone()))
                     .child(
-                        key("new-mark", "マーカーを追加  K")
+                        key("new-mark", "マーカーを追加")
+                            .tooltip(tooltip(
+                                self.key_hint("マーカーを追加", Review::Mark(String::new())),
+                            ))
                             .w(px(53.))
                             .text_color(rgb(ACCENT))
                             .child("追加")

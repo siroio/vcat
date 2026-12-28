@@ -1,12 +1,13 @@
 //! TOML settings are saved explicitly. Playback positions use a separate, bounded file.
-use crate::Config;
+use crate::{Config, DEFAULT_PROFILE, Device, config::profile_name};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
-use toml_edit::{Array, DocumentMut, Item, Table, Value};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
 fn read(path: &Path) -> Result<DocumentMut, String> {
     match fs::read_to_string(path) {
@@ -37,31 +38,81 @@ fn replace(path: &Path, text: &str) -> Result<(), String> {
     write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+fn table<'a>(parent: &'a mut dyn TableLike, name: &str) -> Result<&'a mut dyn TableLike, String> {
+    if !parent.contains_key(name) {
+        let mut child = Table::new();
+        child.set_implicit(true);
+        parent.insert(name, Item::Table(child));
+    }
+    parent
+        .get_mut(name)
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| format!("{name} must be a table"))
+}
+
+fn put(root: &mut dyn TableLike, section: &str, key: &str, mut v: Value) -> Result<(), String> {
+    let section_table = table(root, section)?;
+    if let Some(old) = section_table.get_mut(key) {
+        let value = old
+            .as_value_mut()
+            .ok_or_else(|| format!("invalid {section}.{key}"))?;
+        *v.decor_mut() = value.decor().clone();
+        *value = v;
+    } else {
+        section_table.insert(key, Item::Value(v));
+    }
+    Ok(())
+}
+
+fn persist(path: &Path, doc: DocumentMut) -> Result<Config, String> {
+    let text = doc.to_string();
+    let cfg = text.parse::<Config>()?;
+    replace(path, &text)?;
+    Ok(cfg)
+}
+
+fn config_path() -> Result<PathBuf, String> {
+    Config::path().ok_or_else(|| "No configuration directory".into())
+}
+
 impl Config {
     pub fn save(&self) -> Result<(), String> {
-        let path = Self::path().ok_or("No configuration directory")?;
-        self.save_to(&path)
+        self.save_to(&config_path()?, &self.profile, None)
+            .map(|_| ())
     }
-    fn save_to(&self, path: &Path) -> Result<(), String> {
+
+    /// Save the live settings in the current profile, or create and select
+    /// a named copy. An existing unrelated profile cannot be overwritten.
+    pub fn save_profile(&self, name: &str, baseline: &Self) -> Result<Self, String> {
+        self.save_to(&config_path()?, name, Some(baseline))
+    }
+
+    fn save_to(&self, path: &Path, name: &str, baseline: Option<&Self>) -> Result<Self, String> {
+        profile_name(name)?;
         let mut doc = read(path)?;
-        let mut set = |section: &str, key: &str, mut v: Value| -> Result<(), String> {
-            if !doc.contains_key(section) {
-                doc[section] = Item::Table(Table::new());
-            }
-            let table = doc[section]
-                .as_table_like_mut()
-                .ok_or_else(|| format!("{section} must be a table"))?;
-            if let Some(old) = table.get_mut(key) {
-                let value = old
-                    .as_value_mut()
-                    .ok_or_else(|| format!("invalid {section}.{key}"))?;
-                *v.decor_mut() = value.decor().clone();
-                *value = v;
-            } else {
-                table.insert(key, Item::Value(v));
-            }
-            Ok(())
+        let loaded = Self::from_document(&doc, None)?;
+        let new = self.profile != name;
+        let exists = loaded.profiles.iter().any(|n| n == name);
+        if new && exists {
+            return Err("同名のプロファイルがあります。別の名前を指定してください".into());
+        }
+        if !new && !exists {
+            return Err("保存先のプロファイルが削除されています".into());
+        }
+        let before = match baseline.filter(|cfg| cfg.profile == name) {
+            Some(cfg) => cfg,
+            None if new => &Self::from_document(&doc, Some(DEFAULT_PROFILE))?,
+            None => &Self::from_document(&doc, Some(name))?,
         };
+        if name != DEFAULT_PROFILE || doc.contains_key("profile") {
+            put(doc.as_table_mut(), "profile", "active", name.into())?;
+        }
+        let root = if name == DEFAULT_PROFILE {
+            doc.as_table_mut() as &mut dyn TableLike
+        } else {
+            table(table(doc.as_table_mut(), "profiles")?, name)?
+        };
+        let mut set = |section: &str, key: &str, v: Value| put(root, section, key, v);
         set("playback", "autoplay", self.autoplay.into())?;
         set("playback", "auto_next", self.auto_next.into())?;
         set("playback", "resume", self.resume.into())?;
@@ -100,9 +151,102 @@ impl Config {
             "frame_limit_mib",
             (self.frame_limit_mib as i64).into(),
         )?;
-        let text = doc.to_string();
-        text.parse::<Config>()?;
-        replace(path, &text)
+        if new || self.step_rate != before.step_rate {
+            set("frame", "step_rate", i64::from(self.step_rate).into())?;
+        }
+        if new || self.backstep_rate != before.backstep_rate {
+            set(
+                "frame",
+                "backstep_rate",
+                i64::from(self.backstep_rate).into(),
+            )?;
+        }
+
+        // Only write inputs edited in this session. Preserve comments, original
+        // key aliases, and unrelated shortcuts edited on disk since startup.
+        for device in [Device::Keyboard, Device::Mouse] {
+            let section = device.section();
+            // The last spelling wins when a file uses aliases of the same key.
+            let mut spellings = BTreeMap::new();
+            if let Some(t) = root.get(section).and_then(Item::as_table_like) {
+                for (key, _) in t.iter() {
+                    spellings.insert(device.config_name(key)?, key.to_owned());
+                }
+            }
+            let mut keys: BTreeSet<_> = self
+                .inputs(device)
+                .chain(before.inputs(device))
+                .map(|(key, _)| key)
+                .collect();
+            if new {
+                // Keep disabled defaults disabled even if the base profile
+                // later restores those keys.
+                keys.extend(device.defaults().iter().map(|(key, _)| *key));
+            }
+            for key in keys {
+                let value = self.input(device, key);
+                if !new && value == before.input(device, key) {
+                    continue;
+                }
+                let spelling = spellings.get(key).map_or(key, String::as_str);
+                put(
+                    root,
+                    section,
+                    spelling,
+                    value.map_or("", |b| b.text.as_str()).into(),
+                )?;
+            }
+        }
+        let mut saved = persist(path, doc)?;
+        saved.plugins.clone_from(&self.plugins);
+        Ok(saved)
+    }
+
+    /// Stage the selected settings before changing anything on disk. The
+    /// player can reject an unavailable output or invalid track first.
+    pub fn load_profile(&self, name: &str) -> Result<Self, String> {
+        let mut cfg = Self::from_document(&read(&config_path()?)?, Some(name))?;
+        cfg.plugins.clone_from(&self.plugins);
+        Ok(cfg)
+    }
+
+    pub fn remember_profile(&self) -> Result<(), String> {
+        let path = config_path()?;
+        let mut doc = read(&path)?;
+        let mut latest = Self::from_document(&doc, Some(&self.profile))?;
+        latest.plugins.clone_from(&self.plugins);
+        if &latest != self {
+            return Err("適用中に設定が変更されました。もう一度お試しください".into());
+        }
+        if Self::from_document(&doc, None)?.profile != self.profile {
+            put(
+                doc.as_table_mut(),
+                "profile",
+                "active",
+                self.profile.as_str().into(),
+            )?;
+            persist(&path, doc)?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_profile(&mut self, name: &str) -> Result<(), String> {
+        let path = config_path()?;
+        let mut doc = read(&path)?;
+        if name == DEFAULT_PROFILE
+            || self.profile == name
+            || Self::from_document(&doc, None)?.profile == name
+        {
+            return Err("標準設定と使用中のプロファイルは削除できません".into());
+        }
+        if table(doc.as_table_mut(), "profiles")?
+            .remove(name)
+            .is_none()
+        {
+            return Err(format!("プロファイルが見つかりません: {name}"));
+        }
+        self.profiles = persist(&path, doc)?.profiles;
+        Ok(())
     }
 }
 
@@ -287,12 +431,12 @@ mod tests {
         cfg.volume = 50;
         cfg.speed = 125;
         cfg.subtitle_delay = 350;
-        cfg.save_to(&path).unwrap();
+        cfg.save_to(&path, DEFAULT_PROFILE, None).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("# header") && text.contains("50 # keep"));
         assert_eq!(cfg, text.parse::<Config>().unwrap());
         fs::write(&path, "invalid = [").unwrap();
-        assert!(cfg.save_to(&path).is_err());
+        assert!(cfg.save_to(&path, DEFAULT_PROFILE, None).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "invalid = [");
         fs::remove_file(path).unwrap();
     }

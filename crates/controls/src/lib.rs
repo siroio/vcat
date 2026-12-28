@@ -1,3 +1,4 @@
+mod bindings;
 mod command;
 mod config;
 #[cfg(windows)]
@@ -8,10 +9,11 @@ mod storage;
 pub use review::{Dock, LoopAction, Review};
 pub use storage::{Marker, Positions};
 
+pub use bindings::{Binding, Device, InputAction};
 pub use command::{
     AudioLayout, Cli, Command, Repeat, Track, VOLUME_STEP, parse_cli, parse_command,
 };
-pub use config::Config;
+pub use config::{Config, DEFAULT_PROFILE};
 #[cfg(windows)]
 pub use pipe::{send, serve, try_send};
 pub use playlist::Playlist;

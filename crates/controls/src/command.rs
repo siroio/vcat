@@ -1,3 +1,4 @@
+use crate::{Binding, Device, config::profile_name};
 use std::{ffi::OsString, fmt, path::PathBuf, str::FromStr};
 
 /// Output supplied to the shared WASAPI mixer.
@@ -154,6 +155,10 @@ pub enum Command {
     CacheLimit(usize),
     SaveSettings,
     Settings(Option<usize>),
+    Bind(Device, String, String),
+    Profile(String),
+    SaveProfile(String),
+    DeleteProfile(String),
     Toggle,
     Pause,
     Play,
@@ -193,9 +198,17 @@ pub fn parse_cli(mut args: impl Iterator<Item = OsString>) -> Result<Cli, String
         Some("ctl") => {
             let name = args.next().ok_or("expected a command after ctl")?;
             let mut arg = args.next();
+            if matches!(name.to_str(), Some("bind" | "mouse-bind" | "plugin"))
+                && let Some(first) = arg.as_mut()
+            {
+                for part in args.by_ref() {
+                    first.push(" ");
+                    first.push(part);
+                }
+            }
             if matches!(
                 name.to_str(),
-                Some("playlist-move" | "pan" | "loop" | "compare" | "plugin")
+                Some("playlist-move" | "pan" | "loop" | "compare")
             ) && let Some(extra) = args.next()
             {
                 let a = arg.as_mut().ok_or("missing first argument")?;
@@ -309,7 +322,29 @@ fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
         ("settings", Some("audio")) => Settings(Some(2)),
         ("settings", Some("subtitle")) => Settings(Some(3)),
         ("settings", Some("keys")) => Settings(Some(4)),
+        ("settings", Some("profiles")) => Settings(Some(5)),
         ("settings", Some("off")) => Settings(None),
+        ("profile", Some(name)) => Profile(profile_name(name)?.into()),
+        ("profile-save", Some(name)) => SaveProfile(profile_name(name)?.into()),
+        ("profile-delete", Some(name)) => DeleteProfile(profile_name(name)?.into()),
+        ("bind" | "mouse-bind" | "unbind" | "mouse-unbind", Some(arg)) => {
+            let device = if name.starts_with("mouse-") {
+                Device::Mouse
+            } else {
+                Device::Keyboard
+            };
+            let (key, action) = if name.ends_with("unbind") {
+                (device.normalize(arg)?, "")
+            } else {
+                let (key, text) = arg
+                    .split_once(char::is_whitespace)
+                    .ok_or("expected an input and a command")?;
+                let key = device.normalize(key)?;
+                Binding::parse(device, &key, text)?;
+                (key, text.trim())
+            };
+            Bind(device, key, action.into())
+        }
         ("toggle", None) => Toggle,
         ("pause", None) => Pause,
         ("play", None) => Play,
@@ -387,10 +422,26 @@ impl Command {
             Settings(None) => "settings off".into(),
             Settings(Some(i)) => format!(
                 "settings {}",
-                ["playback", "video", "audio", "subtitle", "keys"]
+                ["playback", "video", "audio", "subtitle", "keys", "profiles"]
                     .get(*i)
                     .ok_or("unknown settings tab")?
             ),
+            Profile(name) => format!("profile {}", profile_name(name)?),
+            SaveProfile(name) => format!("profile-save {}", profile_name(name)?),
+            DeleteProfile(name) => format!("profile-delete {}", profile_name(name)?),
+            Bind(device, key, text) => {
+                let prefix = if *device == Device::Mouse {
+                    "mouse-"
+                } else {
+                    ""
+                };
+                let key = device.normalize(key)?;
+                if text.is_empty() {
+                    format!("{prefix}unbind {key}")
+                } else {
+                    format!("{prefix}bind {key} {text}")
+                }
+            }
             Toggle => "toggle".into(),
             Pause => "pause".into(),
             Play => "play".into(),
