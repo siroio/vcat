@@ -22,6 +22,12 @@ unsafe extern "C" {
     fn vcat_close(decoder: *mut c_void);
     fn vcat_seek(decoder: *mut c_void, time_us: i64) -> c_int;
     fn vcat_has_audio(decoder: *mut c_void) -> c_int;
+    fn vcat_chapter(
+        decoder: *mut c_void,
+        from: u32,
+        start_us: *mut i64,
+        title: *mut *const c_char,
+    ) -> u32;
     fn vcat_audio_info(
         decoder: *mut c_void,
         from: c_int,
@@ -30,7 +36,7 @@ unsafe extern "C" {
         name: *mut *const c_char,
     ) -> c_int;
     fn vcat_hardware(decoder: *mut c_void) -> c_int;
-    fn vcat_video(decoder: *mut c_void, frame: *mut Frame) -> c_int;
+    fn vcat_video(decoder: *mut c_void, frame: *mut Frame, pixels: c_int) -> c_int;
     fn vcat_audio(decoder: *mut c_void, pts_us: *mut i64, samples: *mut *const f32) -> c_int;
     fn av_frame_free(frame: *mut *mut c_void);
     fn av_strerror(code: c_int, buf: *mut c_char, len: usize) -> c_int;
@@ -119,18 +125,28 @@ impl Decoder {
 
     /// Decode one frame in presentation order, including delayed frames at EOF.
     pub fn next_frame(&mut self) -> Result<Option<Frame>, String> {
+        self.next_video(true)
+    }
+
+    /// Advance one frame in the same order as `next_frame`, returning only its
+    /// presentation time in microseconds. No pixel conversion or copy is made.
+    pub fn next_timestamp(&mut self) -> Result<Option<i64>, String> {
+        Ok(self.next_video(false)?.map(|frame| frame.pts_us))
+    }
+
+    fn next_video(&mut self, pixels: bool) -> Result<Option<Frame>, String> {
         let target = self.seek_target.take().unwrap_or(0);
         let mut probe = target;
         let mut rewind = 125_000_i64;
         loop {
             let mut frame = Frame::default();
-            let status = unsafe { vcat_video(self.input.raw, &mut frame) };
+            let status = unsafe { vcat_video(self.input.raw, &mut frame, pixels.into()) };
             let found = check(status, "Decode video")? > 0;
             if probe == 0 || (found && frame.pts_us <= target) {
                 return Ok(found.then_some(frame));
             }
-            // Some MP4 indexes use DTS. After B-frame reordering, the first
-            // presentation time can still be later than a backward seek.
+            // A DTS seek can land past the target, or on a frame with no
+            // timestamp. Retry farther back until there is a reliable anchor.
             probe = (target - rewind).max(0);
             self.input.seek(probe)?;
             rewind = rewind.saturating_mul(2);
@@ -146,6 +162,26 @@ impl Decoder {
 
     pub fn duration_us(&self) -> Option<i64> {
         (self.input.duration_us > 0).then_some(self.input.duration_us)
+    }
+
+    /// Chapter starts on the video timeline (microseconds) and optional titles.
+    /// Untitled chapters have an empty string. Reading metadata does not seek.
+    pub fn chapters(&self) -> Vec<(i64, String)> {
+        let mut chapters = Vec::new();
+        let mut from = 0;
+        loop {
+            let mut start = 0;
+            let mut title = ptr::null();
+            from = unsafe { vcat_chapter(self.input.raw, from, &mut start, &mut title) };
+            if from == 0 {
+                break;
+            }
+            // The open format context owns the UTF-8 metadata.
+            let title = unsafe { CStr::from_ptr(title) }.to_string_lossy();
+            chapters.push((start.max(0), title.trim().replace(char::is_control, " ")));
+        }
+        chapters.sort_by_key(|&(start, _)| start);
+        chapters
     }
 
     /// Whether the open file has an audio stream with an available decoder.
@@ -247,7 +283,9 @@ impl Frame {
 
 impl Drop for Frame {
     fn drop(&mut self) {
-        unsafe { av_frame_free(&mut self.owner) };
+        if !self.owner.is_null() {
+            unsafe { av_frame_free(&mut self.owner) };
+        }
     }
 }
 

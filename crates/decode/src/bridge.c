@@ -4,6 +4,7 @@
 #include <d3d11_4.h>
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
+#include <libavutil/avstring.h>
 #include <libavutil/hwcontext_d3d11va.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/pixdesc.h>
@@ -175,6 +176,21 @@ int vcat_has_audio(const Input *d) {
     return next_audio(d->file, 0, &codec) >= 0;
 }
 
+unsigned vcat_chapter(const Input *d, unsigned from, int64_t *start_us, const char **title) {
+    for (unsigned i = from; i < d->file->nb_chapters; ++i) {
+        const AVChapter *chapter = d->file->chapters[i];
+        if (chapter->start == AV_NOPTS_VALUE ||
+            chapter->time_base.num <= 0 || chapter->time_base.den <= 0)
+            continue;
+        int64_t start = av_rescale_q(chapter->start, chapter->time_base, AV_TIME_BASE_Q);
+        *start_us = av_sat_sub64(start, d->origin_us);
+        const AVDictionaryEntry *label = av_dict_get(chapter->metadata, "title", NULL, 0);
+        *title = label ? label->value : "";
+        return i + 1;
+    }
+    return 0;
+}
+
 int vcat_audio_info(const Input *d, int from, const char **language, const char **title,
                     const char **name) {
     const AVCodec *codec = NULL;
@@ -252,9 +268,11 @@ int vcat_seek(Input *d, int64_t time_us) {
                                       AV_TIME_BASE_Q, d->stream->time_base, AV_ROUND_DOWN);
     target = FFMAX(target, d->stream->start_time);
     int ret;
-    if (!d->rate && (d->file->iformat->flags & AVFMT_NOTIMESTAMPS)) {
-        // Elementary streams have no time index. Restart from their first
-        // packet instead of assigning the requested time to an arbitrary frame.
+    const AVInputFormat *format = d->file->iformat;
+    if (!d->rate && ((format->flags & AVFMT_NOTIMESTAMPS) ||
+                    (time_us == 0 && av_match_name(format->name, "mpeg,mpegts")))) {
+        // Elementary streams have no time index. MPEG-PS/TS seek by DTS,
+        // so even a seek to the first PTS can skip the initial keyframe.
         ret = av_seek_frame(d->file, -1, 0, AVSEEK_FLAG_BYTE);
         time_us = 0;
     } else {
@@ -267,7 +285,9 @@ int vcat_seek(Input *d, int64_t time_us) {
     av_frame_unref(d->frame);
     if (d->resample)
         swr_close(d->resample);
-    d->next_us = time_us;
+    // A nonzero video seek lands on an unknown frame. If its PTS is
+    // missing, retry from an earlier point instead of assigning the target.
+    d->next_us = !d->rate && time_us ? AV_NOPTS_VALUE : time_us;
     return 0;
 }
 
@@ -377,11 +397,27 @@ static int to_rgb(Input *d, AVFrame *dst, enum AVPixelFormat format) {
     return sws_scale_frame(d->scale, dst, d->frame);
 }
 
-int vcat_video(Input *d, VideoFrame *out) {
+int vcat_video(Input *d, VideoFrame *out, int pixels) {
     int ret = receive(d);
     if (ret <= 0)
         return ret;
     AVFrame *src = d->frame;
+    out->pts_us = frame_pts(d);
+    if (out->pts_us == AV_NOPTS_VALUE) {
+        av_frame_unref(src);
+        return 0;
+    }
+    // Use the same presentation clock for displayed frames and indexing.
+    // Preserve fractional frame periods when predicting a missing PTS.
+    AVRational time_base = src->duration > 0 ? d->stream->time_base : d->frame_period;
+    int64_t duration = src->duration > 0 ? src->duration : 1;
+    out->duration_us = av_rescale_q(duration, time_base, AV_TIME_BASE_Q);
+    d->next_us = av_add_stable(AV_TIME_BASE_Q, out->pts_us, time_base, duration);
+    d->hardware = src->format == AV_PIX_FMT_D3D11;
+    if (!pixels) {
+        av_frame_unref(src);
+        return 1;
+    }
     AVFrame *owner = out->owner = av_frame_alloc();
     if (!owner)
         return AVERROR(ENOMEM);
@@ -414,14 +450,7 @@ int vcat_video(Input *d, VideoFrame *out) {
     AVRational sar = av_guess_sample_aspect_ratio(d->file, d->stream, src);
     out->sar_num = sar.num;
     out->sar_den = sar.den;
-    out->pts_us = frame_pts(d);
-    // Preserve fractional frame periods when predicting a missing PTS.
-    AVRational time_base = src->duration > 0 ? d->stream->time_base : d->frame_period;
-    int64_t duration = src->duration > 0 ? src->duration : 1;
-    out->duration_us = av_rescale_q(duration, time_base, AV_TIME_BASE_Q);
-    d->next_us = av_add_stable(AV_TIME_BASE_Q, out->pts_us, time_base, duration);
 
-    d->hardware = src->format == AV_PIX_FMT_D3D11;
     if (d->hardware) {
         av_frame_move_ref(owner, src);
         out->texture = owner->data[0];

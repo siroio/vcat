@@ -24,6 +24,16 @@ impl Clip {
         );
         Self(path)
     }
+
+    fn timestamps(&self) -> Vec<i64> {
+        let mut decoder = unsafe { Decoder::open(&self.0, ptr::null_mut()) }.unwrap();
+        let mut timestamps = Vec::new();
+        while let Some(pts) = decoder.next_timestamp().unwrap() {
+            timestamps.push(pts);
+        }
+        assert!(decoder.next_timestamp().unwrap().is_none());
+        timestamps
+    }
 }
 
 impl Drop for Clip {
@@ -72,6 +82,10 @@ fn reordered_video_seek_drain_and_frame_lifetime() {
     }
     assert_eq!(reference.len(), 50);
     assert!(d.next_frame().unwrap().is_none());
+    assert_eq!(
+        clip.timestamps(),
+        reference.iter().map(|f| f.pts_us).collect::<Vec<_>>()
+    );
 
     for target in [1_201_000, 401_000, 1_960_000, 0] {
         d.seek(target).unwrap();
@@ -96,6 +110,52 @@ fn reordered_video_seek_drain_and_frame_lifetime() {
 }
 
 #[test]
+fn mpeg_program_and_transport_seeks_include_the_first_gop() {
+    for (name, codec) in [
+        ("mpeg1.mpg", "mpeg1video"),
+        ("mpeg2.mpeg", "mpeg2video"),
+        ("mpeg2.vob", "mpeg2video"),
+        ("mpeg2.m2ts", "mpeg2video"),
+    ] {
+        let clip = Clip::generate(
+            name,
+            &[
+                "-i",
+                "testsrc2=s=320x192:r=25:d=1",
+                "-c:v",
+                codec,
+                "-g",
+                "12",
+            ],
+        );
+        let mut d = unsafe { Decoder::open(&clip.0, ptr::null_mut()) }.unwrap();
+        let mut reference = Vec::new();
+        while let Some(frame) = d.next_frame().unwrap() {
+            reference.push(frame);
+        }
+        assert_eq!(reference.len(), 25);
+        for target in [400_000, 960_000, 0, 479_999, 480_000, 920_000] {
+            d.seek(target).unwrap();
+            let mut frame = d.next_frame().unwrap().unwrap();
+            let first = frame.pts_us;
+            assert!(
+                frame.pts_us <= target,
+                "{name}: {target} -> {}",
+                frame.pts_us
+            );
+            while frame.pts_us < target {
+                frame = d.next_frame().unwrap().unwrap();
+            }
+            let expected = reference.iter().find(|f| f.pts_us >= target).unwrap();
+            assert_eq!(frame.pts_us, expected.pts_us, "{name}: {target}");
+            assert!(frame.bgra() == expected.bgra(), "{name}: {target}");
+            d.seek(target).unwrap();
+            assert_eq!(d.next_timestamp().unwrap(), Some(first), "{name}: {target}");
+        }
+    }
+}
+
+#[test]
 fn variable_frame_spacing_uses_pts() {
     let clip = Clip::generate(
         "vfr.mkv",
@@ -112,6 +172,11 @@ fn variable_frame_spacing_uses_pts() {
     );
     let mut d = unsafe { Decoder::open(&clip.0, ptr::null_mut()) }.unwrap();
     assert!(!d.has_audio());
+    assert!(d.chapters().is_empty());
+    assert_eq!(
+        clip.timestamps(),
+        [0, 100_000, 300_000, 400_000, 700_000, 800_000, 900_000]
+    );
     for tick in [0, 1, 3, 4, 7, 8, 9] {
         assert_eq!(d.next_frame().unwrap().unwrap().pts_us, tick * 100_000);
     }
@@ -136,6 +201,10 @@ fn duplicate_pts_and_unaligned_bgra_rows_keep_frame_identity() {
     );
     let mut d = unsafe { Decoder::open(&clip.0, ptr::null_mut()) }.unwrap();
     let mut first = Vec::new();
+    assert_eq!(
+        clip.timestamps(),
+        [0, 0, 250_000, 250_000, 500_000, 500_000, 750_000, 750_000]
+    );
     for tick in 0..4 {
         let a = d.next_frame().unwrap().unwrap();
         let b = d.next_frame().unwrap().unwrap();
@@ -169,15 +238,55 @@ fn raw_video_without_timestamps_uses_frame_durations() {
         let source = format!("testsrc2=s=160x96:r={rate}:d=2");
         let clip = Clip::generate(name, &["-i", &source, "-c:v", codec, "-g", "12"]);
         let mut d = unsafe { Decoder::open(&clip.0, ptr::null_mut()) }.unwrap();
+        let timestamps = clip.timestamps();
+        assert_eq!(timestamps.len(), n as usize);
         for i in 0..n {
             let frame = d.next_frame().unwrap().unwrap();
             let expected = (i * period + divisor / 2) / divisor;
             assert_eq!(frame.pts_us, expected, "{name}, frame {i}");
+            assert_eq!(timestamps[i as usize], expected, "{name}, frame {i}");
         }
         assert!(d.next_frame().unwrap().is_none());
         d.seek(1_000_000).unwrap();
         assert_eq!(d.next_frame().unwrap().unwrap().pts_us, 0);
     }
+}
+
+#[test]
+fn chapters_use_video_origin_and_do_not_move_the_cursor() {
+    let metadata = Clip(std::env::temp_dir().join(format!("vcat-{}.ffmeta", std::process::id())));
+    std::fs::write(
+        &metadata.0,
+        ";FFMETADATA1\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=5000\nEND=5420\ntitle=始まり\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=5420\nEND=6000\n",
+    )
+    .unwrap();
+    let clip = Clip::generate(
+        "chapters.mkv",
+        &[
+            "-i",
+            "testsrc2=s=64x48:r=25:d=1",
+            "-f",
+            "ffmetadata",
+            "-i",
+            metadata.0.to_str().unwrap(),
+            "-map_chapters",
+            "1",
+            "-output_ts_offset",
+            "5",
+            "-c:v",
+            "ffv1",
+        ],
+    );
+    let mut d = unsafe { Decoder::open(&clip.0, ptr::null_mut()) }.unwrap();
+    assert_eq!(d.next_timestamp().unwrap(), Some(0));
+    assert_eq!(
+        d.chapters(),
+        [(0, "始まり".into()), (420_000, String::new())]
+    );
+    assert_eq!(d.next_frame().unwrap().unwrap().pts_us, 40_000);
+    assert_eq!(d.next_timestamp().unwrap(), Some(80_000));
 }
 
 #[test]
@@ -384,6 +493,12 @@ fn hardware_surfaces_outlive_decoder() {
         assert!(f.d3d11().is_some());
     }
     assert!(d.next_frame().unwrap().is_none());
+    d.seek(0).unwrap();
+    for i in 0..75 {
+        assert_eq!(d.next_timestamp().unwrap(), Some(i * 40_000));
+        assert!(d.hardware());
+    }
+    assert!(d.next_timestamp().unwrap().is_none());
     d.seek(1_000_000).unwrap();
     assert!(d.next_frame().unwrap().unwrap().pts_us <= 1_000_000);
     drop(d);
