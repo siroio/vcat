@@ -229,6 +229,32 @@ impl Presenter {
         self.redraw()
     }
 
+    /// Overlay a top-down BGRA8 timeline thumbnail at a horizontal fraction of
+    /// the video window (0 = left, 1 = right). Hidden on native HDR10 output.
+    pub fn set_preview(
+        &mut self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        x: f32,
+    ) -> Result<(), String> {
+        self.gpu
+            .set_preview(pixels, width, height, x)
+            .map_err(|e| self.device_error("Timeline preview", e))?;
+        if self.native_hdr_active() {
+            return Ok(());
+        }
+        self.redraw()
+    }
+
+    /// Release the thumbnail and restore the current frame, including on pause.
+    pub fn clear_preview(&mut self) -> Result<(), String> {
+        if !self.gpu.clear_preview() || self.native_hdr_active() {
+            return Ok(());
+        }
+        self.redraw()
+    }
+
     /// Opt into native HDR10 for 10-bit PQ BT.2020 input. The default is off.
     /// Windows must already have HDR enabled on the current monitor. If native
     /// presentation is unavailable the SDR tone mapping preference applies.

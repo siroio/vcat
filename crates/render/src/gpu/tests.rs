@@ -75,6 +75,47 @@ fn zoom_and_pan_sample_the_expected_rectangle_without_changing_export() -> Resul
 }
 
 #[test]
+fn preview_is_bounded_and_visible_only_on_the_sdr_display() -> Result<()> {
+    let mut gpu = Gpu::new()?;
+    let base = [20, 40, 60, 255];
+    let amber = [85, 171, 255, 255];
+    let black = [0, 0, 0, 255];
+    let pic = gpu.upload_bgra(&base.repeat(16 * 9), 16, 9)?;
+    gpu.view = View::new(4.0, 1.0, -1.0);
+    let hdr = render_to(&gpu, &pic, 160, 90, true)?;
+    let tiny = render(&gpu, &pic, 22, 22)?;
+    for (x, left, fill) in [
+        (-1.0, 8, [128, 70, 10, 255]),
+        (0.5, 205, [0, 255, 0, 255]),
+        (2.0, 402, [10, 20, 220, 255]),
+    ] {
+        gpu.set_preview(&fill.repeat(16 * 9), 16, 9, x)?;
+        let display = render(&gpu, &pic, 640, 360)?;
+        let at = |x: usize, y: usize| display[y * 640 + x];
+        assert_eq!(at(left - 1, 220), base);
+        assert_eq!(at(left, 220), amber);
+        assert_eq!(at(left + 1, 221), black);
+        assert_eq!(at(left + 2, 222), black);
+        assert_eq!(at(left + 3, 223), fill);
+        assert_eq!(at(left + 226, 348), fill);
+        assert_eq!(at(left + 229, 351), amber);
+        assert_eq!(at(left + 230, 352), base);
+    }
+    assert_eq!(render_to(&gpu, &pic, 160, 90, true)?, hdr);
+    assert_eq!(render(&gpu, &pic, 22, 22)?, tiny);
+    assert!(gpu.capture(&pic.0)?.rows().flatten().all(|&p| p == base));
+    let portrait = [255, 127, 0, 255];
+    gpu.set_preview(&portrait.repeat(9 * 16), 9, 16, 0.5)?;
+    let small = render(&gpu, &pic, 32, 40)?;
+    assert_eq!(small[8 * 32 + 8], amber);
+    assert_eq!(small[11 * 32 + 11], portrait);
+    assert_eq!(small[31 * 32 + 23], amber);
+    assert!(gpu.clear_preview());
+    assert!(render(&gpu, &pic, 160, 90)?.iter().all(|&p| p == base));
+    Ok(())
+}
+
+#[test]
 fn array_slice_copies_survive_decoder_reuse_and_hide_coded_padding() -> Result<()> {
     let gpu = Gpu::new()?;
     for format in [DXGI_FORMAT_NV12, DXGI_FORMAT_P010] {
