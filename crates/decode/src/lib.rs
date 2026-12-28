@@ -9,6 +9,14 @@ use std::{
     ptr, slice,
 };
 
+#[derive(Clone, Copy)]
+#[repr(C)]
+enum DecoderMode {
+    Normal,
+    Worker,
+    Index,
+}
+
 unsafe extern "C" {
     fn vcat_open(
         decoder: *mut *mut c_void,
@@ -16,7 +24,7 @@ unsafe extern "C" {
         device: *mut c_void,
         audio_rate: c_int,
         track: *mut c_int,
-        threads: c_int,
+        mode: DecoderMode,
         duration_us: *mut i64,
         fps: *mut f64,
     ) -> c_int;
@@ -47,6 +55,8 @@ unsafe extern "C" {
     ) -> c_int;
     fn av_frame_free(frame: *mut *mut c_void);
     fn av_strerror(code: c_int, buf: *mut c_char, len: usize) -> c_int;
+    fn avcodec_version() -> u32;
+    fn avformat_version() -> u32;
 }
 
 fn check(code: c_int, operation: &str) -> Result<c_int, String> {
@@ -73,7 +83,7 @@ impl Input {
         device: *mut c_void,
         rate: c_int,
         track: c_int,
-        threads: c_int,
+        mode: DecoderMode,
     ) -> Result<Self, String> {
         let path = path.to_str().ok_or("Invalid Unicode in file path")?;
         let name = CString::new(path).map_err(|_| "NUL in file path")?;
@@ -91,7 +101,7 @@ impl Input {
                 device,
                 rate,
                 &mut input.track,
-                threads,
+                mode,
                 &mut input.duration_us,
                 &mut input.fps,
             )
@@ -117,6 +127,29 @@ pub struct Decoder {
     seek_target: Option<i64>,
 }
 
+/// A CPU decoder whose output may have undefined pixels. Restrict it to
+/// timestamps so it cannot be used to render a preview or a display frame.
+pub struct TimestampDecoder(Decoder);
+
+impl TimestampDecoder {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        unsafe { Decoder::open_with_mode(path, ptr::null_mut(), DecoderMode::Index) }.map(Self)
+    }
+
+    pub fn seek(&mut self, time_us: i64) -> Result<(), String> {
+        self.0.seek(time_us)
+    }
+
+    pub fn next_timestamp(&mut self) -> Result<Option<i64>, String> {
+        self.0.next_timestamp()
+    }
+
+    /// A demuxer or decoder update may change the resulting timeline.
+    pub fn versions() -> (u32, u32) {
+        unsafe { (avformat_version(), avcodec_version()) }
+    }
+}
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 enum VideoOutput {
@@ -133,21 +166,21 @@ impl Decoder {
     /// this call. The decoder enables multithread protection on its immediate
     /// context and retains its own COM reference when using D3D11VA.
     pub unsafe fn open(path: &Path, device: *mut c_void) -> Result<Self, String> {
-        unsafe { Self::open_with_threads(path, device, 0) }
+        unsafe { Self::open_with_mode(path, device, DecoderMode::Normal) }
     }
 
-    /// Open a CPU decoder for on-demand previews or timestamp scans. Request
+    /// Open a CPU decoder for on-demand previews. Request
     /// two threads to balance decoding speed and memory for queued frames.
     pub fn open_worker(path: &Path) -> Result<Self, String> {
-        unsafe { Self::open_with_threads(path, ptr::null_mut(), 2) }
+        unsafe { Self::open_with_mode(path, ptr::null_mut(), DecoderMode::Worker) }
     }
 
-    unsafe fn open_with_threads(
+    unsafe fn open_with_mode(
         path: &Path,
         device: *mut c_void,
-        threads: c_int,
+        mode: DecoderMode,
     ) -> Result<Self, String> {
-        let input = unsafe { Input::open(path, device, 0, 0, threads) }?;
+        let input = unsafe { Input::open(path, device, 0, 0, mode) }?;
         Ok(Self {
             input,
             seek_target: None,
@@ -389,7 +422,8 @@ impl AudioDecoder {
             .ok()
             .filter(|&r| r > 0)
             .ok_or("Invalid output sample rate")?;
-        let input = unsafe { Input::open(path, ptr::null_mut(), rate, track, 0) }?;
+        let input =
+            unsafe { Input::open(path, ptr::null_mut(), rate, track, DecoderMode::Normal) }?;
         Ok(Self {
             input,
             mask,

@@ -1,5 +1,6 @@
 use super::*;
-use std::{env, fs, path::PathBuf, process::Command, thread};
+use crate::frame_index::{FrameIndex, Target};
+use std::{env, fs, os::windows::process::CommandExt, path::PathBuf, process::Command, thread};
 use windows::{
     Win32::{Foundation::HWND, UI::WindowsAndMessaging::*},
     core::w,
@@ -61,6 +62,7 @@ impl Clip {
             .map(|p| p.join("bin/ffmpeg.exe"))
             .unwrap_or_else(|| PathBuf::from("ffmpeg.exe"));
         let result = Command::new(ffmpeg)
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
             .args([
                 "-v",
                 "error",
@@ -81,6 +83,132 @@ impl Clip {
         );
         Self(path)
     }
+}
+
+fn wait_index(index: &mut FrameIndex) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while index.target.is_some() {
+        assert!(Instant::now() < deadline, "index did not finish");
+        index.poll()?;
+        if index.target.is_some() {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    Ok(())
+}
+
+fn remove_test_cache(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        assert_eq!(path.extension().unwrap(), "vci");
+        fs::remove_file(path).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn index_matches_decoded_order_and_resumes_in_a_duplicate_group() -> Result<(), String> {
+    for (name, options) in [
+        ("h264", &["-c:v", "libopenh264", "-g", "50"][..]),
+        ("bframes", &["-c:v", "mpeg4", "-bf", "2", "-g", "12"][..]),
+        (
+            "dupes",
+            &[
+                "-vf",
+                "setpts=floor(N/2)*2+floor(N/6)",
+                "-fps_mode",
+                "passthrough",
+                "-c:v",
+                "ffv1",
+                "-g",
+                "3",
+            ][..],
+        ),
+    ] {
+        let clip = Clip::generate(&format!("index-{name}"), options);
+        let dir = clip.0.with_extension("frame-index");
+        fs::create_dir(&dir).unwrap();
+        let mut full = Decoder::open_worker(&clip.0)?;
+        let mut reference = Vec::new();
+        while let Some(frame) = full.next_frame()? {
+            reference.push(frame.pts_us);
+        }
+        let mut first = FrameIndex::default();
+        assert_eq!(first.len(), 0);
+        first.request_with_cache(&clip.0, Target::Number(50), Some(dir.clone()))?;
+        wait_index(&mut first)?;
+        assert_eq!(first.len(), 50);
+        drop(first);
+        // A hit loads the entire saved prefix despite an earlier target.
+        let mut reopened = FrameIndex::default();
+        reopened.request_with_cache(&clip.0, Target::Number(2), Some(dir.clone()))?;
+        wait_index(&mut reopened)?;
+        assert_eq!(reopened.len(), 50);
+        reopened.request_with_cache(&clip.0, Target::Number(101), Some(dir.clone()))?;
+        wait_index(&mut reopened)?;
+        assert_eq!(reopened.len() as usize, reference.len());
+        for (i, &us) in reference.iter().enumerate() {
+            let repeat = reference[..i]
+                .iter()
+                .rev()
+                .take_while(|&&p| p == us)
+                .count();
+            assert_eq!(
+                reopened.time(i as u64 + 1),
+                Some((us, repeat)),
+                "{name} frame {i}"
+            );
+            assert_eq!(reopened.number(us, repeat), Some(i as u64 + 1));
+        }
+        let mut private = FrameIndex::default();
+        private.request_with_cache(&clip.0, Target::Number(2), None)?;
+        wait_index(&mut private)?;
+        assert_eq!(private.len(), 2);
+        drop(private);
+        remove_test_cache(&dir);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires VCAT_REVERSE_PROBE, a 30 fps clip, and VCAT_INDEX_TARGET, a one-based frame"]
+fn measure_rewind_frame_seek() -> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let target = env::var("VCAT_INDEX_TARGET")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(target > 2);
+    let dir = env::temp_dir().join(format!("vcat-index-probe-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    for reopen in [false, true] {
+        let mut movie = Movie::open(&path, &Config::default(), display)?;
+        let mut index = FrameIndex::default();
+        let start = Instant::now();
+        let request = if reopen { 2 } else { target };
+        index.request_with_cache(&path, Target::Number(request), Some(dir.clone()))?;
+        wait_index(&mut index)?;
+        let elapsed = start.elapsed();
+        assert_eq!(index.len(), target);
+        let (us, k) = index.time(target).unwrap();
+        movie.seek_occurrence(us, k, Some(target), display)?;
+        let total = start.elapsed();
+        at(
+            &movie,
+            target,
+            ((target as i64 - 1) * 1_000_000 + 15) / 30,
+            0,
+        );
+        eprintln!(
+            "{:?} hw={} frame={target} reopen={reopen} index={elapsed:.2?} index+seek={total:.2?}",
+            movie.size,
+            movie.decoder.hardware()
+        );
+    }
+    remove_test_cache(&dir);
+    Ok(())
 }
 
 impl Drop for Clip {
