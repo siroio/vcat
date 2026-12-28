@@ -75,6 +75,47 @@ fn dedicated_thread_presents_and_resizes_under_hidden_parent() -> Result<(), Str
         }
         presenter.set_tone_mapping(true)?;
         assert!(presenter.gpu.tone_mapping);
+        assert!(!presenter.native_hdr_active());
+        presenter.set_native_hdr(true)?;
+        assert!(!presenter.native_hdr_active(), "SDR input must stay SDR");
+        let mut hdr = presenter.upload_rgb10(&[127; 4], 1, 1)?;
+        hdr.set_hdr_info(16, 9, 1000.0);
+        presenter.show(&hdr)?;
+        let format = || unsafe { presenter.swap.GetDesc1() }.unwrap().Format;
+        eprintln!(
+            "Native HDR10 on test display: {}",
+            presenter.native_hdr_active()
+        );
+        if presenter.native_hdr_active() {
+            assert_eq!(format(), DXGI_FORMAT_R10G10B10A2_UNORM);
+        } else {
+            assert_eq!(format(), DXGI_FORMAT_B8G8R8A8_UNORM);
+        }
+        // Simulate an unavailable display while paused and keep the same frame.
+        presenter.hdr_monitor.as_mut().unwrap().reject();
+        presenter.pump();
+        assert!(!presenter.native_hdr_active());
+        assert_eq!(
+            unsafe { presenter.swap.GetDesc1() }.unwrap().Format,
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        );
+        presenter.set_native_hdr(false)?;
+        // Exercise the DXGI format transition even when the desktop is SDR.
+        // The parent is hidden and we never present this forced RGB10 buffer.
+        let result = presenter.resize_buffers(321, 243, true);
+        eprintln!("Hidden RGB10 buffer and PQ color space: {result:?}");
+        if result.is_ok() {
+            assert_eq!(
+                unsafe { presenter.swap.GetDesc1() }.unwrap().Format,
+                DXGI_FORMAT_R10G10B10A2_UNORM
+            );
+        }
+        presenter.show(&picture)?;
+        assert!(!presenter.native_hdr_active());
+        assert_eq!(
+            unsafe { presenter.swap.GetDesc1() }.unwrap().Format,
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        );
         assert!(presenter.resize(0, 0, u32::MAX, 1).is_err());
         drop(picture);
         assert!(presenter.last.upgrade().is_none());

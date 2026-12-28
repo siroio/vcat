@@ -193,6 +193,16 @@ impl Surface {
 type VideoConstants = [f32; 16];
 
 impl Frame {
+    pub(crate) fn is_hdr10(&self) -> bool {
+        let info = self.info.get();
+        matches!(self.surface.format, DXGI_FORMAT_P010 | RGB10)
+            && info.hdr.is_some_and(|hdr| {
+                // Pass through only PQ BT.2020 samples. HLG, P3, unknown
+                // matrices and 8-bit fallbacks use the SDR conversion path.
+                !hdr.hlg && matches!((hdr.primaries, info.color_space), (9, 0 | 2 | 9) | (2, 9))
+            })
+    }
+
     fn constants(&self) -> VideoConstants {
         let info = self.info.get();
         let (w, h) = (self.width as f32, self.height as f32);
@@ -480,7 +490,14 @@ impl Gpu {
         Ok(frame)
     }
 
-    pub fn draw(&self, target: &ID3D11RenderTargetView, w: u32, h: u32, frame: Option<&Frame>) {
+    pub fn draw(
+        &self,
+        target: &ID3D11RenderTargetView,
+        w: u32,
+        h: u32,
+        frame: Option<&Frame>,
+        native_hdr: bool,
+    ) {
         let ctx = &self.context;
         unsafe { ctx.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0]) };
         let Some(frame) = frame else { return };
@@ -492,7 +509,9 @@ impl Gpu {
             frame.info.get().pixel_aspect,
         );
         let params = frame.constants();
-        let pixel = if self.tone_mapping && frame.info.get().hdr.is_some() {
+        // For native HDR10, the regular Y'CbCr-to-R'G'B' shader already emits
+        // full-range PQ BT.2020. Let the RGB10 render target quantize it once.
+        let pixel = if !native_hdr && self.tone_mapping && frame.info.get().hdr.is_some() {
             &self.hdr
         } else {
             &self.pixel
