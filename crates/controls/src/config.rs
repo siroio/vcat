@@ -76,6 +76,8 @@ impl Default for Config {
                 ("u", Review(crate::Review::Loop(crate::LoopAction::Clear))),
                 ("l", Review(crate::Review::Loop(crate::LoopAction::Toggle))),
                 ("k", Review(crate::Review::Mark(String::new()))),
+                ("r", Review(crate::Review::Pin)),
+                ("c", Review(crate::Review::ToggleComparison)),
                 ("f8", Review(crate::Review::SaveFrame(None))),
                 ("esc", Quit),
             ]

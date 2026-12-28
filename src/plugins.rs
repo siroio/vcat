@@ -53,6 +53,14 @@ impl Callback {
         t.set("zoom", state.review.zoom)?;
         t.set("pan_x", state.review.x)?;
         t.set("pan_y", state.review.y)?;
+        if let Some(pin) = state.review.reference {
+            t.set("reference", pin.us as f64 / 1e6)?;
+            t.set("reference_frame", pin.number)?;
+            t.set(
+                "compare",
+                (pin.visible && !state.native_hdr_active).then_some(pin.split),
+            )?;
+        }
         t.set("indexing", state.indexing)?;
         t.set("pending_frame", state.pending_frame)?;
         t.set("indexed_frames", state.indexed)?;

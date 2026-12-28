@@ -55,6 +55,7 @@ struct View {
     drawn_dock: Dock,
     focus_field: Option<dock::Field>,
     drag_pan: Option<(f32, f32, i16, i16)>,
+    drag_split: Option<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -174,6 +175,7 @@ impl View {
             drawn_dock: Dock::Off,
             focus_field: None,
             drag_pan: None,
+            drag_split: None,
         }
     }
 
@@ -195,6 +197,7 @@ impl View {
         }
         if state.file != self.state.file {
             self.drag_pan = None;
+            self.drag_split = None;
             self.scrub = None;
             self.probe = None;
             self.requested_preview = None;
@@ -356,6 +359,16 @@ impl View {
         }
     }
 
+    fn place_split(&mut self, x: f32, window: &Window) {
+        let (left, width, _) =
+            picture_bounds(self.rect, self.state.display_aspect, window.scale_factor());
+        let split = ((x - left) * 100. / width.max(1.)).round().clamp(0., 100.) as u8;
+        if self.drag_split != Some(split) {
+            self.drag_split = Some(split);
+            self.review(Review::Compare(split));
+        }
+    }
+
     fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.last_motion = Instant::now();
         let size = window.viewport_size();
@@ -369,6 +382,11 @@ impl View {
             self.scrub = None;
             self.volume_drag = None;
             self.drag_pan = None;
+            self.drag_split = None;
+        }
+        if self.drag_split.is_some() {
+            self.place_split(x, window);
+            return;
         }
         if let Some((sx, sy, px, py)) = self.drag_pan {
             let scale = (self.state.review.zoom as f32 / 100. - 1.).max(0.25);
@@ -377,10 +395,9 @@ impl View {
                     .round()
                     .clamp(-100., 100.) as i16
             };
-            let next = (
-                axis(px, x - sx, w - self.dock_width(w)),
-                axis(py, y - sy, top),
-            );
+            let (_, width, height) =
+                picture_bounds(self.rect, self.state.display_aspect, window.scale_factor());
+            let next = (axis(px, x - sx, width), axis(py, y - sy, height));
             if next != (self.state.review.x, self.state.review.y) {
                 self.review(Review::Pan(next.0, next.1))
             }
@@ -404,6 +421,10 @@ impl View {
 
     fn mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.drag_pan = None;
+        if self.drag_split.is_some() {
+            self.place_split(event.position.x.into(), window);
+            self.drag_split = None;
+        }
         if self.scrub.take().is_some() {
             self.player.command(Command::Seek(ruler::time_at(
                 event.position.x.into(),
@@ -522,6 +543,7 @@ impl Render for View {
                 cx.listener(|v, _, _, cx| {
                     v.volume_drag = None;
                     v.drag_pan = None;
+                    v.drag_split = None;
                     v.scrub = None;
                     v.probe = None;
                     cx.notify();
@@ -553,7 +575,12 @@ impl Render for View {
                                             cx.listener(
                                                 |v, ev: &gpui::MouseDownEvent, window, cx| {
                                                     v.focus.focus(window, cx);
-                                                    if ev.modifiers.control
+                                                    if ev.modifiers.shift
+                                                        && v.state.review.reference.is_some()
+                                                        && !v.state.native_hdr_active
+                                                    {
+                                                        v.place_split(ev.position.x.into(), window);
+                                                    } else if ev.modifiers.control
                                                         && v.state.review.zoom > 100
                                                     {
                                                         v.drag_pan = Some((
@@ -605,6 +632,22 @@ impl Render for View {
                 s.child(self.timeline(w, cx)).child(self.transport(w, cx))
             })
     }
+}
+
+// Match the D3D viewport after pixel rounding, then return logical coordinates.
+fn picture_bounds(rect: (i32, u32, u32), aspect: f32, scale: f32) -> (f32, f32, f32) {
+    let (_, w, h) = rect;
+    if w == 0 || h == 0 || aspect <= 0. {
+        return (0., 1., 1.);
+    }
+    let (w, h) = (w as f32, h as f32);
+    let width = (h * aspect).round().clamp(1., w);
+    let height = (w / aspect).round().clamp(1., h);
+    (
+        ((w - width) * 0.5).floor() / scale,
+        width / scale,
+        height / scale,
+    )
 }
 
 fn video_rect(top: f32, width: f32, height: f32, scale: f32) -> (i32, u32, u32) {
@@ -664,6 +707,13 @@ pub fn run(initial: Option<PathBuf>, config: Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparison_and_pan_exclude_letterboxing() {
+        assert_eq!(picture_bounds((40, 1500, 750), 1., 1.5), (250., 500., 500.));
+        assert_eq!(picture_bounds((40, 900, 900), 2., 1.5), (0., 600., 300.));
+        assert_eq!(picture_bounds((0, 0, 0), 0., 1.), (0., 1., 1.));
+    }
 
     #[test]
     fn d3d_child_does_not_cover_the_title_or_transport_at_fractional_dpi() {

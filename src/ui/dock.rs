@@ -628,6 +628,70 @@ impl View {
                         ),
                 ),
         );
+        let mut compare = group().child(
+            row()
+                .gap(px(6.))
+                .child(label("コマ比較").flex_1())
+                .when_some(info.reference, |r, pin| {
+                    r.child(
+                        number(12.).text_color(rgb(SIGNAL)).child(
+                            pin.number
+                                .map_or_else(|| time_text(Some(pin.us)), |n| format!("#{n:06}")),
+                        ),
+                    )
+                })
+                .child(
+                    key_cmd("pin", "現在のコマを基準にする  R", Review::Pin).child(
+                        if info.reference.is_some() {
+                            "再固定"
+                        } else {
+                            "基準に固定"
+                        },
+                    ),
+                )
+                .when(info.reference.is_some(), |r| {
+                    r.child(
+                        icon_button("unpin", "基準コマを解除", Icon::Close)
+                            .on_click(cx.listener(|v, _, _, _| v.review(Review::ClearReference))),
+                    )
+                }),
+        );
+        if let Some(pin) = info.reference {
+            let mut modes = row().gap(px(4.));
+            for (n, title) in [(0, "現在"), (50, "左右"), (100, "基準")] {
+                let active = match n {
+                    0 => !pin.visible || pin.split == 0,
+                    100 => pin.visible && pin.split == 100,
+                    _ => pin.visible && pin.split > 0 && pin.split < 100,
+                };
+                let cmd = if n == 0 {
+                    Review::HideComparison
+                } else {
+                    Review::Compare(n)
+                };
+                modes = modes.child(
+                    key_cmd(title, title, cmd)
+                        .flex_1()
+                        .when(active, |b| {
+                            b.bg(rgb(SELECTED))
+                                .text_color(rgb(ACCENT))
+                                .border_color(rgb(0x986334))
+                        })
+                        .child(title),
+                );
+            }
+            let hint = if state.native_hdr_active {
+                "HDR10 出力中は比較を休止します".into()
+            } else if pin.visible && pin.split > 0 && pin.split < 100 {
+                format!("左に基準 {}%   ·   Shift ＋ ドラッグで移動", pin.split)
+            } else {
+                "C で比較の表示を切り替え".into()
+            };
+            compare = compare
+                .child(modes)
+                .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(hint));
+        }
+        body = body.child(compare);
         let mut marks = group()
             .child(
                 row()

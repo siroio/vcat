@@ -770,6 +770,7 @@ fn shortcuts(cfg: &Config) -> Vec<AnyElement> {
         key_row("レビュー".into(), vec!["F4".into()]),
         key_row("コマ番号へ移動".into(), vec!["Ctrl + G".into()]),
         key_row("フレームをコピー".into(), vec!["Ctrl + C".into()]),
+        key_row("比較線を移動".into(), vec!["Shift + ドラッグ".into()]),
         key_row(
             "拡大・縮小・全体表示".into(),
             vec!["Ctrl + ＋".into(), "Ctrl + －".into(), "Ctrl + 0".into()],
@@ -810,6 +811,8 @@ fn shortcuts(cfg: &Config) -> Vec<AnyElement> {
             Review(ReviewCommand::Loop(LoopAction::Toggle)) => "A–B リピート切替",
             Review(ReviewCommand::Loop(LoopAction::Clear)) => "区間を解除",
             Review(ReviewCommand::Mark(_)) => "マーカーを追加",
+            Review(ReviewCommand::Pin) => "現在のコマを比較用に固定",
+            Review(ReviewCommand::ToggleComparison) => "比較表示を切り替え",
             Review(ReviewCommand::SaveFrame(None)) => "フレームを PNG 保存",
             Play => "再生",
             Pause => "一時停止",

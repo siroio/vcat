@@ -29,6 +29,7 @@ vcat ctl loop a|b|on|off|toggle|clear | loop START END
 vcat ctl mark [NAME] | mark-go N | mark-remove N | mark-prev | mark-next
 vcat ctl chapter N | chapter-prev | chapter-next
 vcat ctl snapshot [FILE.png] | copy-frame
+vcat ctl compare pin|toggle|off|clear|0..100   percent shown on the left
 vcat ctl zoom 100..800|in|out|fit | pan X Y    percentages
 vcat ctl playlist-select N | playlist-move FROM TO | playlist-remove N
 vcat ctl playlist-sort | playlist-reverse | panel list|review|off
@@ -42,6 +43,7 @@ vcat ctl get NAME            file state position duration frame resolution
                              subtitle subtitle-tracks subtitle-text subtitle-delay subtitle-size
                              auto-next autoplay resume hwdec cache-limit
                              playlist markers chapters loop-a loop-b loop zoom pan
+                             reference reference-frame reference-bytes compare
                              indexing indexed-frames pending-frame prerolls preroll-hits";
 
 fn run() -> Result<(), String> {

@@ -35,6 +35,11 @@ pub enum Review {
     PrevChapter,
     SaveFrame(Option<PathBuf>),
     CopyFrame,
+    Pin,
+    Compare(u8),
+    HideComparison,
+    ToggleComparison,
+    ClearReference,
     Zoom(u16),
     ZoomIn,
     ZoomOut,
@@ -96,6 +101,16 @@ impl Review {
             ("snapshot", None) => SaveFrame(None),
             ("snapshot", Some(p)) if !p.is_empty() => SaveFrame(Some(p.into())),
             ("copy-frame", None) => CopyFrame,
+            ("compare", Some("pin")) => Pin,
+            ("compare", Some("off")) => HideComparison,
+            ("compare", Some("toggle")) => ToggleComparison,
+            ("compare", Some("clear")) => ClearReference,
+            ("compare", Some(n)) => Compare(
+                n.parse::<u8>()
+                    .ok()
+                    .filter(|n| *n <= 100)
+                    .ok_or("compare expects pin, toggle, off, clear or 0..100 percent")?,
+            ),
             ("zoom", Some("in")) => ZoomIn,
             ("zoom", Some("out")) => ZoomOut,
             ("zoom", Some("fit")) => Zoom(100),
@@ -165,6 +180,11 @@ impl Review {
                 format!("snapshot {}", path.to_str().ok_or("invalid Unicode path")?)
             }
             CopyFrame => "copy-frame".into(),
+            Pin => "compare pin".into(),
+            Compare(n) => format!("compare {n}"),
+            HideComparison => "compare off".into(),
+            ToggleComparison => "compare toggle".into(),
+            ClearReference => "compare clear".into(),
             Zoom(n) => format!("zoom {n}"),
             ZoomIn => "zoom in".into(),
             ZoomOut => "zoom out".into(),
@@ -208,6 +228,13 @@ mod tests {
             r"snapshot C:\出力 1\試写.png",
             "copy-frame",
             "zoom in",
+            "compare pin",
+            "compare off",
+            "compare toggle",
+            "compare clear",
+            "compare 0",
+            "compare 57",
+            "compare 100",
             "zoom out",
             "zoom fit",
             "zoom 235",
@@ -241,6 +268,9 @@ mod tests {
     fn review_bounds_and_invalid_requests() {
         for s in [
             "frame-seek 0",
+            "compare -1",
+            "compare 101",
+            "compare",
             "frame-seek -1",
             "loop -1 0",
             "loop 0 0",

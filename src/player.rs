@@ -29,6 +29,7 @@ pub struct Snapshot {
     pub duration: i64,
     pub frame: Option<u64>,
     pub size: (u32, u32),
+    pub display_aspect: f32,
     pub index: usize,
     pub count: usize,
     pub playlist: Option<Playlist>,
@@ -142,6 +143,23 @@ impl Snapshot {
             "loop-b" => self.review.span.b.map(seconds).unwrap_or_default(),
             "loop" => self.review.span.active.to_string(),
             "zoom" => self.review.zoom.to_string(),
+            "reference" => self
+                .review
+                .reference
+                .map(|r| seconds(r.us))
+                .unwrap_or_default(),
+            "reference-frame" => self
+                .review
+                .reference
+                .and_then(|r| r.number)
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+            "reference-bytes" => self.review.reference.map_or(0, |r| r.bytes).to_string(),
+            "compare" => self
+                .review
+                .reference
+                .filter(|r| r.visible && !self.native_hdr_active)
+                .map_or_else(|| "off".to_owned(), |r| r.split.to_string()),
             "pan" => format!("{} {}", self.review.x, self.review.y),
             "markers" => self
                 .review
@@ -201,6 +219,10 @@ impl Snapshot {
             "loop-a",
             "loop-b",
             "zoom",
+            "reference",
+            "reference-frame",
+            "reference-bytes",
+            "compare",
             "pan",
             "resolution",
             "decoder",
@@ -435,12 +457,16 @@ impl Player {
             }
             snapshot.audio_track = movie.audio.as_ref().map_or(0, |a| a.track());
             snapshot.audio_labels = movie.audio_tracks.clone();
-            snapshot.cache = movie.history.extra_bytes();
+            snapshot.cache = movie
+                .history
+                .extra_bytes()
+                .saturating_add(self.review.info.reference.map_or(0, |r| r.bytes));
             snapshot.hits = movie.cache_hits;
             snapshot.refills = movie.refills;
             snapshot.prerolls = movie.prerolls;
             snapshot.preroll_hits = movie.preroll_hits;
             if let Some(sample) = movie.current() {
+                snapshot.display_aspect = sample.image.display_aspect();
                 snapshot.hdr = match sample.transfer {
                     16 => "pq",
                     18 => "hlg",
@@ -460,7 +486,13 @@ impl Player {
     fn refresh_memory(&mut self) {
         self.gpu = self.display.as_ref().and_then(Presenter::memory_budget);
         if let Some(movie) = &mut self.movie {
-            let limit = self.config.frame_limit_mib.saturating_mul(1024 * 1024);
+            // Reserve one full frame even when the pinned surface still shares
+            // storage with the current frame or an entry in the history.
+            let limit = self
+                .config
+                .frame_limit_mib
+                .saturating_mul(1024 * 1024)
+                .saturating_sub(self.review.info.reference.map_or(0, |r| r.bytes));
             let budget = self.gpu.map_or(limit, |info| {
                 available_history(
                     limit,
@@ -514,6 +546,7 @@ impl Player {
         true
     }
     fn load_current(&mut self, auto: bool) -> Result<(), String> {
+        self.clear_reference()?;
         // Release the previous decoder pool and subtitle workers before opening
         // the next file, even if the next decoder cannot be initialized.
         self.movie = None;
@@ -758,6 +791,15 @@ impl Player {
             Autoplay(value) => Arc::make_mut(&mut self.config).autoplay = value,
             Hwdec(value) => Arc::make_mut(&mut self.config).hwdec = value,
             CacheLimit(mib) => {
+                if self
+                    .review
+                    .info
+                    .reference
+                    .is_some_and(|r| r.bytes > mib.saturating_mul(1024 * 1024))
+                {
+                    self.clear_reference()?;
+                    self.note("履歴容量に合わせて基準コマを解除しました");
+                }
                 Arc::make_mut(&mut self.config).frame_limit_mib = mib;
                 self.refresh_memory();
             }

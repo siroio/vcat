@@ -62,8 +62,18 @@ impl Span {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reference {
+    pub us: i64,
+    pub number: Option<u64>,
+    pub bytes: usize,
+    pub split: u8,
+    pub visible: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewInfo {
+    pub reference: Option<Reference>,
     pub span: Span,
     pub markers: Arc<[Marker]>,
     pub chapters: Arc<[(i64, String)]>,
@@ -75,6 +85,7 @@ impl Default for ReviewInfo {
     fn default() -> Self {
         Self {
             span: Span::default(),
+            reference: None,
             markers: Arc::default(),
             chapters: Arc::default(),
             zoom: 100,
@@ -261,6 +272,16 @@ impl Player {
         (info.zoom, info.x, info.y) = (zoom, x, y);
         Ok(())
     }
+    pub(super) fn clear_reference(&mut self) -> Result<(), String> {
+        if self.review.info.reference.is_some() {
+            self.display
+                .as_mut()
+                .ok_or("no display")?
+                .clear_reference()?;
+            Arc::make_mut(&mut self.review.info).reference = None;
+        }
+        Ok(())
+    }
     fn change_markers(
         &mut self,
         edit: impl FnOnce(&mut Vec<Marker>) -> Result<(), String>,
@@ -314,6 +335,47 @@ impl Player {
         let (time, occurrence) = (current.us, current.occurrence());
         let info = &self.review.info;
         match action {
+            Pin => {
+                let display = self.display.as_mut().ok_or("no display")?;
+                if display.native_hdr_active() {
+                    return Err("比較には映像設定で HDR10 出力をオフにしてください".into());
+                }
+                if current.image.bytes() > self.config.frame_limit_mib.saturating_mul(1024 * 1024) {
+                    return Err("比較には 1 コマ以上の履歴容量が必要です".into());
+                }
+                let reference = Reference {
+                    us: time,
+                    number: current.number,
+                    bytes: display.pin_reference()?,
+                    split: 50,
+                    visible: true,
+                };
+                Arc::make_mut(&mut self.review.info).reference = Some(reference);
+                self.refresh_memory();
+                self.note("左に基準コマを固定しました   C で切替");
+            }
+            Compare(_) | HideComparison | ToggleComparison => {
+                let mut reference = info.reference.ok_or("R で基準コマを固定してください")?;
+                match action {
+                    Compare(split) => {
+                        reference.split = split;
+                        reference.visible = true;
+                    }
+                    HideComparison => reference.visible = false,
+                    _ => reference.visible = !reference.visible,
+                }
+                let display = self.display.as_mut().ok_or("no display")?;
+                if reference.visible && display.native_hdr_active() {
+                    return Err("比較には映像設定で HDR10 出力をオフにしてください".into());
+                }
+                display
+                    .set_comparison(reference.visible.then_some(reference.split as f32 / 100.))?;
+                Arc::make_mut(&mut self.review.info).reference = Some(reference);
+            }
+            ClearReference => {
+                self.clear_reference()?;
+                self.refresh_memory();
+            }
             Loop(change) => {
                 let span = info.span.edit(change, time, movie.decoder.duration_us())?;
                 Arc::make_mut(&mut self.review.info).span = span;
