@@ -20,11 +20,62 @@ vcat.exe -- 'C:\動画 1\第2話.mkv'
 | `mute` | ミュートのオン・オフを切り替え。既定キーは M |
 | `repeat off` / `repeat one` / `repeat all` | 繰り返しなし、現在の動画を繰り返す、再生リスト全体を繰り返す |
 | `frame-step -1` / `frame-step 1` | 1コマ戻す、進める。符号付きで1～1000コマを指定できる |
+| `frame-seek 150` | 先頭を1とした150コマ目へ移動し一時停止。表示順の照合と移動を待って終了 |
 | `seek 12.5` | 先頭から12.5秒に移動。小数点以下は6桁まで |
 | `prev` / `next` | 前後のファイルに移動 |
 | `status` / `get frame` | `名前=値` の一覧、または指定した値だけを取得 |
 | `plugin NAME` | 有効な Lua プラグインが登録したコマンドを呼び出す |
 | `quit` | プレイヤーを終了 |
+
+### コマを比較して保存する
+
+次の例では150コマ目を左に固定し、右に151コマ目を表示する。最後のコマを超える指定などで失敗した場合は、古い画像を保存しないよう終了コードを確認する。
+
+```powershell
+vcat.exe ctl frame-seek 150
+if ($LASTEXITCODE -ne 0) { throw '指定コマへ移動できません' }
+vcat.exe ctl compare pin
+vcat.exe ctl frame-step 1
+vcat.exe ctl zoom 200
+vcat.exe ctl snapshot
+```
+
+| 引数 | 動作 |
+| --- | --- |
+| `compare pin` / `compare 35` | 現在のコマを固定し、左半分に表示。数値は基準コマの表示割合（0～100%） |
+| `compare off` / `compare toggle` / `compare clear` | 非表示、表示切替、基準コマの解放。非表示の間も基準コマを保持する |
+| `zoom 200` / `zoom in` / `zoom out` / `zoom fit` | 100～800% の整数で指定。増減は25ポイント。全体表示に戻すと位置も中央に戻る |
+| `pan -25 40` | 拡大時の横と縦の位置。各軸 −100～100、中央は `0 0` |
+| `snapshot` / `snapshot 'C:\画像\確認.png'` | 元の画素数で PNG を保存しパスを返す。既存ファイルの上書きはしない。省略時は動画の隣の `vcat-frames` に自動採番 |
+| `copy-frame` | 現在のコマを Windows のクリップボードに画像としてコピー |
+
+保存・コピーするのは現在のコマの SDR 画像。字幕、比較用の基準コマ、拡大やパンの効果は含まない。比較には1コマ分以上の履歴予算が必要。HDR10 出力中は比較を使えない。
+
+### 区間と目印を操作する
+
+| 引数 | 動作 |
+| --- | --- |
+| `loop a` / `loop b` | 現在のコマの時刻を A / B に設定。B を設定すると A 以上 B 未満を繰り返す。A 未設定時は先頭から |
+| `loop 1.25 3.5` | 秒で両端を指定して区間リピートを有効にする。再生開始は `play` |
+| `loop on` / `loop off` / `loop toggle` / `loop clear` | 有効、無効、切替、両端の消去 |
+| `mark` / `mark 'カットの始点'` | 現在のコマにマーカーを追加。既存のコマに名前を指定すると改名。名前は1行、100文字以内 |
+| `mark-go 2` / `mark-remove 2` | 表示順で2番のマーカーへ移動、または削除 |
+| `mark-prev` / `mark-next` | 前・次のマーカーへ移動 |
+| `chapter 2` / `chapter-prev` / `chapter-next` | 指定した章・前の章・次の章の開始位置へ移動 |
+
+マーカーは動画別に設定ファイルの拡張子を `.markers.toml` に置き換えたファイルに保存する。動画を切り替えると A–B、比較、ズームは解除される。
+
+### 再生リストを操作する
+
+| 引数 | 動作 |
+| --- | --- |
+| `panel list` / `panel review` / `panel off` | 再生リスト、レビューを表示、またはパネルを閉じる |
+| `playlist-select 3` | 現在のリストで3番の動画を開く |
+| `playlist-move 3 1` | 3番の項目を先頭へ移動 |
+| `playlist-remove 3` | 一覧から外す。再生対象の動画は除外不可。ディスク上のファイルには影響しない |
+| `playlist-sort` / `playlist-reverse` | ファイル名の自然順に戻す、または現在の並びを反転 |
+
+番号はすべて1始まり。一覧を編集した後は `get playlist` で新しい番号を確認できる。
 
 ### 音声と字幕を切り替える
 
@@ -32,6 +83,7 @@ vcat.exe -- 'C:\動画 1\第2話.mkv'
 
 | 引数 | 動作 |
 | --- | --- |
+| `audio-device default` / `audio-device ID` | Windows 既定の出力、または `get audio-devices` が返す ID に切り替える。設定の保存先は `audio.device` |
 | `audio-track auto` / `audio-track off` / `audio-track 2` | 音声トラックを選ぶ |
 | `subtitle auto` / `subtitle off` / `subtitle 1` | 内蔵または外付けのテキスト字幕を選ぶ |
 | `audio-next` / `subtitle-next` | 対象の次のトラックへ移る。末尾の次はオフ、その次は1番 |
@@ -100,9 +152,17 @@ vcat.exe ctl get gpu-bytes
 | `file` / `state` / `error` | ファイルパス、再生状態（`idle` / `playing` / `paused`）、エラーメッセージ |
 | `position` / `duration` / `resolution` | 現在位置と長さ（秒）、解像度 |
 | `frame` / `index` / `count` | コマ番号と再生リスト内の番号（1始まり）、ファイル数 |
+| `indexing` / `indexed-frames` / `pending-frame` | 追加索引の作成中か、照合したコマ数、移動待ちのコマ番号（なしは `0`） |
+| `playlist` | 番号とファイルパスをタブで区切った一覧 |
+| `markers` / `chapters` | 番号、秒、名前をタブで区切った一覧 |
+| `loop` / `loop-a` / `loop-b` | 区間リピートの有効・無効、両端の秒数。未設定の時刻は空 |
+| `zoom` / `pan` | 拡大率（%）、横と縦の位置を空白で区切った値 |
+| `reference` / `reference-frame` / `reference-bytes` | 基準コマの秒数、コマ番号、確保した予算（バイト）。未確定の番号は空 |
+| `compare` | 基準コマが占める左側の割合（%）。非表示時は `off` |
 | `speed` / `repeat` | 再生倍率（例 `1.25`）、繰り返し設定（`off` / `one` / `all`） |
 | `autoplay` / `auto-next` / `resume` | 自動再生、自動送り、再生位置の記録と復元の有効・無効 |
 | `audio` / `volume` / `muted` | 音声出力の有効・無効、音量、ミュート状態 |
+| `audio-devices` / `audio-device` | 利用可能な出力の ID と名前をタブで区切った一覧、設定中の ID または `default` |
 | `audio-tracks` / `subtitle-tracks` | トラック一覧。1行ごとに番号と名前をタブで区切る |
 | `audio-track` / `subtitle` | 選択中の番号。未選択は `0` |
 | `audio-delay` / `subtitle-delay` | 音声と字幕の遅延（ミリ秒） |
@@ -110,11 +170,12 @@ vcat.exe ctl get gpu-bytes
 | `hwdec` / `decoder` | 設定（`auto` / `no`）、使用中のデコーダー（`d3d11va` / `cpu`） |
 | `hdr` / `tone-mapping` | 入力映像の種別（`pq` / `hlg` / `sdr`、表示前は `none`）、変換設定（`auto` / `off`） |
 | `native-hdr` / `output` | HDR10 出力の設定値（真偽値）と実際の出力形式（`hdr10` / `sdr`） |
-| `cache-limit` / `cache-bytes` | フレームキャッシュの設定上限（MiB）、使用量（バイト） |
+| `cache-limit` / `cache-bytes` | 履歴の設定上限（MiB）、基準コマの予算を含む使用量（バイト） |
 | `cache-hits` / `refills` | キャッシュのヒット回数、再読み込み回数 |
+| `prerolls` / `preroll-hits` | 連続コマ戻しで履歴の先読みが完了した回数、先読みした範囲が使われた回数 |
 | `gpu-bytes` / `gpu-budget` | GPU メモリの使用量と予算（バイト） |
 
-シーク後などでコマ番号が未確定なら `status` は `frame=?` を返す。`get frame` は標準エラーに理由を出して失敗するため、スクリプトでは[終了コード](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_automatic_variables#lastexitcode)を確認する。
+シーク後などでコマ番号が未確定なら `status` は `frame=?` を返す。`get frame` は表示順を確認して番号を返す。`frame-seek` とともに、初めて遠い位置を指定すると照合に時間がかかる。別の端末から `status` で進捗を確認できる。終端を越えた場合や移動を取り消した場合は非ゼロで終了する。スクリプトでは[終了コード](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_automatic_variables#lastexitcode)を確認する。
 
 ```powershell
 $frame = vcat.exe ctl get frame
