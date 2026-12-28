@@ -147,24 +147,16 @@ fn group() -> Div {
         .flex_none()
         .flex()
         .flex_col()
-        .pt(px(5.))
-        .pb(px(18.))
-        .gap(px(11.))
+        .pt(px(6.))
+        .pb(px(8.))
+        .gap(px(5.))
 }
 fn key(id: &'static str, text: &'static str) -> Stateful<Div> {
-    button(id, text)
-        .h(px(31.))
-        .px(px(9.))
-        .gap(px(5.))
-        .border_1()
-        .border_color(rgb(EDGE))
-        .bg(rgb(CONTROL))
-        .text_size(px(13.))
-        .font_weight(FontWeight::NORMAL)
+    push_button(id, text).gap(px(4.))
 }
 fn icon_button(id: impl Into<gpui::ElementId>, tip: &'static str, icon: Icon) -> Stateful<Div> {
     button(id, tip)
-        .size(px(25.))
+        .size(px(22.))
         .child(icon.draw(14., SUBTLE))
         .tooltip(tooltip(tip))
 }
@@ -202,12 +194,8 @@ impl View {
     pub(super) fn dock_width(&self, w: f32) -> f32 {
         if self.state.dock == Dock::Off {
             0.
-        } else if w < 780. {
-            280.
-        } else if w < 1060. {
-            306.
         } else {
-            330.
+            (w * 0.25).clamp(252., 300.).round()
         }
     }
     fn submit(&mut self, field: Field, cx: &mut Context<Self>) {
@@ -246,7 +234,6 @@ impl View {
     pub(super) fn dock_panel(
         &mut self,
         w: f32,
-        h: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -276,56 +263,65 @@ impl View {
             edit.update(cx, |input, cx| input.focus_for_edit(window, cx));
             self.focus_field = None;
         }
-        let mut tabs = row()
-            .w_full()
-            .h(px(44.))
-            .gap(px(3.))
-            .px(px(9.))
-            .bg(rgb(BG))
-            .border_b_1()
-            .border_color(rgb(OUTLINE));
-        for (id, title, icon, target) in [
-            ("list-tab", "リスト", Icon::Queue, Dock::List),
-            ("review-tab", "レビュー", Icon::Review, Dock::Review),
+        let mut tabs = row().w_full().h(px(28.)).bg(rgb(BG));
+        for (id, title, target) in [
+            ("list-tab", "再生リスト", Dock::List),
+            ("review-tab", "レビュー", Dock::Review),
         ] {
-            let active = target == mode;
-            let color = if active { ACCENT } else { SUBTLE };
-            tabs = tabs.child(
-                button(id, title)
-                    .h(px(31.))
-                    .flex_1()
-                    .gap(px(7.))
-                    .text_color(rgb(color))
-                    .font_weight(FontWeight::NORMAL)
-                    .text_size(px(13.))
-                    .when(active, |s| s.bg(rgb(SELECTED)))
-                    .child(icon.draw(16., color))
-                    .child(title)
-                    .on_click(cx.listener(move |v, _, w, cx| {
-                        v.focus.focus(w, cx);
-                        v.review(Review::Panel(target))
-                    })),
-            );
-        }
-        tabs = tabs.child(
-            icon_button("hide-panel", "パネルを閉じる  Esc", Icon::Close)
-                .ml(px(6.))
-                .on_click(cx.listener(|v, _, w, cx| {
+            tabs = tabs.child(tab(id, title, mode == target).on_click(cx.listener(
+                move |v, _, w, cx| {
                     v.focus.focus(w, cx);
-                    v.review(Review::Panel(Dock::Off))
-                })),
+                    v.review(Review::Panel(target))
+                },
+            )));
+        }
+        let summary = self
+            .state
+            .playlist
+            .as_ref()
+            .filter(|_| mode == Dock::List)
+            .map(|list| {
+                panel.update_queue(list, cx);
+                panel.matches.as_ref().map_or_else(
+                    || format!("{} 件", list.len()),
+                    |found| format!("{} / {} 件", found.len(), list.len()),
+                )
+            });
+        tabs = tabs.child(
+            row()
+                .flex_1()
+                .h_full()
+                .pr(px(3.))
+                .justify_end()
+                .border_b_1()
+                .border_color(rgb(OUTLINE))
+                .when_some(summary, |s, count| {
+                    s.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .mr(px(5.))
+                            .child(count),
+                    )
+                })
+                .child(
+                    icon_button("hide-panel", "パネルを閉じる  Esc", Icon::Close).on_click(
+                        cx.listener(|v, _, w, cx| {
+                            v.focus.focus(w, cx);
+                            v.review(Review::Panel(Dock::Off))
+                        }),
+                    ),
+                ),
         );
-        let (scroll, top, bottom) = if mode == Dock::Review {
-            (panel.review_scroll.clone(), 49., 5.)
+        let (scroll, top) = if mode == Dock::Review {
+            (panel.review_scroll.clone(), 30.)
         } else {
-            (
-                panel.list.0.borrow().base_handle.clone(),
-                if h < 215. { 86. } else { 99. },
-                if h > 214. { 51. } else { 3. },
-            )
+            (panel.list.0.borrow().base_handle.clone(), 66.)
         };
         let body = if mode == Dock::List {
-            self.queue_panel(h, cx).into_any_element()
+            self.queue_panel(cx).into_any_element()
         } else {
             self.review_panel(cx).into_any_element()
         };
@@ -342,32 +338,40 @@ impl View {
             .border_color(rgb(OUTLINE))
             .child(tabs)
             .child(body)
-            .child(scroll_indicator(scroll, top, bottom, 3.))
+            .child(scroll_indicator(scroll, top, 3., 3.))
             .id("right-panel")
             .on_scroll(|_, _, cx| cx.stop_propagation())
     }
 
-    fn queue_panel(&mut self, h: f32, cx: &mut Context<Self>) -> Div {
+    fn queue_panel(&mut self, cx: &mut Context<Self>) -> Div {
         let Some(list) = self.state.playlist.as_ref() else {
             return centered()
                 .flex_1()
                 .text_color(rgb(MUTED))
                 .child("動画を開くと一覧が表示されます");
         };
-        let panel = self.panel.as_mut().unwrap();
-        panel.update_queue(list, cx);
+        let panel = self.panel.as_ref().unwrap();
         let count = panel.matches.as_ref().map_or(list.len(), Vec::len);
-        let summary = if panel.matches.is_some() {
-            format!("{count} / {} 件", list.len())
-        } else {
-            format!("{} 件", list.len())
-        };
         let mut queue = div().flex().flex_col().flex_1().min_h_0().child(
-            div()
-                .flex_none()
-                .px(px(11.))
-                .py(px(if h < 215. { 4. } else { 11. }))
-                .child(panel.search.clone()),
+            row()
+                .px(px(7.))
+                .py(px(6.))
+                .gap(px(4.))
+                .child(div().flex_1().min_w_0().child(panel.search.clone()))
+                .when(list.len() > 1, |s| {
+                    s.child(
+                        key("sort", "名前順に並べる")
+                            .px(px(6.))
+                            .child("名前順")
+                            .on_click(cx.listener(|v, _, _, _| v.review(Review::Sort))),
+                    )
+                    .child(
+                        key("reverse", "現在の順番を逆にする")
+                            .px(px(6.))
+                            .child("逆順")
+                            .on_click(cx.listener(|v, _, _, _| v.review(Review::Reverse))),
+                    )
+                }),
         );
         if count == 0 {
             queue = queue.child(
@@ -391,35 +395,9 @@ impl View {
                 .w_full(),
             );
         }
-        queue.when(h > 214. && list.len() > 1, |s| {
-            s.child(
-                row()
-                    .w_full()
-                    .h(px(49.))
-                    .px(px(10.))
-                    .gap(px(6.))
-                    .border_t_1()
-                    .border_color(rgb(RULE))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(12.))
-                            .text_color(rgb(MUTED))
-                            .child(summary),
-                    )
-                    .child(
-                        key("sort", "名前順")
-                            .child("名前順")
-                            .on_click(cx.listener(|v, _, _, _| v.review(Review::Sort))),
-                    )
-                    .child(
-                        key("reverse", "逆順")
-                            .child("逆順")
-                            .on_click(cx.listener(|v, _, _, _| v.review(Review::Reverse))),
-                    ),
-            )
-        })
+        queue
     }
+
     fn queue_row(&self, i: usize, cx: &mut Context<Self>) -> Option<Div> {
         let list = self.state.playlist.as_ref()?;
         let panel = self.panel.as_ref()?;
@@ -435,64 +413,72 @@ impl View {
         let title = gpui::SharedString::from(title);
         let mut item = row()
             .group("playlist-row")
+            .relative()
             .w_full()
-            .h(px(42.))
-            .pr(px(7.))
-            .border_l(px(3.))
-            .border_color(rgb(if active { ACCENT } else { PANEL }))
+            .h(px(24.))
             .when(active, |s| s.bg(rgb(SELECTED)))
             .child(
                 button(("queue-item", index), "この動画を開く")
-                    .flex_1()
+                    .w_full()
                     .h_full()
                     .min_w_0()
+                    .rounded_none()
                     .justify_start()
-                    .pl(px(15.))
-                    .pr(px(5.))
+                    .pr(px(8.))
                     .aria_label(title.clone())
                     .when(title.chars().count() > 14, |s| {
                         s.tooltip(tooltip(title.clone()))
                     })
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(13.))
-                            .truncate()
-                            .child(title),
+                        centered()
+                            .w(px(20.))
+                            .when(active, |s| s.child(Icon::Play.draw(12., ACCENT))),
                     )
+                    .child(div().min_w_0().flex_1().truncate().child(title))
                     .on_click(cx.listener(move |v, _, w, cx| {
                         v.focus.focus(w, cx);
                         v.review(Review::Select(n))
                     })),
             );
-        if panel.matches.is_none() && list.len() > 1 {
-            for (can, id, label, icon, to) in [
-                (index > 0, "up-item", "前に移動", Icon::Up, n - 1),
-                (n < list.len(), "down-item", "後ろに移動", Icon::Down, n + 1),
-            ] {
-                item = if can {
-                    item.child(
-                        icon_button((id, index), label, icon)
-                            .invisible()
-                            .group_hover("playlist-row", |s| s.visible())
-                            .on_click(cx.listener(move |v, _, _, _| v.review(Review::Move(n, to)))),
-                    )
-                } else {
-                    item.child(div().w(px(25.)).flex_none())
-                };
+        // Don't reserve a column for controls that aren't visible.
+        let reorder = panel.matches.is_none() && list.len() > 1;
+        if reorder || !active {
+            let mut actions = row()
+                .absolute()
+                .right_0()
+                .pr(px(6.))
+                .top_0()
+                .h_full()
+                .bg(rgb(HOVER))
+                // The file button extends under this strip. Keep down events
+                // on the strip so editing the queue cannot also open a file.
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .invisible()
+                .group_hover("playlist-row", |s| s.visible());
+            if reorder {
+                for (can, id, label, icon, to) in [
+                    (index > 0, "up-item", "前に移動", Icon::Up, n - 1),
+                    (n < list.len(), "down-item", "後ろに移動", Icon::Down, n + 1),
+                ] {
+                    actions =
+                        if can {
+                            actions.child(icon_button((id, index), label, icon).on_click(
+                                cx.listener(move |v, _, _, _| v.review(Review::Move(n, to))),
+                            ))
+                        } else {
+                            actions.child(div().w(px(22.)).flex_none())
+                        };
+                }
             }
+            if !active {
+                actions = actions.child(
+                    icon_button(("remove", index), "リストから外す", Icon::Close)
+                        .on_click(cx.listener(move |v, _, _, _| v.review(Review::Remove(n)))),
+                );
+            }
+            item = item.child(actions);
         }
-        Some(if active {
-            item.child(centered().size(px(25.)).child(Icon::Play.draw(13., ACCENT)))
-        } else {
-            item.child(
-                icon_button(("remove", index), "リストから外す", Icon::Close)
-                    .invisible()
-                    .group_hover("playlist-row", |s| s.visible())
-                    .on_click(cx.listener(move |v, _, _, _| v.review(Review::Remove(n)))),
-            )
-        })
+        Some(item)
     }
 
     fn review_panel(&self, cx: &Context<Self>) -> Stateful<Div> {
@@ -507,9 +493,8 @@ impl View {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(13.))
-            .pt(px(7.))
-            .pb(px(14.));
+            .pt(px(3.))
+            .pb(px(7.));
         if state.size.0 == 0 {
             return body.child(label("動画を開くと操作できます").mt(px(18.)));
         }
@@ -543,10 +528,14 @@ impl View {
             let arrow = if open { Icon::Down } else { Icon::Right };
             let header = button(title, title)
                 .w_full()
-                .h(px(39.))
+                .h(px(25.))
+                .aria_expanded(open)
+                .rounded_none()
                 .justify_start()
-                .gap(px(8.))
-                .px(px(5.))
+                .gap(px(5.))
+                .pl(px(6.))
+                .pr(px(11.))
+                .bg(rgb(if open { CONTROL } else { PANEL }))
                 .child(arrow.draw(14., MUTED))
                 .child(
                     div()
@@ -555,7 +544,7 @@ impl View {
                         .child(title),
                 )
                 .when(section == Frames, |s| {
-                    s.child(number(14.).text_color(rgb(ACCENT)).child(status.clone()))
+                    s.child(number(13.).text_color(rgb(TEXT)).child(status.clone()))
                 })
                 .when(enabled && !open, |s| {
                     s.child(div().size(px(5.)).rounded_full().bg(rgb(SIGNAL)))
@@ -588,7 +577,7 @@ impl View {
                     Markers => self.marker_controls(panel, cx),
                     Chapters => self.chapter_controls(cx),
                 };
-                item = item.child(content.px(px(6.)));
+                item = item.child(content.pl(px(10.)).pr(px(11.)));
             }
             body = body.child(item);
         }
@@ -605,7 +594,7 @@ impl View {
                     .child(div().flex_1().min_w_0().child(panel.frame.clone()))
                     .child(
                         key("goto", "移動")
-                            .w(px(59.))
+                            .w(px(53.))
                             .child("移動")
                             .on_click(cx.listener(|v, _, _, cx| v.submit(Field::Frame, cx))),
                     ),
@@ -623,7 +612,7 @@ impl View {
                     )
                     .child(
                         button("fit-video", "拡大を解除  Ctrl+0")
-                            .h(px(26.))
+                            .h(px(22.))
                             .w(px(62.))
                             .bg(rgb(INSET))
                             .child(
@@ -644,13 +633,13 @@ impl View {
                     .child(
                         review_button(cx, "png", "元解像度で保存  F8", Review::SaveFrame(None))
                             .flex_1()
-                            .child(Icon::Camera.draw(16., ACCENT))
+                            .child(Icon::Camera.draw(14., SUBTLE))
                             .child("PNG 保存"),
                     )
                     .child(
                         review_button(cx, "copy", "画像コピー  Ctrl+C", Review::CopyFrame)
                             .flex_1()
-                            .child(Icon::Copy.draw(15., SUBTLE))
+                            .child(Icon::Copy.draw(14., SUBTLE))
                             .child("コピー"),
                     ),
             )
@@ -666,12 +655,12 @@ impl View {
         ] {
             points = points.child(
                 button(letter, tooltip_text)
-                    .h(px(35.))
+                    .h(px(26.))
                     .flex_1()
                     .gap(px(7.))
                     .bg(rgb(INSET))
                     .border_1()
-                    .border_color(rgb(if time.is_some() { 0x477e6e } else { OUTLINE }))
+                    .border_color(rgb(if time.is_some() { 0x5f8455 } else { OUTLINE }))
                     .child(
                         number(13.)
                             .font_weight(FontWeight::SEMIBOLD)
@@ -698,7 +687,7 @@ impl View {
                             .px(px(9.))
                             .gap(px(5.))
                             .text_size(px(12.))
-                            .bg(rgb(if span.active { 0x253f38 } else { RULE }))
+                            .bg(rgb(if span.active { 0x344030 } else { RULE }))
                             .text_color(rgb(if span.active { SIGNAL } else { SUBTLE }))
                             .child(Icon::Loop.draw(14., if span.active { SIGNAL } else { SUBTLE }))
                             .child(if span.active { "オン" } else { "オフ" })
@@ -768,7 +757,7 @@ impl View {
                         .when(active, |b| {
                             b.bg(rgb(SELECTED))
                                 .text_color(rgb(ACCENT))
-                                .border_color(rgb(ACCENT))
+                                .border_color(rgb(OUTLINE))
                         })
                         .child(title),
                 );
@@ -776,7 +765,7 @@ impl View {
             let hint = if state.native_hdr_active {
                 "HDR10 出力中は比較を休止します".into()
             } else if pin.visible && pin.split > 0 && pin.split < 100 {
-                format!("左に基準 {}%   ·   Shift ＋ ドラッグで移動", pin.split)
+                format!("基準 {}%　Shift + ドラッグで移動", pin.split)
             } else {
                 "C で比較の表示を切り替え".into()
             };
@@ -811,7 +800,7 @@ impl View {
                     .child(div().flex_1().min_w_0().child(panel.label.clone()))
                     .child(
                         key("new-mark", "マーカーを追加  K")
-                            .w(px(59.))
+                            .w(px(53.))
                             .text_color(rgb(ACCENT))
                             .child("追加")
                             .on_click(cx.listener(|v, _, _, cx| v.submit(Field::Label, cx))),
@@ -832,7 +821,7 @@ impl View {
                         button(("mark", i), "記録したコマへ移動")
                             .flex_1()
                             .min_w_0()
-                            .h(px(29.))
+                            .h(px(23.))
                             .gap(px(9.))
                             .justify_start()
                             .child(
@@ -862,7 +851,7 @@ impl View {
         for (i, (us, title)) in info.chapters.iter().enumerate() {
             section = section.child(
                 button(("chapter", i), "チャプターへ移動")
-                    .h(px(29.))
+                    .h(px(23.))
                     .w_full()
                     .gap(px(9.))
                     .justify_start()

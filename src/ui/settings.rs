@@ -2,21 +2,16 @@
 //! as the transport and CLI; opening it never resizes the D3D video surface.
 use super::{Source, View, icons::Icon, pick, theme::*, title_options};
 use gpui::{
-    AnyElement, Bounds, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, Role,
-    ScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, div, point, prelude::*,
-    px, rgb, size,
+    AnyElement, Bounds, Context, Div, Entity, FocusHandle, KeyDownEvent, Role, ScrollHandle,
+    Window, WindowBounds, WindowControlArea, WindowOptions, div, point, prelude::*, px, rgb, size,
 };
 use vcat_controls::{Command, Config, Repeat, Track};
 use vcat_controls::{LoopAction, Review as ReviewCommand};
 
 pub(super) const KEYS: usize = 4;
-const PAGES: [(&str, Icon); 5] = [
-    ("再生", Icon::Play),
-    ("映像", Icon::Video),
-    ("音声", Icon::Audio),
-    ("字幕", Icon::Subtitle),
-    ("キー操作", Icon::Keys),
-];
+// Leave the entire playback page visible, including the resume privacy note.
+const MIN_HEIGHT: f32 = 282.;
+const PAGES: [&str; 5] = ["再生", "映像", "音声", "字幕", "キー操作"];
 
 pub(super) struct Settings {
     owner: Entity<View>,
@@ -72,12 +67,12 @@ impl View {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 self.display,
-                size(px(766.), px(600.)),
+                size(px(424.), px(MIN_HEIGHT)),
                 cx,
             ))),
-            window_min_size: Some(size(px(605.), px(360.))),
+            window_min_size: Some(size(px(394.), px(MIN_HEIGHT))),
             display_id: self.display,
-            titlebar: title_options("設定  ·  vcat"),
+            titlebar: title_options("環境設定 - vcat"),
             ..Default::default()
         };
         let opening = cx.open_window(options, move |window, cx| {
@@ -127,13 +122,16 @@ impl Settings {
         setting(
             label,
             button(label, label)
-                .h(px(32.))
-                .w(px(250.))
+                .h(px(23.))
+                .flex_1()
+                .min_w_0()
+                .aria_expanded(open)
                 .bg(rgb(INSET))
                 .border_1()
                 .border_color(rgb(if open { ACCENT } else { OUTLINE }))
                 .px(px(10.))
                 .gap(px(8.))
+                .tooltip(tooltip(name.clone()))
                 .child(div().min_w_0().flex_1().truncate().child(name))
                 .child(if open { Icon::Up } else { Icon::Down }.draw(16., MUTED))
                 .on_click(cx.listener(move |s, _, _, cx| {
@@ -192,8 +190,8 @@ impl Settings {
             "," | "comma" if event.keystroke.modifiers.control => window.remove_window(),
             "s" if event.keystroke.modifiers.control => self.command(Command::SaveSettings, cx),
             "tab" if event.keystroke.modifiers.shift => self.select((page + count - 1) % count, cx),
-            "tab" | "down" => self.select((page + 1) % count, cx),
-            "up" => self.select((page + count - 1) % count, cx),
+            "tab" | "down" | "right" => self.select((page + 1) % count, cx),
+            "up" | "left" => self.select((page + count - 1) % count, cx),
             key @ ("pageup" | "pagedown" | "home" | "end") => {
                 let scroll = &self.scroll[page];
                 let bottom = -scroll.max_offset().y;
@@ -212,61 +210,40 @@ impl Settings {
         }
     }
 
-    fn navigation(&self, page: usize, compact: bool, cx: &mut Context<Self>) -> Div {
-        let mut sidebar = div()
-            .h_full()
-            .flex_none()
-            .w(px(if compact { 136. } else { 168. }))
-            .flex()
-            .flex_col()
-            .py(px(18.))
-            .px(px(10.))
-            .gap(px(4.))
-            .bg(rgb(BG))
-            .border_r_1()
-            .border_color(rgb(OUTLINE));
-        for (i, (title, icon)) in PAGES.into_iter().enumerate() {
-            let on = page == i;
-            if i == KEYS {
-                sidebar = sidebar.child(div().mx(px(10.)).my(px(8.)).h(px(1.)).bg(rgb(RULE)));
-            }
-            sidebar = sidebar.child(
-                button_base(("page", i), title)
-                    .h(px(41.))
-                    .justify_start()
-                    .gap(px(12.))
-                    .font_weight(FontWeight::NORMAL)
-                    .text_size(px(14.))
-                    .text_color(rgb(if on { ACCENT } else { SUBTLE }))
-                    .when(on, |s| s.bg(rgb(SELECTED)))
-                    .hover(move |s| s.bg(rgb(if on { 0x3f5a6f } else { HOVER })))
-                    .child(
-                        div()
-                            .w(px(3.))
-                            .h(px(23.))
-                            .rounded(px(2.))
-                            .when(on, |s| s.bg(rgb(ACCENT))),
-                    )
-                    .child(icon.draw(19., if on { ACCENT } else { MUTED }))
-                    .child(title)
+    fn navigation(&self, page: usize, cx: &mut Context<Self>) -> Div {
+        let mut tabs = row().h(px(28.)).w_full();
+        for (i, title) in PAGES.into_iter().enumerate() {
+            tabs = tabs.child(
+                tab(("page", i), title, page == i)
+                    .when(i == KEYS, |s| {
+                        s.tooltip(tooltip(
+                            "キー割り当ては config.toml の [keybinds] で変更できます。",
+                        ))
+                    })
                     .on_click(cx.listener(move |s, _, _, cx| s.select(i, cx))),
             );
         }
-        sidebar
+        tabs.child(
+            div()
+                .flex_1()
+                .h_full()
+                .border_b_1()
+                .border_color(rgb(OUTLINE)),
+        )
     }
 }
+
+const LABEL_WIDTH: f32 = 108.;
 
 fn setting(label: &'static str, control: impl IntoElement) -> AnyElement {
     row()
         .w_full()
-        .min_h(px(50.))
-        .gap(px(6.))
-        .justify_between()
+        .h(px(28.))
         .child(
             div()
-                .min_w_0()
-                .text_size(px(14.))
-                .font_weight(FontWeight::NORMAL)
+                .w(px(LABEL_WIDTH))
+                .flex_none()
+                .text_color(rgb(SUBTLE))
                 .child(label),
         )
         .child(control)
@@ -277,44 +254,52 @@ fn rule() -> AnyElement {
     div()
         .w_full()
         .h(px(1.))
-        .my(px(7.))
+        .my(px(6.))
         .flex_none()
         .bg(rgb(RULE))
         .into_any_element()
 }
 
 fn note(text: impl Into<String>) -> AnyElement {
+    hint(text).into_any_element()
+}
+
+fn hint(text: impl Into<String>) -> Div {
     div()
         .w_full()
         .flex_none()
-        .text_size(px(13.))
-        .line_height(px(20.))
+        .text_size(px(12.))
+        .line_height(px(17.))
         .text_color(rgb(MUTED))
         .child(text.into())
-        .into_any_element()
 }
 
-fn switch(title: &'static str, on: bool, command: Command, cx: &Context<Settings>) -> AnyElement {
-    setting(
-        title,
-        button_base(title, title)
-            .role(Role::Switch)
-            .w(px(44.))
-            .h(px(24.))
-            .p(px(3.))
-            .rounded(px(12.))
-            .bg(rgb(if on { ACCENT } else { 0x52565e }))
-            .when(on, |s| s.justify_end())
-            .when(!on, |s| s.justify_start())
-            .hover(move |s| s.bg(rgb(if on { 0xacdaff } else { 0x666b75 })))
-            .child(
-                div()
-                    .size(px(18.))
-                    .rounded_full()
-                    .bg(rgb(if on { 0x1b3444 } else { 0xe8ebef })),
-            )
-            .on_click(cx.listener(move |s, _, _, cx| s.command(command.clone(), cx))),
-    )
+fn checkbox(title: &'static str, on: bool, command: Command, cx: &Context<Settings>) -> AnyElement {
+    row()
+        .w_full()
+        .h(px(25.))
+        .child(
+            button_base(title, title)
+                .role(Role::CheckBox)
+                .aria_toggled(on.into())
+                .gap(px(7.))
+                .h_full()
+                .pr(px(6.))
+                .group("checkbox")
+                .child(
+                    centered()
+                        .size(px(14.))
+                        .rounded(px(2.))
+                        .border_1()
+                        .border_color(rgb(if on { OUTLINE } else { 0x65676b }))
+                        .bg(rgb(INSET))
+                        .group_hover("checkbox", |s| s.border_color(rgb(MUTED)))
+                        .when(on, |s| s.child(Icon::Check.draw(14., TEXT))),
+                )
+                .child(title)
+                .on_click(cx.listener(move |s, _, _, cx| s.command(command.clone(), cx))),
+        )
+        .into_any_element()
 }
 
 fn stepper(
@@ -324,13 +309,11 @@ fn stepper(
     up: Command,
     cx: &Context<Settings>,
 ) -> AnyElement {
-    let font = if value.len() > 12 { 11. } else { 14. };
     stepper_with_value(
         title,
-        number(font)
-            .min_w(px(105.))
+        number(13.)
+            .min_w(px(80.))
             .px(px(5.))
-            .text_color(rgb(TEXT))
             .text_center()
             .child(value),
         down,
@@ -347,86 +330,75 @@ fn stepper_with_value(
     cx: &Context<Settings>,
 ) -> AnyElement {
     let key = |id: usize, icon: Icon, command: Command| {
-        button_base((title, id), if id == 0 { "減らす" } else { "増やす" })
-            .size(px(32.))
-            .rounded(px(3.))
-            .bg(tint(0x48515b, 0x404750))
-            .hover(|s| s.bg(rgb(0x51555d)))
-            .child(icon.draw(17., TEXT))
+        button((title, id), if id == 0 { "減らす" } else { "増やす" })
+            .w(px(23.))
+            .h_full()
+            .rounded_none()
+            .bg(rgb(CONTROL))
+            .child(icon.draw(14., TEXT))
             .on_click(cx.listener(move |s, _, _, cx| s.command(command.clone(), cx)))
     };
     setting(
         title,
         row()
+            .h(px(23.))
             .bg(rgb(INSET))
             .border_1()
             .border_color(rgb(OUTLINE))
-            .rounded(px(4.))
-            .p(px(1.))
+            .rounded(px(2.))
             .child(key(0, Icon::Minus, down))
             .child(value)
             .child(key(1, Icon::Plus, up)),
     )
 }
 
-fn segment(
+fn radios(
     id: &'static str,
     values: impl IntoIterator<Item = (&'static str, bool, Command)>,
     cx: &Context<Settings>,
 ) -> Div {
-    let mut segment = row()
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(5.))
-        .bg(rgb(INSET))
-        .border_1()
-        .border_color(rgb(OUTLINE));
+    let mut options = row().gap(px(6.));
     for (i, (label, on, cmd)) in values.into_iter().enumerate() {
-        segment = segment.child(
-            button_base((id, i), label)
-                .flex_1()
-                .min_w_0()
-                .h(px(30.))
-                .rounded(px(3.))
-                .font_weight(FontWeight::NORMAL)
-                .bg(rgb(if on { SELECTED } else { 0x292c32 }))
-                .text_color(rgb(if on { ACCENT } else { SUBTLE }))
-                .hover(move |s| s.bg(rgb(if on { 0x3f5a6f } else { HOVER })))
+        options = options.child(
+            button((id, i), label)
+                .role(Role::RadioButton)
+                .aria_toggled(on.into())
+                .h(px(23.))
+                .pr(px(5.))
+                .gap(px(5.))
+                .child(
+                    centered()
+                        .size(px(14.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgb(if on { OUTLINE } else { 0x65676b }))
+                        .bg(rgb(INSET))
+                        .when(on, |s| {
+                            s.child(div().size(px(6.)).rounded_full().bg(rgb(TEXT)))
+                        }),
+                )
                 .child(label)
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    if matches!(cmd, Command::Speed(_)) {
-                        s.expanded = None;
-                        cx.notify();
-                    }
-                    s.command(cmd.clone(), cx)
-                })),
+                .on_click(cx.listener(move |s, _, _, cx| s.command(cmd.clone(), cx))),
         );
     }
-    segment
+    options
 }
 
 fn playback(cfg: &Config, open: bool, cx: &Context<Settings>) -> Vec<AnyElement> {
-    let speeds = [
-        ("0.5×", 50),
-        ("0.75×", 75),
-        ("1.0×", 100),
-        ("1.25×", 125),
-        ("1.5×", 150),
-        ("2.0×", 200),
-    ];
     let modes = [
-        ("オフ", Repeat::Off),
-        ("1 本", Repeat::One),
-        ("リスト", Repeat::All),
+        ("なし", Repeat::Off),
+        ("1本", Repeat::One),
+        ("リスト全体", Repeat::All),
     ];
     let mut items = vec![stepper_with_value(
         "再生速度",
         button("speed-choices", "再生速度を選択")
-            .w(px(105.))
-            .h(px(32.))
-            .gap(px(6.))
-            .child(number(14.).child(format!("{:.2}×", f64::from(cfg.speed) / 100.)))
-            .child(if open { Icon::Up } else { Icon::Down }.draw(14., MUTED))
+            .w(px(80.))
+            .h_full()
+            .gap(px(4.))
+            .aria_expanded(open)
+            .child(number(13.).child(format!("{:.2}×", f64::from(cfg.speed) / 100.)))
+            .child(if open { Icon::Up } else { Icon::Down }.draw(12., MUTED))
             .on_click(cx.listener(move |s, _, _, cx| {
                 s.expanded = (!open).then_some(Choice::Speed);
                 cx.notify();
@@ -436,50 +408,57 @@ fn playback(cfg: &Config, open: bool, cx: &Context<Settings>) -> Vec<AnyElement>
         cx,
     )];
     if open {
-        items.push(
-            segment(
-                "preset",
-                speeds.map(|(name, n)| (name, cfg.speed == n, Command::Speed(n))),
-                cx,
-            )
-            .w_full()
-            .mt(px(6.))
-            .mb(px(10.))
-            .font_family(MONO)
-            .into_any_element(),
-        );
+        let mut choices = row().w_full().h(px(27.)).gap(px(1.));
+        for speed in [50, 75, 100, 125, 150, 200] {
+            let text = format!("{}×", f64::from(speed) / 100.);
+            choices = choices.child(
+                button(("preset", speed as usize), "再生速度")
+                    .aria_label(text.clone())
+                    .flex_1()
+                    .h(px(22.))
+                    .font_family(MONO)
+                    .bg(rgb(if speed == cfg.speed { SELECTED } else { INSET }))
+                    .child(text)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.expanded = None;
+                        s.command(Command::Speed(speed), cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        items.push(choices.into_any_element());
     }
     items.extend([
+        setting(
+            "リピート",
+            radios(
+                "loop-mode",
+                modes.map(|(name, m)| (name, cfg.repeat == m, Command::Repeat(m))),
+                cx,
+            ),
+        ),
         rule(),
-        switch(
-            "開いたら再生する",
+        checkbox(
+            "ファイルを開いたら再生する",
             cfg.autoplay,
             Command::Autoplay(!cfg.autoplay),
             cx,
         ),
-        switch(
-            "次の動画を自動で再生",
+        checkbox(
+            "続けて次の動画を再生する",
             cfg.auto_next,
             Command::AutoNext(!cfg.auto_next),
             cx,
         ),
-        setting(
-            "リピート",
-            segment(
-                "loop-mode",
-                modes.map(|(name, m)| (name, cfg.repeat == m, Command::Repeat(m))),
-                cx,
-            )
-            .w(px(220.)),
-        ),
-        rule(),
-        switch(
-            "前回の位置から再開",
+        checkbox(
+            "前回の位置から再開する",
             cfg.resume,
             Command::Resume(!cfg.resume),
             cx,
         ),
-        note("オンにすると、動画のパスと再生位置を最大200件までこの PC に記録します。"),
+        hint("動画のパスと再生位置をこの PC に最大200件保存します。")
+            .pl(px(21.))
+            .into_any_element(),
     ]);
     items
 }
@@ -488,7 +467,7 @@ fn info(name: &'static str, value: impl Into<String>) -> Div {
     row()
         .w_full()
         .justify_between()
-        .h(px(26.))
+        .h(px(21.))
         .text_size(px(13.))
         .text_color(rgb(MUTED))
         .child(name)
@@ -500,27 +479,20 @@ fn video(owner: &View, open: bool, cx: &Context<Settings>) -> Vec<AnyElement> {
     let state = &owner.state;
     let limit = cfg.frame_limit_mib;
     let mut items = vec![
-        switch(
-            "ハードウェアデコード",
+        checkbox(
+            "ハードウェアデコードを使う（次の動画から）",
             cfg.hwdec,
             Command::Hwdec(!cfg.hwdec),
             cx,
         ),
-        note("次に動画を開いたときから反映されます。"),
-        setting(
-            "HDR → SDR 変換",
-            segment(
-                "tone-map",
-                [
-                    ("自動", cfg.tone_mapping, Command::ToneMapping(true)),
-                    ("オフ", !cfg.tone_mapping, Command::ToneMapping(false)),
-                ],
-                cx,
-            )
-            .w(px(175.)),
+        checkbox(
+            "HDR を自動で SDR に変換",
+            cfg.tone_mapping,
+            Command::ToneMapping(!cfg.tone_mapping),
+            cx,
         ),
-        switch(
-            "対応画面で HDR10 出力",
+        checkbox(
+            "対応ディスプレイに HDR10 で出力",
             cfg.native_hdr,
             Command::NativeHdr(!cfg.native_hdr),
             cx,
@@ -533,18 +505,25 @@ fn video(owner: &View, open: bool, cx: &Context<Settings>) -> Vec<AnyElement> {
             Command::CacheLimit(limit.saturating_add(32).min(usize::MAX / 1048576)),
             cx,
         ),
-        note("0 MiB ではコマを戻すたびに再デコードします。"),
     ];
+    if limit == 0 {
+        items.push(
+            hint("コマを戻すたびに再デコードします。")
+                .pl(px(LABEL_WIDTH))
+                .into_any_element(),
+        );
+    }
     if state.size.0 > 0 {
         items.push(rule());
         items.push(
             button("video-details", "映像と GPU の情報")
                 .w_full()
-                .h(px(36.))
+                .h(px(25.))
                 .gap(px(7.))
                 .justify_start()
                 .child(if open { Icon::Down } else { Icon::Right }.draw(15., MUTED))
                 .child("映像情報")
+                .aria_expanded(open)
                 .on_click(cx.listener(move |s, _, _, cx| {
                     s.expanded = (!open).then_some(Choice::VideoInfo);
                     cx.notify();
@@ -573,7 +552,7 @@ fn video(owner: &View, open: bool, cx: &Context<Settings>) -> Vec<AnyElement> {
                 .w_full()
                 .px(px(14.))
                 .py(px(9.))
-                .rounded(px(5.))
+                .rounded(px(1.))
                 .bg(rgb(BG))
                 .flex_none()
                 .child(info(
@@ -623,13 +602,13 @@ fn output_choices(
             button(("audio-device", i), "音声出力先を選択")
                 .aria_label(name.clone())
                 .w_full()
-                .h(px(36.))
+                .h(px(25.))
                 .justify_start()
-                .px(px(12.))
-                .mb(px(2.))
+                .px(px(8.))
+                .mb(px(1.))
                 .gap(px(9.))
                 .bg(rgb(if on { SELECTED } else { BG }))
-                .child(Icon::Audio.draw(16., if on { ACCENT } else { MUTED }))
+                .tooltip(tooltip(name.clone()))
                 .child(div().flex_1().min_w_0().truncate().child(name))
                 .when(on, |s| s.child(Icon::Check.draw(15., ACCENT)))
                 .on_click(cx.listener(move |s, _, _, cx| {
@@ -712,7 +691,7 @@ fn tracks(owner: &View, sub: bool, settings: &Settings, cx: &Context<Settings>) 
                 Command::VolumeUp,
                 cx,
             ),
-            switch("ミュート", cfg.muted, Command::Mute, cx),
+            checkbox("ミュート", cfg.muted, Command::Mute, cx),
         ]
     };
     if !sub && state.audio {
@@ -772,7 +751,7 @@ fn tracks(owner: &View, sub: bool, settings: &Settings, cx: &Context<Settings>) 
     let selected_name = match mode {
         Track::Auto => labels
             .get(current.wrapping_sub(1))
-            .map_or_else(|| "自動選択".to_string(), |name| format!("自動  ·  {name}")),
+            .map_or_else(|| "自動選択".to_string(), |name| format!("自動  ({name})")),
         Track::Off => "オフ".into(),
         Track::Number(n) => labels
             .get(n.saturating_sub(1))
@@ -784,15 +763,11 @@ fn tracks(owner: &View, sub: bool, settings: &Settings, cx: &Context<Settings>) 
         items.push(
             row()
                 .w_full()
-                .justify_end()
+                .pl(px(LABEL_WIDTH))
+                .mt(px(3.))
                 .child(
-                    button("add-subtitle", "字幕ファイルを追加")
-                        .h(px(32.))
-                        .px(px(10.))
-                        .gap(px(6.))
-                        .bg(rgb(CONTROL))
-                        .child(Icon::Plus.draw(15., TEXT))
-                        .child("字幕ファイルを追加")
+                    push_button("add-subtitle", "字幕ファイルを追加")
+                        .child("字幕ファイルを追加…")
                         .on_click(
                             cx.listener(|s, _, _, cx| pick(s.owner.clone(), Source::Subtitle, cx)),
                         ),
@@ -823,11 +798,11 @@ fn tracks(owner: &View, sub: bool, settings: &Settings, cx: &Context<Settings>) 
             button(("track", i), "トラック選択")
                 .w_full()
                 .justify_start()
-                .h(px(39.))
-                .px(px(12.))
-                .gap(px(10.))
-                .mb(px(2.))
-                .bg(rgb(if selected { SELECTED } else { BG }))
+                .h(px(25.))
+                .px(px(8.))
+                .gap(px(6.))
+                .mb(px(1.))
+                .bg(rgb(if selected { SELECTED } else { INSET }))
                 .aria_label(label.to_string())
                 .child(
                     centered()
@@ -836,7 +811,7 @@ fn tracks(owner: &View, sub: bool, settings: &Settings, cx: &Context<Settings>) 
                         .border_1()
                         .border_color(rgb(if selected { ACCENT } else { MUTED }))
                         .when(selected, |s| {
-                            s.child(div().size(px(8.)).rounded_full().bg(rgb(ACCENT)))
+                            s.child(div().size(px(6.)).rounded_full().bg(rgb(TEXT)))
                         }),
                 )
                 .when(i >= 2, |s| {
@@ -890,34 +865,25 @@ fn key_name(key: &str) -> String {
 fn key_row(label: String, keys: Vec<String>) -> AnyElement {
     row()
         .w_full()
-        .h(px(39.))
-        .border_b_1()
-        .border_color(rgb(RULE))
+        .h(px(24.))
         .gap(px(6.))
         .child(div().flex_1().min_w_0().truncate().child(label))
-        .children(keys.into_iter().map(|key| {
-            centered()
-                .min_w(px(30.))
-                .px(px(8.))
-                .h(px(25.))
-                .rounded(px(4.))
-                .border_1()
-                .border_color(rgb(EDGE))
-                .bg(rgb(CONTROL))
+        .child(
+            div()
+                .max_w(gpui::relative(0.62))
+                .truncate()
                 .font_family(LATIN)
-                .font_weight(FontWeight::NORMAL)
-                .text_size(px(13.))
-                .child(key)
-        }))
+                .text_color(rgb(SUBTLE))
+                .child(keys.join("    ")),
+        )
         .into_any_element()
 }
 
 fn shortcuts(cfg: &Config) -> Vec<AnyElement> {
     use Command::*;
     let mut items = vec![
-        note("キー割り当ては config.toml の [keybinds] で変更できます。"),
         key_row("ファイルを開く".into(), vec!["Ctrl + O".into()]),
-        key_row("フォルダを開く".into(), vec!["Ctrl + Shift + O".into()]),
+        key_row("フォルダーを開く".into(), vec!["Ctrl + Shift + O".into()]),
         key_row("全画面切替".into(), vec!["F".into()]),
         key_row("設定".into(), vec!["F2".into(), "Ctrl + ,".into()]),
         key_row("キー操作".into(), vec!["F1".into()]),
@@ -994,9 +960,6 @@ impl Render for Settings {
         let dirty = cfg != &owner.config;
         let saved = owner.state.saved;
         let err = owner.state.error.clone();
-        let (title, _) = PAGES[page];
-        let width = f32::from(window.viewport_size().width);
-        let compact = width < 690.;
         let scroll = self.scroll[page].clone();
         // Build handlers after taking a snapshot of the owner's UI settings.
         let items = match page {
@@ -1008,7 +971,7 @@ impl Render for Settings {
         let feedback = if !err.is_empty() {
             err.clone()
         } else if dirty && !saved {
-            "次回も使うには保存してください。".into()
+            "未保存の変更があります".into()
         } else {
             String::new()
         };
@@ -1019,131 +982,74 @@ impl Render for Settings {
                 row()
                     .w_full()
                     .h(px(HEADER))
-                    .bg(rgb(BG))
                     .border_b_1()
                     .border_color(rgb(OUTLINE))
                     .child(
-                        div()
-                            .flex()
+                        row()
                             .flex_1()
-                            .items_center()
                             .h_full()
-                            .px(px(16.))
-                            .gap(px(10.))
+                            .pl(px(11.))
                             .window_control_area(WindowControlArea::Drag)
-                            .child(Icon::Mark.draw(16., ACCENT))
-                            .child(
-                                div()
-                                    .text_color(rgb(SUBTLE))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .child("設定"),
-                            ),
+                            .child("環境設定"),
                     )
                     .child(window_buttons(window)),
             )
+            .child(self.navigation(page, cx))
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .child(self.navigation(page, compact, cx))
+                    .bg(rgb(PANEL))
+                    .py(px(7.))
                     .child(
                         div()
+                            .id(("settings-body", page))
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            .size_full()
                             .flex()
                             .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .px(px(if compact { 18. } else { 26. }))
-                            .bg(rgb(PANEL))
-                            .child(
-                                row()
-                                    .w_full()
-                                    .h(px(57.))
-                                    .border_b_1()
-                                    .border_color(rgb(RULE))
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_size(px(17.))
-                                            .line_height(px(30.))
-                                            .child(title),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id(("settings-body", page))
-                                    .overflow_y_scroll()
-                                    .track_scroll(&scroll)
-                                    .flex_1()
-                                    .min_h_0()
-                                    .py(px(10.))
-                                    .w_full()
-                                    .flex()
-                                    .flex_col()
-                                    .children(items),
-                            )
-                            .child(scroll_indicator(scroll, 64., 7., 7.)),
-                    ),
+                            .px(px(14.))
+                            .children(items),
+                    )
+                    .child(scroll_indicator(scroll, 3., 3., 3.)),
             )
             .child(
                 row()
                     .w_full()
-                    .h(px(64.))
-                    .gap(px(10.))
-                    .px(px(18.))
+                    .h(px(41.))
+                    .gap(px(6.))
+                    .px(px(11.))
                     .border_t_1()
                     .border_color(rgb(OUTLINE))
-                    .bg(rgb(BG))
-                    .when(dirty && err.is_empty(), |s| {
-                        s.child(div().size(px(6.)).rounded_full().bg(rgb(ACCENT)))
-                    })
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(13.))
-                            .line_height(px(19.))
-                            .max_h(px(42.))
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .max_h(px(32.))
                             .overflow_hidden()
-                            .text_color(rgb(if !err.is_empty() {
-                                ERROR
-                            } else if saved {
-                                SIGNAL
-                            } else {
-                                SUBTLE
-                            }))
+                            .text_color(rgb(if err.is_empty() { MUTED } else { ERROR }))
                             .child(feedback),
                     )
                     .child(
-                        button("dismiss", "閉じる")
-                            .h(px(36.))
-                            .w(px(86.))
-                            .bg(rgb(CONTROL))
-                            .border_1()
-                            .border_color(rgb(EDGE))
-                            .child("閉じる")
-                            .on_click(|_, w, _| w.remove_window()),
-                    )
-                    .child(
-                        button_base("save-settings", "設定を保存")
-                            .w(px(134.))
-                            .h(px(36.))
-                            .gap(px(8.))
-                            .bg(primary())
-                            .text_color(rgb(0x172d3b))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .hover(|s| s.bg(rgb(0xacdaff)))
-                            .active(|s| s.bg(rgb(0x82b4d8)))
-                            .child(if saved { Icon::Check } else { Icon::Save }.draw(17., 0x172d3b))
-                            .child(if saved {
-                                "保存済み"
-                            } else {
-                                "設定を保存"
-                            })
+                        push_button("save-settings", "設定を保存")
+                            .w(px(82.))
+                            .when(dirty && !saved, |s| s.border_color(rgb(ACCENT)))
+                            .child(if saved { "保存済み" } else { "保存" })
                             .tooltip(tooltip("設定を保存  Ctrl+S"))
                             .on_click(
                                 cx.listener(|s, _, _, cx| s.command(Command::SaveSettings, cx)),
                             ),
+                    )
+                    .child(
+                        push_button("dismiss", "閉じる")
+                            .w(px(82.))
+                            .child("閉じる")
+                            .on_click(|_, w, _| w.remove_window()),
                     ),
             )
     }

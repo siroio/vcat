@@ -23,9 +23,8 @@ use std::{
 use theme::*;
 use vcat_controls::{Command, Config, Dock, Review};
 
-const RULER: f32 = 18.;
 const REVIEW_RULER: f32 = 34.;
-const TRANSPORT: f32 = 50.;
+const TRANSPORT: f32 = 38.;
 const HIDE_AFTER: Duration = Duration::from_millis(2300);
 
 struct View {
@@ -42,6 +41,7 @@ struct View {
     notice_until: Option<Instant>,
     volume_drag: Option<u8>,
     fader: Rc<Cell<(f32, f32)>>,
+    rail: Rc<Cell<ruler::Rail>>,
     title: String,
     preferences: Option<WindowHandle<settings::Settings>>,
     opening: bool,
@@ -109,7 +109,7 @@ impl View {
         let initial_rect = opening_media.then(|| {
             let size = window.viewport_size();
             let width = f32::from(size.width);
-            let height = (f32::from(size.height) - HEADER - RULER - TRANSPORT).max(0.);
+            let height = (f32::from(size.height) - HEADER - TRANSPORT).max(0.);
             video_rect(HEADER, width, height, window.scale_factor())
         });
         let player = Handle::start(raw.hwnd.get(), config.clone(), initial, initial_rect);
@@ -163,6 +163,7 @@ impl View {
             notice_until: None,
             volume_drag: None,
             fader: Rc::default(),
+            rail: Rc::default(),
             title: String::new(),
             preferences: None,
             opening: false,
@@ -208,6 +209,10 @@ impl View {
             self.hover_clock = None;
             self.notice_until = None;
         }
+        if state.dock != self.state.dock {
+            self.scrub = None;
+            self.probe = None;
+        }
         let hover = self
             .scrub
             .or(self.probe)
@@ -223,7 +228,7 @@ impl View {
             && since.elapsed() >= Duration::from_millis(135)
         {
             self.player
-                .preview(Some((us, (us as f64 / state.duration as f64) as f32)));
+                .preview(Some((us, self.rail.get().preview(us, state.duration))));
             self.requested_preview = Some(us);
         }
         if state.notice.0 != self.state.notice.0 {
@@ -377,7 +382,6 @@ impl View {
         self.last_motion = Instant::now();
         let size = window.viewport_size();
         let (x, y): (f32, f32) = (event.position.x.into(), event.position.y.into());
-        let w = f32::from(size.width);
         let top = f32::from(size.height) - TRANSPORT - self.ruler_height();
         self.over_controls = y >= top;
         let old = (self.probe, self.scrub, self.volume_drag, self.hidden);
@@ -410,14 +414,13 @@ impl View {
         if self.volume_drag.is_some() {
             self.drag_volume(x);
         }
-        let position = || ruler::time_at(x, w, self.state.duration);
+        let rail = self.rail.get();
+        let position = || rail.time(x, self.state.duration);
         if self.scrub.is_some() {
             self.scrub = Some(position());
         }
-        self.probe = (self.volume_drag.is_none()
-            && self.state.duration > 0
-            && (top..top + self.ruler_height()).contains(&y))
-        .then(position);
+        self.probe = (self.volume_drag.is_none() && self.state.duration > 0 && rail.contains(x, y))
+            .then(position);
         if old != (self.probe, self.scrub, self.volume_drag, self.hidden) {
             cx.notify();
         }
@@ -430,11 +433,11 @@ impl View {
             self.drag_split = None;
         }
         if self.scrub.take().is_some() {
-            self.player.command(Command::Seek(ruler::time_at(
-                event.position.x.into(),
-                window.viewport_size().width.into(),
-                self.state.duration,
-            )));
+            self.player.command(Command::Seek(
+                self.rail
+                    .get()
+                    .time(event.position.x.into(), self.state.duration),
+            ));
             cx.notify();
         }
         if self.volume_drag.is_some() {
@@ -486,6 +489,7 @@ impl Render for View {
         let top = if self.fullscreen { 0. } else { HEADER };
         let loaded = self.state.size.0 != 0;
         let dock = if self.hidden || !loaded {
+            self.rail.set(ruler::Rail::default());
             0.
         } else {
             self.ruler_height() + TRANSPORT
@@ -519,10 +523,10 @@ impl Render for View {
             .and_then(|s| s.to_str())
             .unwrap_or("");
         if name != self.title {
-            window.set_window_title(&format!("{name}   ·   vcat"));
+            window.set_window_title(&format!("{name} - vcat"));
             self.title = name.into();
         }
-        let panel = (side > 0.).then(|| self.dock_panel(side, content, window, cx));
+        let panel = (side > 0.).then(|| self.dock_panel(side, window, cx));
         surface()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
@@ -607,7 +611,7 @@ impl Render for View {
                                         )
                                     })
                                     .when(!loaded && !self.opening_media, |s| {
-                                        s.child(self.welcome(stage, video, cx))
+                                        s.child(self.welcome(cx))
                                     }),
                             )
                             .when(caption > 0., |s| {
@@ -635,7 +639,10 @@ impl Render for View {
                     .children(panel),
             )
             .when(loaded && !self.hidden, |s| {
-                s.child(self.timeline(w, cx)).child(self.transport(w, cx))
+                s.when(self.state.dock == Dock::Review, |s| {
+                    s.child(self.timeline(w, cx))
+                })
+                .child(self.transport(w, cx))
             })
     }
 }
@@ -677,12 +684,13 @@ pub fn run(initial: Option<PathBuf>, config: Config) {
     gpui_platform::application()
         .with_assets(icons::Icons)
         .run(move |cx: &mut App| {
-            let chrome = HEADER + RULER + TRANSPORT;
-            let width = cx.primary_display().map_or(1120., |display| {
+            let chrome = HEADER + TRANSPORT;
+            let preferred = if initial.is_some() { 1120. } else { 800. };
+            let width = cx.primary_display().map_or(preferred, |display| {
                 let screen = display.visible_bounds().size;
                 (f32::from(screen.width) - 56.)
                     .min((f32::from(screen.height) - chrome - 52.) * 16. / 9.)
-                    .clamp(540., 1120.)
+                    .clamp(540., preferred)
                     .floor()
             });
             let bounds = Bounds::centered(

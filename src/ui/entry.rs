@@ -390,7 +390,7 @@ impl Entry {
             color: rgb(if empty { MUTED } else { TEXT }).into(),
             ..Default::default()
         };
-        let line = window.text_system().shape_line(text, px(14.), &[run], None);
+        let line = window.text_system().shape_line(text, px(13.), &[run], None);
         let caret = line.x_for_index(self.buffer.head);
         let available = (area.size.width - px(2.)).max(px(0.));
         self.scroll = if active && !empty {
@@ -455,12 +455,12 @@ impl Render for Entry {
             .items_center()
             .w_full()
             .min_w_0()
-            .h(px(32.))
+            .h(px(24.))
             .flex_none()
-            .px(px(9.))
+            .px(px(6.))
             .font_family(JP)
             .bg(rgb(INSET))
-            .rounded(px(4.))
+            .rounded(px(2.))
             .border_1()
             .border_color(rgb(RULE))
             .focus(|s| s.border_color(rgb(ACCENT)))

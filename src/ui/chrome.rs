@@ -1,7 +1,5 @@
 use super::{Source, View, icons::Icon, pick, theme::*};
-use gpui::{
-    Context, Div, FontWeight, MouseButton, Window, WindowControlArea, div, prelude::*, px, rgb,
-};
+use gpui::{Context, Div, MouseButton, Window, WindowControlArea, div, prelude::*, px, rgb};
 use vcat_controls::{Dock, Review};
 
 impl View {
@@ -14,8 +12,10 @@ impl View {
             (state.notice.1.as_ref(), ACCENT)
         } else if active {
             (self.title.as_str(), TEXT)
-        } else {
+        } else if self.opening_media {
             ("", SUBTLE)
+        } else {
+            ("vcat", SUBTLE)
         };
         row()
             .w_full()
@@ -30,11 +30,11 @@ impl View {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .pl(px(13.))
-                    .pr(px(20.))
-                    .gap(px(10.))
+                    .pl(px(9.))
+                    .pr(px(8.))
+                    .gap(px(7.))
                     .window_control_area(WindowControlArea::Drag)
-                    .when(active, |s| s.child(Icon::Mark.draw(16., ACCENT)))
+                    .when(active, |s| s.child(Icon::Mark.draw(15., SUBTLE)))
                     .child(
                         div()
                             .min_w_0()
@@ -79,55 +79,63 @@ impl View {
                     cx.listener(|v, _, _, cx| v.show_settings(v.page.is_none().then_some(0), cx)),
                 ),
             )
-            .child(divider(15.).mx(px(9.)))
+            .child(divider(14.).mx(px(6.)))
             .child(window_buttons(window))
     }
 
-    pub(super) fn welcome(&self, width: f32, height: f32, cx: &mut Context<Self>) -> Div {
-        let compact = width < 340. || height < 260.;
-        // No idle transport or telemetry. The whole surface accepts drops.
-        let mut actions = row().gap(px(8.));
-        for (id, source, icon, label, tip) in [
+    pub(super) fn welcome(&self, cx: &mut Context<Self>) -> Div {
+        let mut commands = row()
+            .h(px(32.))
+            .w_full()
+            .bg(rgb(BG))
+            .border_t_1()
+            .border_color(rgb(OUTLINE))
+            .px(px(5.));
+        for (id, source, label, tip) in [
             (
                 "welcome-file",
                 Source::File,
-                Icon::File,
-                "ファイルを開く",
+                "ファイルを開く…",
                 "ファイルを開く  Ctrl+O",
             ),
             (
                 "welcome-folder",
                 Source::Folder,
-                Icon::Folder,
-                "フォルダー",
+                "フォルダーを開く…",
                 "フォルダーを開く  Ctrl+Shift+O",
             ),
         ] {
-            actions = actions.child(
+            commands = commands.child(
                 button(id, tip)
-                    .h(px(34.))
-                    .gap(px(8.))
-                    .px(px(if compact { 10. } else { 15. }))
-                    .bg(rgb(CONTROL))
-                    .border_1()
-                    .border_color(rgb(EDGE))
-                    .child(icon.draw(16., SUBTLE))
-                    .child(if width < 312. && id == "welcome-file" {
-                        "ファイル"
-                    } else {
-                        label
-                    })
+                    .h(px(24.))
+                    .px(px(8.))
+                    .text_color(rgb(SUBTLE))
+                    .child(label)
                     .tooltip(tooltip(tip))
                     .on_click(cx.listener(move |_, _, _, cx| pick(cx.entity(), source, cx))),
             );
         }
-        centered()
-            .flex_col()
+        div()
             .size_full()
-            .bg(rgb(INSET))
-            .gap(px(if compact { 18. } else { 28. }))
-            .child(wordmark(if compact { 26. } else { 34. }))
-            .child(actions)
-            .font_weight(FontWeight::NORMAL)
+            .flex()
+            .flex_col()
+            .bg(rgb(0x101113))
+            .child(
+                centered()
+                    .id("open-stage")
+                    .flex_1()
+                    .min_h_0()
+                    .child(Icon::Mark.draw(56., 0x202123))
+                    .on_click(cx.listener(|_, event: &gpui::ClickEvent, _, cx| {
+                        if event.click_count() == 2 {
+                            pick(cx.entity(), Source::File, cx);
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|_, _, _, cx| pick(cx.entity(), Source::Folder, cx)),
+                    ),
+            )
+            .child(commands)
     }
 }

@@ -11,67 +11,75 @@ use gpui::{
 use vcat_controls::{Command, Dock, Repeat};
 
 impl View {
-    fn position_display(&self, width: f32, cx: &Context<Self>) -> Div {
+    fn position_display(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let state = &self.state;
         let time = self.scrub.unwrap_or(state.position);
         let hours = state.duration >= 3_600_000_000 || time >= 3_600_000_000;
         let review = state.dock == Dock::Review;
-        let frame = self.show_frames && !review && self.scrub.is_none();
-        let mut value = clock(time, hours);
-        if frame {
-            value = state.frame.map_or_else(
+        let frame = self.show_frames && !review;
+        let value = if frame {
+            state.frame.map_or_else(
                 || {
                     if state.indexing {
-                        "照合中".to_string()
+                        "照合中".into()
                     } else {
-                        "—".to_string()
+                        "—".into()
                     }
                 },
                 |n| format!("#{n}"),
-            );
-        } else if review || self.scrub.is_some() {
-            value.push_str(&milliseconds(time));
-        }
-        let show_end = !frame
-            && !review
-            && self.scrub.is_none()
-            && state.duration > 0
-            && (width > 635. || !hours);
-        row()
-            .flex_1()
-            .min_w_0()
-            .gap(px(7.))
-            .child(
-                button("time-format", "時間とコマ番号を切替")
-                    .h(px(28.))
-                    .px(px(5.))
-                    .gap(px(8.))
-                    .font_family(LATIN)
-                    .child(div().text_size(px(14.)).child(value))
-                    .when(show_end, |s| {
-                        s.child(div().text_color(rgb(0x76808b)).child("/")).child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(rgb(MUTED))
-                                .child(clock(state.duration, hours)),
-                        )
-                    })
-                    .tooltip(tooltip("時間とコマ番号を切替     コマ指定  Ctrl+G"))
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        if v.state.dock == Dock::Review {
-                            v.focus_field = Some(super::dock::Field::Frame);
-                        } else {
-                            v.show_frames = !v.show_frames;
-                            v.player.frame_numbers(v.show_frames);
-                        }
-                        cx.notify();
-                    })),
             )
+        } else if review {
+            clock(time, hours) + &milliseconds(time)
+        } else {
+            clock(time, hours)
+        };
+        let hint = if review {
+            "コマ番号を指定  Ctrl+G"
+        } else {
+            "時間とコマ番号を切替     コマ指定  Ctrl+G"
+        };
+        let digits = if frame {
+            10
+        } else {
+            (if hours { 8 } else { 5 }) + if review { 4 } else { 0 }
+        };
+        let display = button("time-format", hint)
+            .w(px(14. + digits as f32 * 8.5))
+            .h(px(25.))
+            .ml(px(7.))
+            .bg(rgb(INSET))
+            .border_1()
+            .border_color(rgb(OUTLINE))
+            .child(number(15.).max_w_full().truncate().child(value))
+            .tooltip(tooltip(hint))
+            .on_click(cx.listener(|v, _, _, cx| {
+                if v.state.dock == Dock::Review {
+                    v.focus_field = Some(super::dock::Field::Frame);
+                } else {
+                    v.show_frames = !v.show_frames;
+                    v.player.frame_numbers(v.show_frames);
+                }
+                cx.notify();
+            }));
+        let mut strip = row().flex_1().min_w_0().child(display);
+        if !review {
+            strip = strip.child(self.timeline(width, cx));
+            if !frame && state.duration > 0 && (width >= 640. || !hours) {
+                strip = strip.child(
+                    number(13.)
+                        .text_color(rgb(SUBTLE))
+                        .child(clock(state.duration, hours)),
+                );
+            }
+        }
+        strip
             .when(width >= 750. && self.cfg().speed != 100, |s| {
                 s.child(
                     button("speed", "再生速度")
-                        .h(px(26.))
-                        .px(px(6.))
+                        .h(px(24.))
+                        .ml(px(5.))
+                        .px(px(4.))
+                        .font_family(LATIN)
                         .text_color(rgb(ACCENT))
                         .child(format!("{:.2}×", f64::from(self.cfg().speed) / 100.))
                         .on_click(cx.listener(|v, _, _, cx| v.show_settings(Some(0), cx)))
@@ -90,6 +98,7 @@ impl View {
                         },
                         true,
                     )
+                    .ml(px(4.))
                     .on_click(
                         cx.listener(|v, _, _, _| v.player.command(Command::Repeat(Repeat::Off))),
                     ),
@@ -105,10 +114,10 @@ impl View {
             (Icon::Play, "再生  Space")
         };
         let mut bank = row()
-            .h(px(32.))
+            .h(px(26.))
             .p(px(1.))
             .gap(px(1.))
-            .rounded(px(3.))
+            .rounded(px(2.))
             .bg(rgb(OUTLINE));
         let files = width >= 660. && state.count > 1;
         for (id, label, icon, command, enabled) in [
@@ -156,28 +165,30 @@ impl View {
             } else {
                 SUBTLE
             };
+            let w = if primary {
+                39.
+            } else if width >= 800. {
+                31.
+            } else {
+                27.
+            };
+            let face = if lit {
+                tint(0x9ad78d, 0x77b96e)
+            } else if primary {
+                tint(0x696a6e, 0x505155)
+            } else {
+                tint(0x505154, 0x3e3f42)
+            };
             bank = bank.child(
                 button_base(id, label)
-                    .w(px(if primary {
-                        50.
-                    } else if width >= 800. {
-                        38.
-                    } else {
-                        34.
-                    }))
+                    .w(px(w))
                     .h_full()
-                    .rounded(px(1.5))
-                    .bg(rgb(if lit {
-                        SIGNAL
-                    } else if primary {
-                        0x515a63
-                    } else {
-                        CONTROL
-                    }))
-                    .child(icon.draw(if primary { 19. } else { 16. }, color))
+                    .rounded(px(1.))
+                    .bg(face)
+                    .child(icon.draw(if primary { 16. } else { 14. }, color))
                     .when(!enabled, |b| b.cursor_default())
                     .when(enabled, |b| {
-                        b.hover(move |s| s.bg(rgb(if lit { 0x94e6b4 } else { 0x59636d })))
+                        b.hover(move |s| s.bg(rgb(if lit { 0xb0e2a4 } else { 0x68696c })))
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 v.focus.focus(w, cx);
                                 v.player.command(command.clone())
@@ -203,6 +214,7 @@ impl View {
             .id("gain")
             .role(Role::Slider)
             .aria_label(format!("音量 {value}%"))
+            .aria_numeric_value(f64::from(value))
             .w(px(width))
             .h(px(30.))
             .flex_none()
@@ -211,35 +223,35 @@ impl View {
                 canvas(
                     move |area, _, _| {
                         range.set((
-                            f32::from(area.origin.x) + 4.,
-                            f32::from(area.size.width) - 8.,
+                            f32::from(area.origin.x) + 7.,
+                            f32::from(area.size.width) - 14.,
                         ))
                     },
                     move |area, _, window, _| {
-                        let span = f32::from(area.size.width) - 8.;
+                        let span = f32::from(area.size.width) - 14.;
                         let filled = (span * value as f32 / 100.).round();
-                        let at = area.origin + point(px(4.), px(14.));
-                        window.paint_quad(fill(bounds(at, size(px(span), px(2.))), rgb(OUTLINE)));
-                        if !muted {
+                        let at = area.origin + point(px(7.), px(13.));
+                        let mut paint = |x, y, w, h, color| {
                             window.paint_quad(fill(
-                                bounds(at, size(px(filled), px(2.))),
-                                rgb(if dragging { ACCENT } else { MUTED }),
+                                bounds(at + point(px(x), px(y)), size(px(w), px(h))),
+                                rgb(color),
                             ));
+                        };
+                        paint(0., 1., span, 4., RULE);
+                        paint(0., 0., span, 4., OUTLINE);
+                        if !muted {
+                            paint(0., 1., filled, 2., if dragging { ACCENT } else { MUTED });
                         }
-                        let pos = at + point(px(filled - 2.), px(-5.));
-                        window.paint_quad(
-                            fill(
-                                bounds(pos, size(px(4.), px(12.))),
-                                rgb(if muted {
-                                    DISABLED
-                                } else if dragging {
-                                    ACCENT
-                                } else {
-                                    TEXT
-                                }),
-                            )
-                            .corner_radii(px(1.)),
+                        paint(filled - 6., -6., 12., 16., OUTLINE);
+                        paint(
+                            filled - 5.,
+                            -5.,
+                            10.,
+                            14.,
+                            if muted { DISABLED } else { SUBTLE },
                         );
+                        paint(filled - 5., -5., 10., 1., if muted { MUTED } else { TEXT });
+                        paint(filled - 1., -5., 2., 14., CONTROL);
                     },
                 )
                 .size_full(),
@@ -267,10 +279,9 @@ impl View {
         };
         let right =
             row()
-                .flex_1()
-                .min_w_0()
-                .justify_end()
-                .gap(px(4.))
+                .ml(px(7.))
+                .gap(px(2.))
+                .child(divider(16.).mr(px(4.)))
                 .when(self.volume_drag.is_some() && width >= 700., |s| {
                     s.child(
                         number(13.)
@@ -328,18 +339,16 @@ impl View {
                         },
                         false,
                     )
-                    .ml(px(if width >= 850. { 12. } else { 4. }))
+                    .ml(px(if width >= 850. { 6. } else { 2. }))
                     .on_click(|_, w, _| w.toggle_fullscreen()),
                 );
         row()
             .w_full()
             .h(px(TRANSPORT))
-            .px(px(13.))
-            .pb(px(6.))
+            .px(px(7.))
             .bg(rgb(BG))
-            .justify_between()
-            .child(self.position_display(width, cx))
             .child(self.transport_keys(width, cx))
+            .child(self.position_display(width, cx))
             .child(right)
     }
 }
