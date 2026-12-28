@@ -26,7 +26,7 @@ impl Clip {
     }
 
     fn timestamps(&self) -> Vec<i64> {
-        let mut decoder = unsafe { Decoder::open(&self.0, ptr::null_mut()) }.unwrap();
+        let mut decoder = Decoder::open_worker(&self.0).unwrap();
         let mut timestamps = Vec::new();
         while let Some(pts) = decoder.next_timestamp().unwrap() {
             timestamps.push(pts);
@@ -125,7 +125,8 @@ fn thumbnails_fit_the_display_aspect_and_use_tightly_packed_bgra() {
     ] {
         let graph = format!("color=red:r=5:d=1:s={source}");
         let clip = Clip::generate(name, &["-i", &graph, "-c:v", "ffv1"]);
-        let mut d = unsafe { Decoder::open(&clip.0, ptr::null_mut()) }.unwrap();
+        let mut d = Decoder::open_worker(&clip.0).unwrap();
+        assert!(!d.hardware());
         let (w, h, pixels) = d.thumbnail(400_000).unwrap();
         assert_eq!((w, h), expected, "{name}");
         assert_eq!(pixels.len(), (w * h * 4) as usize);
@@ -490,6 +491,7 @@ fn coarse_audio_timestamps_do_not_create_gaps() {
 fn reject_bad_input() {
     assert!(unsafe { Decoder::open(Path::new("bad\0path"), ptr::null_mut()) }.is_err());
     assert!(unsafe { Decoder::open(Path::new("missing-file.mkv"), ptr::null_mut()) }.is_err());
+    assert!(Decoder::open_worker(Path::new("missing-file.mkv")).is_err());
     assert!(AudioDecoder::open(Path::new("missing-file.mkv"), 0).is_err());
 }
 

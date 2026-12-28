@@ -16,6 +16,7 @@ unsafe extern "C" {
         device: *mut c_void,
         audio_rate: c_int,
         track: *mut c_int,
+        threads: c_int,
         duration_us: *mut i64,
         fps: *mut f64,
     ) -> c_int;
@@ -67,6 +68,7 @@ impl Input {
         device: *mut c_void,
         rate: c_int,
         track: c_int,
+        threads: c_int,
     ) -> Result<Self, String> {
         let path = path.to_str().ok_or("Invalid Unicode in file path")?;
         let name = CString::new(path).map_err(|_| "NUL in file path")?;
@@ -84,6 +86,7 @@ impl Input {
                 device,
                 rate,
                 &mut input.track,
+                threads,
                 &mut input.duration_us,
                 &mut input.fps,
             )
@@ -125,7 +128,21 @@ impl Decoder {
     /// this call. The decoder enables multithread protection on its immediate
     /// context and retains its own COM reference when using D3D11VA.
     pub unsafe fn open(path: &Path, device: *mut c_void) -> Result<Self, String> {
-        let input = unsafe { Input::open(path, device, 0, 0) }?;
+        unsafe { Self::open_with_threads(path, device, 0) }
+    }
+
+    /// Open a CPU decoder for on-demand previews or timestamp scans. Request
+    /// two threads to balance decoding speed and memory for queued frames.
+    pub fn open_worker(path: &Path) -> Result<Self, String> {
+        unsafe { Self::open_with_threads(path, ptr::null_mut(), 2) }
+    }
+
+    unsafe fn open_with_threads(
+        path: &Path,
+        device: *mut c_void,
+        threads: c_int,
+    ) -> Result<Self, String> {
+        let input = unsafe { Input::open(path, device, 0, 0, threads) }?;
         Ok(Self {
             input,
             seek_target: None,
@@ -354,7 +371,7 @@ impl AudioDecoder {
             .ok()
             .filter(|&r| r > 0)
             .ok_or("Invalid output sample rate")?;
-        let input = unsafe { Input::open(path, ptr::null_mut(), rate, track) }?;
+        let input = unsafe { Input::open(path, ptr::null_mut(), rate, track, 0) }?;
         Ok(Self {
             input,
             rate: i128::from(sample_rate),
