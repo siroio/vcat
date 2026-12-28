@@ -88,6 +88,23 @@ float nitsToPQ(float nits) {
     return pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
 }
 
+// Subtitle pixels are premultiplied before filtering. In native HDR10,
+// convert unassociated sRGB to BT.2020 PQ at 203 cd/m² reference white.
+float4 subtitle(Vertex v) : SV_TARGET {
+    float4 color = source.Sample(bilinear, v.uv * a.visible + a.origin);
+    if (a.peakPQ == 0 || color.a == 0)
+        return color;
+    float3 srgb = saturate(color.rgb / color.a);
+    float3 linearRGB = srgb <= 0.04045 ? srgb / 12.92
+        : pow((srgb + 0.055) / 1.055, 2.4);
+    float3 nits = 203 * mul(float3x3(
+        0.627404, 0.329283, 0.043313,
+        0.069097, 0.919540, 0.011362,
+        0.016391, 0.088013, 0.895595), linearRGB);
+    float3 pq = float3(nitsToPQ(nits.r), nitsToPQ(nits.g), nitsToPQ(nits.b));
+    return float4(pq * color.a, color.a);
+}
+
 // BT.2100 HLG inverse OETF. The reference OOTF follows the primary conversion.
 float3 hlgToScene(float3 code) {
     return code <= 0.5 ? code * code / 3.0
