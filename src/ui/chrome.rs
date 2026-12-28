@@ -3,11 +3,12 @@ use gpui::{
     Context, Div, FontWeight, Window, WindowControlArea, bounds, canvas, div, fill, point,
     prelude::*, px, rgb, size,
 };
+use vcat_controls::{Dock, Review};
 
 impl View {
     pub(super) fn titlebar(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> Div {
         let state = &self.state;
-        let wide = width >= 860.;
+        let wide = width >= 935.;
         let mut title = row()
             .w_full()
             .h(px(HEADER))
@@ -42,7 +43,14 @@ impl View {
                     ),
             );
         let has_error = !state.error.is_empty();
-        let name = if has_error { &state.error } else { &self.title };
+        let note = self.notice_until.is_some() && !state.notice.1.is_empty() && !has_error;
+        let name = if has_error {
+            &state.error
+        } else if note {
+            state.notice.1.as_ref()
+        } else {
+            &self.title
+        };
         title = title.child(
             div()
                 .flex()
@@ -60,17 +68,26 @@ impl View {
                         .min_w_0()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(14.))
-                        .text_color(rgb(if has_error { ERROR } else { TEXT }))
-                        .child(name.clone()),
+                        .text_color(rgb(if has_error {
+                            ERROR
+                        } else if note {
+                            ACCENT
+                        } else {
+                            TEXT
+                        }))
+                        .child(name.to_owned()),
                 )
-                .when(!has_error && state.count > 1 && width >= 712., |s| {
-                    s.child(
-                        number(12.)
-                            .flex_none()
-                            .text_color(rgb(MUTED))
-                            .child(format!("{:02} / {:02}", state.index, state.count)),
-                    )
-                }),
+                .when(
+                    !has_error && !note && state.count > 1 && width >= 712.,
+                    |s| {
+                        s.child(
+                            number(12.)
+                                .flex_none()
+                                .text_color(rgb(MUTED))
+                                .child(format!("{:02} / {:02}", state.index, state.count)),
+                        )
+                    },
+                ),
         );
         if state.size.0 != 0 && wide {
             let color = if state.native_hdr_active {
@@ -97,6 +114,36 @@ impl View {
             );
         }
         title
+            .when(state.size.0 != 0 && width >= 720., |s| {
+                s.child(
+                    tool(
+                        "capture",
+                        "元の解像度で PNG を保存  F8",
+                        Icon::Camera,
+                        false,
+                    )
+                    .on_click(cx.listener(|v, _, _, _| v.review(Review::SaveFrame(None)))),
+                )
+            })
+            .child(
+                tool(
+                    "queue",
+                    "再生リスト  F3",
+                    Icon::Queue,
+                    state.dock == Dock::List,
+                )
+                .on_click(cx.listener(|v, _, _, _| v.toggle_dock(Dock::List))),
+            )
+            .child(
+                tool(
+                    "frame-review",
+                    "フレーム・区間・マーカー  F4",
+                    Icon::Review,
+                    state.dock == Dock::Review,
+                )
+                .on_click(cx.listener(|v, _, _, _| v.toggle_dock(Dock::Review))),
+            )
+            .child(divider(18.).mx(px(5.)))
             .child(
                 tool("settings", "設定  F2", Icon::Sliders, self.page.is_some())
                     .mr(px(8.))
@@ -109,8 +156,9 @@ impl View {
     }
 
     pub(super) fn welcome(&self, width: f32, height: f32, cx: &mut Context<Self>) -> Div {
-        let compact = height < 305.;
-        let small = height < 198.;
+        let narrow = width < 336.;
+        let compact = height < 305. || narrow;
+        let small = height < 198. || narrow;
         let mut actions = row().gap(px(12.));
         for (id, source, icon, label, keys) in [
             (
@@ -131,15 +179,23 @@ impl View {
             actions = actions.child(
                 button_base(id, label)
                     .h(px(if compact { 38. } else { 46. }))
-                    .px(px(16.))
-                    .gap(px(10.))
+                    .px(px(if narrow { 10. } else { 16. }))
+                    .gap(px(if narrow { 6. } else { 10. }))
                     .bg(tint(0x31343a, 0x292b31))
                     .border_1()
                     .border_color(rgb(0x464950))
                     .hover(|s| s.border_color(rgb(ACCENT)).bg(rgb(0x373a40)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(icon.draw(19., SUBTLE))
-                    .child(label)
+                    .child(if narrow {
+                        if id == "welcome-file" {
+                            "ファイル"
+                        } else {
+                            "フォルダ"
+                        }
+                    } else {
+                        label
+                    })
                     .when(!compact && width >= 580., |s| {
                         s.child(
                             div()

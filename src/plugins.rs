@@ -46,9 +46,23 @@ impl Callback {
         t.set("playing", state.playing)?;
         t.set("index", state.index)?;
         t.set("count", state.count)?;
+        let span = state.review.span;
+        t.set("loop_a", span.a.map(|us| us as f64 / 1e6))?;
+        t.set("loop_b", span.b.map(|us| us as f64 / 1e6))?;
+        t.set("loop_active", span.active)?;
+        t.set("zoom", state.review.zoom)?;
+        t.set("pan_x", state.review.x)?;
+        t.set("pan_y", state.review.y)?;
+        t.set("indexing", state.indexing)?;
+        t.set("pending_frame", state.pending_frame)?;
+        t.set("indexed_frames", state.indexed)?;
         if let Some(cfg) = state.settings.as_ref() {
             t.set("speed", f64::from(cfg.speed) / 100.)?;
             t.set("audio_track", state.audio_track)?;
+            t.set(
+                "audio_device",
+                cfg.audio_device.as_deref().unwrap_or("default"),
+            )?;
             t.set("subtitle", state.subtitle)?;
             t.set("subtitle_text", state.caption.as_str())?;
             t.set("hdr", state.hdr)?;
@@ -192,6 +206,42 @@ mod tests {
         p.notify("open", &state);
         assert_eq!(p.run("jump", &state), Ok(None));
         assert!(p.run("bad", &state).is_err());
+    }
+
+    #[test]
+    fn review_commands_see_the_exact_loop_and_index_state() {
+        let mut p = Plugins::default();
+        p.register(
+            r#"return {commands={again=function(s)
+            if s.loop_active and s.zoom == 175 and s.indexing then
+                return "frame-seek " .. s.pending_frame
+            end
+            if s.loop_a and s.loop_b then return "loop on" end
+            return "loop a"
+        end}}"#,
+            "review",
+        )
+        .unwrap();
+        let mut s = Snapshot::default();
+        assert_eq!(
+            p.run("again", &s).unwrap(),
+            Some(parse_command("loop a").unwrap())
+        );
+        let info = std::sync::Arc::make_mut(&mut s.review);
+        info.span.a = Some(0);
+        info.span.b = Some(2_000_000);
+        info.zoom = 175;
+        assert_eq!(
+            p.run("again", &s).unwrap(),
+            Some(parse_command("loop on").unwrap())
+        );
+        std::sync::Arc::make_mut(&mut s.review).span.active = true;
+        s.indexing = true;
+        s.pending_frame = Some(12);
+        assert_eq!(
+            p.run("again", &s).unwrap(),
+            Some(parse_command("frame-seek 12").unwrap())
+        );
     }
 
     #[test]

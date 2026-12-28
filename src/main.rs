@@ -1,4 +1,5 @@
 mod audio;
+mod frame_index;
 mod history;
 mod player;
 mod plugins;
@@ -16,21 +17,32 @@ vcat ctl repeat off | one | all
 vcat ctl speed FACTOR        0.25..4.00
 vcat ctl speed-up | speed-down
 vcat ctl audio-track auto|off|N | audio-next | audio-delay MS
+vcat ctl audio-device default|ID | get audio-devices
 vcat ctl subtitle auto|off|N | subtitle-next | subtitle-add PATH
 vcat ctl subtitle-delay MS | subtitle-size PX
 vcat ctl tone-mapping auto|off | native-hdr on|off | hwdec auto|no | cache-limit MIB
 vcat ctl autoplay on|off | auto-next on|off | resume on|off | save-settings
 vcat ctl settings [playback|video|audio|subtitle|keys|off]
 vcat ctl frame-step N        signed number of frames
+vcat ctl frame-seek N        exact frame number starting at 1
+vcat ctl loop a|b|on|off|toggle|clear | loop START END
+vcat ctl mark [NAME] | mark-go N | mark-remove N | mark-prev | mark-next
+vcat ctl chapter N | chapter-prev | chapter-next
+vcat ctl snapshot [FILE.png] | copy-frame
+vcat ctl zoom 100..800|in|out|fit | pan X Y    percentages
+vcat ctl playlist-select N | playlist-move FROM TO | playlist-remove N
+vcat ctl playlist-sort | playlist-reverse | panel list|review|off
 vcat ctl seek SECONDS        absolute position
 vcat ctl status
 vcat ctl plugin NAME
 vcat ctl get NAME            file state position duration frame resolution
                              decoder audio cache-bytes cache-hits refills index count
                              volume muted repeat gpu-bytes gpu-budget error
-                             speed audio-track audio-tracks audio-delay hdr tone-mapping native-hdr output
+                             speed audio-track audio-tracks audio-delay audio-device hdr tone-mapping native-hdr output
                              subtitle subtitle-tracks subtitle-text subtitle-delay subtitle-size
-                             auto-next autoplay resume hwdec cache-limit";
+                             auto-next autoplay resume hwdec cache-limit
+                             playlist markers chapters loop-a loop-b loop zoom pan
+                             indexing indexed-frames pending-frame prerolls preroll-hits";
 
 fn run() -> Result<(), String> {
     let args = std::env::args_os().skip(1);

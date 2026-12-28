@@ -1,4 +1,6 @@
 mod chrome;
+mod dock;
+mod entry;
 mod icons;
 mod ruler;
 mod settings;
@@ -19,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 use theme::*;
-use vcat_controls::{Command, Config};
+use vcat_controls::{Command, Config, Dock, Review};
 
 const RULER: f32 = 38.;
 const TRANSPORT: f32 = 76.;
@@ -34,6 +36,9 @@ struct View {
     last_step: Option<Instant>,
     scrub: Option<i64>,
     probe: Option<i64>,
+    hover_clock: Option<(i64, Instant)>,
+    requested_preview: Option<i64>,
+    notice_until: Option<Instant>,
     volume_drag: Option<u8>,
     fader: Rc<Cell<(f32, f32)>>,
     title: String,
@@ -45,6 +50,11 @@ struct View {
     last_motion: Instant,
     hidden: bool,
     over_controls: bool,
+    opening_media: bool,
+    panel: Option<dock::Panel>,
+    drawn_dock: Dock,
+    focus_field: Option<dock::Field>,
+    drag_pan: Option<(f32, f32, i16, i16)>,
 }
 
 #[derive(Clone, Copy)]
@@ -91,7 +101,15 @@ impl View {
         else {
             unreachable!("Windows renderer")
         };
-        let player = Handle::start(raw.hwnd.get(), config.clone(), initial);
+        let opening_media = initial.is_some();
+        let initial_rect = opening_media.then(|| {
+            let size = window.viewport_size();
+            let width = f32::from(size.width);
+            let height =
+                (f32::from(size.height) - HEADER - RULER - transport::height(width)).max(0.);
+            video_rect(HEADER, width, height, window.scale_factor())
+        });
+        let player = Handle::start(raw.hwnd.get(), config.clone(), initial, initial_rect);
         let close = player.on_close();
         window.on_window_should_close(cx, move |_, _| close());
         let main_id = Window::window_handle(window).window_id();
@@ -137,6 +155,9 @@ impl View {
             last_step: None,
             scrub: None,
             probe: None,
+            hover_clock: None,
+            requested_preview: None,
+            notice_until: None,
             volume_drag: None,
             fader: Rc::default(),
             title: String::new(),
@@ -148,6 +169,11 @@ impl View {
             last_motion: Instant::now(),
             hidden: false,
             over_controls: false,
+            opening_media,
+            panel: None,
+            drawn_dock: Dock::Off,
+            focus_field: None,
+            drag_pan: None,
         }
     }
 
@@ -157,6 +183,9 @@ impl View {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let state = self.player.snapshot();
+        if !state.file.is_empty() || !state.error.is_empty() {
+            self.opening_media = false;
+        }
         if state.quit {
             cx.quit();
             return;
@@ -165,11 +194,41 @@ impl View {
             self.show_settings(state.panel_request.1, cx);
         }
         if state.file != self.state.file {
+            self.drag_pan = None;
             self.scrub = None;
             self.probe = None;
+            self.requested_preview = None;
+            self.hover_clock = None;
+            self.notice_until = None;
+        }
+        let hover = self
+            .scrub
+            .or(self.probe)
+            .filter(|_| state.duration > 0 && !state.native_hdr_active);
+        if hover != self.hover_clock.map(|s| s.0) {
+            self.hover_clock = hover.map(|us| (us, Instant::now()));
+            if self.requested_preview.take().is_some() {
+                self.player.preview(None);
+            }
+        }
+        if let Some((us, since)) = self.hover_clock
+            && self.requested_preview != Some(us)
+            && since.elapsed() >= Duration::from_millis(135)
+        {
+            self.player
+                .preview(Some((us, (us as f64 / state.duration as f64) as f32)));
+            self.requested_preview = Some(us);
+        }
+        if state.notice.0 != self.state.notice.0 {
+            self.notice_until = Some(Instant::now() + Duration::from_millis(2300));
+        }
+        if self.notice_until.is_some_and(|end| end <= Instant::now()) {
+            self.notice_until = None;
+            cx.notify();
         }
         let hide = self.fullscreen
             && state.playing
+            && state.dock == Dock::Off
             && !self.over_controls
             && self.scrub.is_none()
             && self.volume_drag.is_none()
@@ -193,6 +252,46 @@ impl View {
         let mods = event.keystroke.modifiers;
         let escape = matches!(key, "esc" | "escape");
         self.last_motion = Instant::now();
+        if self.page.is_none() && escape && self.state.dock != Dock::Off {
+            if !event.is_held {
+                self.review(Review::Panel(Dock::Off));
+            }
+            return;
+        }
+        if key == "f3" || key == "f4" {
+            if !event.is_held {
+                self.toggle_dock(if key == "f3" {
+                    Dock::List
+                } else {
+                    Dock::Review
+                });
+            }
+            return;
+        }
+        if mods.control && matches!(key, "g" | "f") {
+            if !event.is_held {
+                let (mode, field) = if key == "g" {
+                    (Dock::Review, dock::Field::Frame)
+                } else {
+                    (Dock::List, dock::Field::Search)
+                };
+                self.focus_field = Some(field);
+                self.review(Review::Panel(mode));
+                cx.notify();
+            }
+            return;
+        }
+        if mods.control && matches!(key, "c" | "+" | "=" | "-" | "0") {
+            if !event.is_held {
+                self.review(match key {
+                    "c" => Review::CopyFrame,
+                    "-" => Review::ZoomOut,
+                    "0" => Review::Zoom(100),
+                    _ => Review::ZoomIn,
+                });
+            }
+            return;
+        }
         if key == "f2"
             || (matches!(key, "," | "comma") && mods.control)
             || (self.page.is_some() && escape)
@@ -269,6 +368,23 @@ impl View {
         if !event.dragging() {
             self.scrub = None;
             self.volume_drag = None;
+            self.drag_pan = None;
+        }
+        if let Some((sx, sy, px, py)) = self.drag_pan {
+            let scale = (self.state.review.zoom as f32 / 100. - 1.).max(0.25);
+            let axis = |value: i16, d: f32, size: f32| {
+                (value as f32 - 200. * d / (scale * size.max(1.)))
+                    .round()
+                    .clamp(-100., 100.) as i16
+            };
+            let next = (
+                axis(px, x - sx, w - self.dock_width(w)),
+                axis(py, y - sy, top),
+            );
+            if next != (self.state.review.x, self.state.review.y) {
+                self.review(Review::Pan(next.0, next.1))
+            }
+            return;
         }
         if self.volume_drag.is_some() {
             self.drag_volume(x);
@@ -287,6 +403,7 @@ impl View {
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.drag_pan = None;
         if self.scrub.take().is_some() {
             self.player.command(Command::Seek(ruler::time_at(
                 event.position.x.into(),
@@ -324,6 +441,14 @@ impl Render for View {
         let w = f32::from(size.width);
         let height = f32::from(size.height);
         let scale = window.scale_factor();
+        if self.drawn_dock != self.state.dock {
+            self.drawn_dock = self.state.dock;
+            self.focus.focus(window, cx);
+            if self.state.dock == Dock::Off {
+                self.focus_field = None;
+                self.panel = None;
+            }
+        }
         self.display = window.display(cx).map(|d| d.id());
         if self.fullscreen != window.is_fullscreen() {
             self.fullscreen = window.is_fullscreen();
@@ -338,8 +463,10 @@ impl Render for View {
             RULER + transport::height(w)
         };
         let content = (height - top - dock).max(0.);
+        let side = self.dock_width(w);
+        let stage = w - side;
         let font = f32::from(self.cfg().subtitle_size)
-            .min(w / 12.)
+            .min(stage / 12.)
             .min(content / 6.)
             .max(12.);
         let caption = if self.state.subtitle > 0 {
@@ -352,7 +479,7 @@ impl Render for View {
         // Snap both edges independently, exactly like GPUI. The D3D child is
         // a sibling of the title bar, subtitles and transport, never an overlay.
         let rect = if loaded {
-            video_rect(top, w, video, scale)
+            video_rect(top, stage, video, scale)
         } else {
             (0, 0, 0)
         };
@@ -368,12 +495,19 @@ impl Render for View {
             window.set_window_title(&format!("{name}   ·   vcat"));
             self.title = name.into();
         }
+        let panel = (side > 0.).then(|| self.dock_panel(side, content, window, cx));
         surface()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_scroll(cx.listener(|view, event: &ScrollEvent, _, _| {
                 let dy = event.delta.pixel_delta(px(1.)).y;
-                if dy != px(0.) {
+                if event.modifiers.control && dy != px(0.) {
+                    view.review(if dy > px(0.) {
+                        Review::ZoomIn
+                    } else {
+                        Review::ZoomOut
+                    });
+                } else if dy != px(0.) {
                     view.player.command(if dy > px(0.) {
                         Command::VolumeUp
                     } else {
@@ -387,6 +521,7 @@ impl Render for View {
                 MouseButton::Left,
                 cx.listener(|v, _, _, cx| {
                     v.volume_drag = None;
+                    v.drag_pan = None;
                     v.scrub = None;
                     v.probe = None;
                     cx.notify();
@@ -395,41 +530,77 @@ impl Render for View {
             .on_drop(cx.listener(Self::drop_files))
             .when(!self.fullscreen, |s| s.child(self.titlebar(w, window, cx)))
             .child(
-                div()
+                row()
                     .w_full()
-                    .h(px(video))
-                    .flex_none()
-                    .overflow_hidden()
-                    .bg(rgb(0x0d0e11))
-                    .when(loaded, |s| {
-                        s.on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|v, _, _, _| v.player.command(Command::Toggle)),
-                        )
-                    })
-                    .when(!loaded, |s| s.child(self.welcome(w, video, cx))),
+                    .h(px(content))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .w(px(stage))
+                            .h_full()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(video))
+                                    .flex_none()
+                                    .overflow_hidden()
+                                    .bg(rgb(0x0d0e11))
+                                    .when(loaded, |s| {
+                                        s.on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                |v, ev: &gpui::MouseDownEvent, window, cx| {
+                                                    v.focus.focus(window, cx);
+                                                    if ev.modifiers.control
+                                                        && v.state.review.zoom > 100
+                                                    {
+                                                        v.drag_pan = Some((
+                                                            ev.position.x.into(),
+                                                            ev.position.y.into(),
+                                                            v.state.review.x,
+                                                            v.state.review.y,
+                                                        ));
+                                                    } else {
+                                                        v.player.command(Command::Toggle)
+                                                    }
+                                                },
+                                            ),
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(|v, _, _, _| v.toggle_dock(Dock::Review)),
+                                        )
+                                    })
+                                    .when(!loaded && !self.opening_media, |s| {
+                                        s.child(self.welcome(stage, video, cx))
+                                    }),
+                            )
+                            .when(caption > 0., |s| {
+                                s.child(
+                                    centered()
+                                        .w_full()
+                                        .h(px(caption))
+                                        .bg(rgb(0x090a0c))
+                                        .px(px(12.))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .max_w_full()
+                                                .text_center()
+                                                .text_size(px(font))
+                                                .line_height(px(font * 1.35))
+                                                .font_family(JP)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xffffff))
+                                                .child(self.state.caption.clone()),
+                                        ),
+                                )
+                            }),
+                    )
+                    .children(panel),
             )
-            .when(caption > 0., |s| {
-                s.child(
-                    centered()
-                        .w_full()
-                        .h(px(caption))
-                        .bg(rgb(0x090a0c))
-                        .px(px(12.))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .max_w_full()
-                                .text_center()
-                                .text_size(px(font))
-                                .line_height(px(font * 1.35))
-                                .font_family(JP)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xffffff))
-                                .child(self.state.caption.clone()),
-                        ),
-                )
-            })
             .when(!self.hidden, |s| {
                 s.child(self.timeline(w, cx)).child(self.transport(w, cx))
             })

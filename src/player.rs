@@ -1,7 +1,14 @@
+mod preview;
+mod review;
+#[cfg(test)]
+mod tests;
 use crate::{
     audio::ComApartment, history::available_history, plugins::Plugins, subtitles::Subtitles,
     video::Movie,
 };
+use preview::Preview;
+pub use review::ReviewInfo;
+use review::ReviewState;
 use std::{
     path::PathBuf,
     sync::{
@@ -11,7 +18,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use vcat_controls::{Command, Config, Playlist, Positions, Track, VOLUME_STEP};
+use vcat_controls::{Command, Config, Dock, Playlist, Positions, Track, VOLUME_STEP};
 use vcat_render::{MemoryBudget, Presenter};
 
 #[derive(Clone, Default, PartialEq)]
@@ -24,6 +31,15 @@ pub struct Snapshot {
     pub size: (u32, u32),
     pub index: usize,
     pub count: usize,
+    pub playlist: Option<Playlist>,
+    pub dock: Dock,
+    pub review: Arc<ReviewInfo>,
+    pub indexing: bool,
+    pub indexed: u64,
+    pub pending_frame: Option<u64>,
+    pub notice: (u64, Arc<str>),
+    pub prerolls: usize,
+    pub preroll_hits: usize,
     pub hardware: bool,
     pub audio: bool,
     pub peaks: [f32; 2],
@@ -63,6 +79,7 @@ impl Snapshot {
             "speed" => format!("{:.2}", f64::from(cfg.speed) / 100.),
             "audio-track" => self.audio_track.to_string(),
             "audio-tracks" => labels(&self.audio_labels),
+            "audio-device" => cfg.audio_device.as_deref().unwrap_or("default").to_owned(),
             "audio-delay" => cfg.audio_delay.to_string(),
             "subtitle" => self.subtitle.to_string(),
             "subtitle-tracks" => labels(&self.sub_labels),
@@ -116,6 +133,51 @@ impl Snapshot {
                 .budget_bytes
                 .to_string(),
             "cache-hits" => self.hits.to_string(),
+            "prerolls" => self.prerolls.to_string(),
+            "preroll-hits" => self.preroll_hits.to_string(),
+            "indexing" => self.indexing.to_string(),
+            "indexed-frames" => self.indexed.to_string(),
+            "pending-frame" => self.pending_frame.unwrap_or_default().to_string(),
+            "loop-a" => self.review.span.a.map(seconds).unwrap_or_default(),
+            "loop-b" => self.review.span.b.map(seconds).unwrap_or_default(),
+            "loop" => self.review.span.active.to_string(),
+            "zoom" => self.review.zoom.to_string(),
+            "pan" => format!("{} {}", self.review.x, self.review.y),
+            "markers" => self
+                .review
+                .markers
+                .iter()
+                .enumerate()
+                .map(|(i, m)| format!("{}\t{}\t{}", i + 1, seconds(m.time), m.label))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            "chapters" => self
+                .review
+                .chapters
+                .iter()
+                .enumerate()
+                .map(|(i, (time, label))| {
+                    format!(
+                        "{}\t{}\t{}",
+                        i + 1,
+                        seconds(*time),
+                        label.replace(['\n', '\r', '\t'], " ")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            "playlist" => self
+                .playlist
+                .as_ref()
+                .map(|list| {
+                    list.entries()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| format!("{}\t{}", i + 1, p.display()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default(),
             "refills" => self.refills.to_string(),
             "index" => self.index.to_string(),
             "count" => self.count.to_string(),
@@ -132,11 +194,20 @@ impl Snapshot {
             "position",
             "duration",
             "frame",
+            "pending-frame",
+            "indexing",
+            "indexed-frames",
+            "loop",
+            "loop-a",
+            "loop-b",
+            "zoom",
+            "pan",
             "resolution",
             "decoder",
             "audio",
             "speed",
             "audio-track",
+            "audio-device",
             "audio-delay",
             "subtitle",
             "subtitle-delay",
@@ -156,6 +227,8 @@ impl Snapshot {
             "cache-bytes",
             "cache-hits",
             "refills",
+            "prerolls",
+            "preroll-hits",
             "gpu-bytes",
             "gpu-budget",
             "error",
@@ -167,9 +240,13 @@ impl Snapshot {
     }
 }
 
+fn seconds(us: i64) -> String {
+    format!("{}.{:06}", us / 1_000_000, us % 1_000_000)
+}
 type Answer = Result<String, String>;
 enum Action {
     Command(Command, Option<Sender<Answer>>),
+    Preview(Option<(i64, f32)>),
     Resize(i32, u32, u32),
 }
 
@@ -179,28 +256,29 @@ pub struct Handle {
     last_step: Option<Receiver<Answer>>,
 }
 impl Handle {
-    pub fn start(hwnd: isize, config: Config, initial: Option<PathBuf>) -> Self {
+    pub fn start(
+        hwnd: isize,
+        config: Config,
+        initial: Option<PathBuf>,
+        initial_rect: Option<(i32, u32, u32)>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let view = Arc::new(Mutex::new(Snapshot::default()));
         let shared = view.clone();
         let commands = tx.clone();
         thread::spawn(move || {
             let apartment = ComApartment::open();
-            // SAFETY: hwnd belongs to this process' active GPUI window. Its UI
-            // loop stays free to handle native messages while this worker runs.
-            let display = match unsafe { Presenter::new(hwnd) } {
-                Ok(d) => d,
-                Err(err) => {
-                    eprintln!("{err}");
-                    shared.lock().unwrap().error = err;
-                    return;
-                }
-            };
             let plugins = Plugins::load(&config);
             let mut player = Player {
                 movie: None,
+                dock: Dock::Off,
+                review: ReviewState::default(),
+                preview: Preview::default(),
+                notice: Default::default(),
                 playlist: None,
-                display,
+                hwnd,
+                display: None,
+                initial_rect,
                 config: Arc::new(config),
                 positions: Positions::new(),
                 subtitles: Subtitles::default(),
@@ -216,6 +294,16 @@ impl Handle {
                 scanning: None,
             };
             if let Err(e) = vcat_controls::serve(move |cmd| {
+                // Keep endpoint discovery off the playback thread.
+                if matches!(&cmd,Command::Get(key) if key=="audio-devices") {
+                    return crate::audio::output_devices().map(|devices| {
+                        devices
+                            .iter()
+                            .map(|(id, name)| format!("{id}\t{name}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    });
+                }
                 let (reply, recv) = mpsc::channel();
                 commands
                     .send(Action::Command(cmd, Some(reply)))
@@ -245,6 +333,9 @@ impl Handle {
     }
     pub fn command(&self, cmd: Command) {
         let _ = self.tx.send(Action::Command(cmd, None));
+    }
+    pub fn preview(&self, position: Option<(i64, f32)>) {
+        let _ = self.tx.send(Action::Preview(position));
     }
     /// Keep deliberate presses in order, but do not queue key repeats
     /// behind a slow reverse seek.
@@ -276,10 +367,16 @@ impl Drop for Handle {
 }
 
 struct Player {
+    dock: Dock,
+    review: ReviewState,
+    preview: Preview,
+    notice: (u64, Arc<str>),
     movie: Option<Movie>,
     playlist: Option<Playlist>,
     scanning: Option<Receiver<Result<Playlist, String>>>,
-    display: Presenter,
+    hwnd: isize,
+    display: Option<Presenter>,
+    initial_rect: Option<(i32, u32, u32)>,
     plugins: Plugins,
     gpu: Option<MemoryBudget>,
     config: Arc<Config>,
@@ -303,13 +400,23 @@ impl Player {
             muted: self.config.muted,
             repeat: self.config.repeat,
             settings: Some(self.config.clone()),
+            playlist: self.playlist.clone(),
+            dock: self.dock,
+            review: self.review.info.clone(),
+            pending_frame: self.review.pending,
+            indexing: self.review.map.target.is_some(),
+            indexed: self.review.map.len(),
+            notice: self.notice.clone(),
             saved: self.saved,
             panel_request: self.panel_request,
             subtitle: self.subtitles.index(),
             sub_labels: self.sub_labels.clone(),
             caption: self.caption.clone(),
             hdr: "none",
-            native_hdr_active: self.display.native_hdr_active(),
+            native_hdr_active: self
+                .display
+                .as_ref()
+                .is_some_and(Presenter::native_hdr_active),
             ..Default::default()
         };
         if let Some(list) = &self.playlist {
@@ -331,6 +438,8 @@ impl Player {
             snapshot.cache = movie.history.extra_bytes();
             snapshot.hits = movie.cache_hits;
             snapshot.refills = movie.refills;
+            snapshot.prerolls = movie.prerolls;
+            snapshot.preroll_hits = movie.preroll_hits;
             if let Some(sample) = movie.current() {
                 snapshot.hdr = match sample.transfer {
                     16 => "pq",
@@ -338,7 +447,9 @@ impl Player {
                     _ => "sdr",
                 };
                 snapshot.position = sample.us;
-                snapshot.frame = sample.number;
+                snapshot.frame = sample
+                    .number
+                    .or_else(|| self.review.map.number(sample.us, sample.occurrence()));
             }
         }
         snapshot
@@ -347,7 +458,7 @@ impl Player {
         *self.view.lock().unwrap() = self.snapshot();
     }
     fn refresh_memory(&mut self) {
-        self.gpu = self.display.memory_budget();
+        self.gpu = self.display.as_ref().and_then(Presenter::memory_budget);
         if let Some(movie) = &mut self.movie {
             let limit = self.config.frame_limit_mib.saturating_mul(1024 * 1024);
             let budget = self.gpu.map_or(limit, |info| {
@@ -406,18 +517,32 @@ impl Player {
         // Release the previous decoder pool and subtitle workers before opening
         // the next file, even if the next decoder cannot be initialized.
         self.movie = None;
+        if let Some(d) = &mut self.display {
+            self.preview.clear(d);
+        }
+        self.preview = Preview::default();
+        let was_zoomed = self.review.info.zoom != 100;
+        self.review = ReviewState::default();
+        self.notice.1 = Arc::default();
         self.subtitles = Subtitles::default();
         self.sub_labels = Arc::default();
         self.caption.clear();
         let path = self.playlist.as_ref().unwrap().current();
-        self.display.set_tone_mapping(self.config.tone_mapping)?;
-        self.display.set_native_hdr(self.config.native_hdr)?;
-        let movie = self.movie.insert(Movie::open(
-            path,
-            &self.config,
-            &mut self.display,
-            self.has_com,
-        )?);
+        // Keep the second D3D device, video child and swap chain off the idle
+        // startup path. The GPUI thread owns hwnd and keeps pumping messages.
+        if self.display.is_none() {
+            // SAFETY: Handle is owned by the live GPUI window for this worker.
+            self.display = Some(unsafe { Presenter::new(self.hwnd)? });
+        }
+        let display = self.display.as_mut().unwrap();
+        if was_zoomed {
+            display.set_view(1., 0., 0.)?;
+        }
+        display.set_tone_mapping(self.config.tone_mapping)?;
+        display.set_native_hdr(self.config.native_hdr)?;
+        let movie = self
+            .movie
+            .insert(Movie::open(path, &self.config, display, self.has_com)?);
         self.subtitles = Subtitles::open(path);
         if let Err(e) = self
             .subtitles
@@ -429,15 +554,25 @@ impl Player {
             && self.config.resume
             && let Some(pos) = self.positions.lookup(path)
             && movie.decoder.duration_us().is_none_or(|d| pos < d)
-            && let Err(e) = movie.seek(pos, &mut self.display)
+            && let Err(e) = movie.seek(pos, display)
         {
             eprintln!("Resume: {e}");
-            movie.seek(0, &mut self.display)?;
+            movie.seek(0, display)?;
+        }
+        // Submit the first image without waiting for the UI's next poll.
+        // Its exact caption/layout bounds will be reconciled in View::render.
+        if let Some((top, w, h)) = self.initial_rect.take() {
+            display.resize(0, top, w, h)?;
         }
         if auto || self.config.autoplay {
             movie.play();
         }
         self.refresh_memory();
+        if self.dock == Dock::Review
+            && let Err(e) = self.review_details()
+        {
+            eprintln!("Review: {e}");
+        }
         self.notify("open");
         if self.movie.as_ref().is_some_and(Movie::playing) {
             self.notify("play");
@@ -539,6 +674,9 @@ impl Player {
         cfg.speed = speed.clamp(25, 400);
         cfg.audio_track = track;
         cfg.audio_delay = delay;
+        self.switch_output(cfg, explicit)
+    }
+    fn switch_output(&mut self, cfg: Config, explicit: bool) -> Result<(), String> {
         if let (Some(list), Some(movie)) = (&self.playlist, &mut self.movie) {
             movie.configure_audio(list.current(), &cfg, self.has_com, explicit)?;
         }
@@ -555,6 +693,18 @@ impl Player {
             SpeedDown => return self.execute(Speed(self.config.speed.saturating_sub(25).max(25))),
             AudioTrack(track) => {
                 self.audio_settings(self.config.speed, track, self.config.audio_delay, true)?
+            }
+            AudioDevice(id) => {
+                if let Some(ref device) = id
+                    && !crate::audio::output_devices()?
+                        .iter()
+                        .any(|(found, _)| found == device)
+                {
+                    return Err("指定の音声出力デバイスが見つかりません".into());
+                }
+                let mut cfg = (*self.config).clone();
+                cfg.audio_device = id;
+                self.switch_output(cfg, true)?;
             }
             AudioDelay(ms) => {
                 self.audio_settings(self.config.speed, self.config.audio_track, ms, false)?
@@ -592,11 +742,15 @@ impl Player {
             SubtitleDelay(ms) => Arc::make_mut(&mut self.config).subtitle_delay = ms,
             SubtitleSize(size) => Arc::make_mut(&mut self.config).subtitle_size = size,
             ToneMapping(auto) => {
-                self.display.set_tone_mapping(auto)?;
+                if let Some(display) = &mut self.display {
+                    display.set_tone_mapping(auto)?;
+                }
                 Arc::make_mut(&mut self.config).tone_mapping = auto;
             }
             NativeHdr(enabled) => {
-                self.display.set_native_hdr(enabled)?;
+                if let Some(display) = &mut self.display {
+                    display.set_native_hdr(enabled)?;
+                }
                 Arc::make_mut(&mut self.config).native_hdr = enabled;
             }
             Resume(value) => Arc::make_mut(&mut self.config).resume = value,
@@ -627,24 +781,42 @@ impl Player {
                     return self.execute(builtin);
                 }
             }
-            Get(key) => return self.snapshot().get(&key),
+            Review(action) => return self.review_command(action),
+            Get(key) => {
+                if matches!(key.as_str(), "markers" | "chapters") {
+                    self.review_details()?;
+                }
+                if key == "playlist" {
+                    self.complete_scan(true);
+                }
+                return self.snapshot().get(&key);
+            }
             Status => return Ok(self.snapshot().status()),
             Quit => self.checkpoint(),
             other => {
+                self.cancel_jump();
+                if let Some(display) = &mut self.display {
+                    self.preview.clear(display);
+                }
                 let movie = self.movie.as_mut().ok_or("open a file first")?;
+                let display = self.display.as_mut().ok_or("no display")?;
                 let was_playing = movie.playing();
                 match other {
                     Pause => movie.pause(),
                     Toggle if was_playing => movie.pause(),
                     Play | Toggle => {
-                        if movie.ended {
-                            movie.seek(0, &mut self.display)?;
+                        if let Some((a, b)) = self.review.info.span.range()
+                            && movie.current().is_none_or(|s| s.us < a || s.us >= b)
+                        {
+                            movie.seek(a, display)?;
+                        } else if movie.ended {
+                            movie.seek(0, display)?;
                         }
                         movie.play();
                     }
-                    Step(n) if n.unsigned_abs() <= 1000 => movie.step(n, &mut self.display)?,
+                    Step(n) if n.unsigned_abs() <= 1000 => movie.step(n, display)?,
                     Step(_) => return Err("maximum frame-step count is 1000".into()),
-                    Seek(t) => movie.seek(t, &mut self.display)?,
+                    Seek(t) => movie.seek(t, display)?,
                     _ => unreachable!(),
                 }
                 let playing = movie.playing();
@@ -656,7 +828,10 @@ impl Player {
                 }
                 match other {
                     Step(_) => self.notify("step"),
-                    Seek(_) => self.notify("seek"),
+                    Seek(_) => {
+                        self.identify_after_seek()?;
+                        self.notify("seek");
+                    }
                     _ => (),
                 }
             }
@@ -685,8 +860,12 @@ impl Player {
         self.update();
         let mut checked = Instant::now();
         loop {
-            self.display.pump();
+            if let Some(display) = &mut self.display {
+                display.pump();
+                self.preview.poll(display);
+            }
             self.complete_scan(false);
+            self.poll_index();
             if self.poll_subtitles() {
                 self.update();
             }
@@ -699,7 +878,10 @@ impl Player {
             }
             let mut delay = Duration::from_millis(24);
             if let Some(movie) = self.movie.as_mut().filter(|m| m.playing()) {
-                let result = movie.tick(&mut self.display);
+                let result = movie.tick(
+                    self.display.as_mut().unwrap(),
+                    self.review.info.span.range(),
+                );
                 match result {
                     Ok(Some(wait)) => {
                         delay = wait.min(Duration::from_millis(if movie.audio.is_some() {
@@ -727,9 +909,27 @@ impl Player {
                     }
                 }
             }
+            if self.movie.as_ref().is_some_and(Movie::preroll_pending) {
+                delay = Duration::ZERO
+            } else if self.review.map.target.is_some() || self.preview.active() {
+                delay = delay.min(Duration::from_millis(6))
+            }
             match rx.recv_timeout(delay) {
+                Ok(Action::Preview(point)) => {
+                    if let (Some(display), Some(list)) = (&mut self.display, &self.playlist) {
+                        if let Some((us, x)) = point
+                            && self.movie.is_some()
+                        {
+                            self.preview.request(display, list.current(), us, x);
+                        } else {
+                            self.preview.clear(display);
+                        }
+                    }
+                }
                 Ok(Action::Resize(top, w, h)) => {
-                    if let Err(e) = self.display.resize(0, top, w, h) {
+                    if let Some(display) = &mut self.display
+                        && let Err(e) = display.resize(0, top, w, h)
+                    {
                         self.last_error = e;
                         self.update();
                     }
@@ -746,7 +946,13 @@ impl Player {
                     self.checkpoint();
                     break;
                 }
-                Err(RecvTimeoutError::Timeout) => (),
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(m) = &mut self.movie
+                        && m.preroll_pending()
+                    {
+                        m.preroll(self.display.as_mut().unwrap());
+                    }
+                }
             }
         }
     }

@@ -62,6 +62,7 @@ impl View {
         };
         let probe = self.scrub.or(self.probe).filter(|_| active);
         let hours = duration >= 3600 * SECOND;
+        let details = self.state.review.clone();
         let mut ruler = div()
             .relative()
             .flex_none()
@@ -118,6 +119,36 @@ impl View {
                                 3.,
                                 ACCENT,
                             );
+                            let range = details.span;
+                            let ink = if range.active { SIGNAL } else { MUTED };
+                            if let (Some(a), Some(b)) = (range.a, range.b) {
+                                let start = x_at(a, width, duration);
+                                let end = x_at(b, width, duration);
+                                paint(window, start, RULER - 9., (end - start).max(1.), 3., ink);
+                            }
+                            for (time, is_a) in [(range.a, true), (range.b, false)] {
+                                if let Some(time) = time {
+                                    let x = x_at(time, width, duration).round();
+                                    paint(window, x - 1., 17., 2., RULER - 18., ink);
+                                    paint(
+                                        window,
+                                        if is_a { x - 1. } else { x - 6. },
+                                        17.,
+                                        7.,
+                                        3.,
+                                        ink,
+                                    );
+                                }
+                            }
+                            for &(time, _) in details.chapters.iter() {
+                                let x = x_at(time, width, duration).round();
+                                paint(window, x - 1., 21., 2., 9., SUBTLE);
+                            }
+                            for marker in details.markers.iter() {
+                                let x = x_at(marker.time, width, duration).round();
+                                paint(window, x - 1., 17., 2., 14., 0x78bcf7);
+                                paint(window, x - 1., 17., 7., 5., 0x78bcf7);
+                            }
                         }
                         paint(window, 0., RULER - 1., width, 1., OUTLINE);
                     },

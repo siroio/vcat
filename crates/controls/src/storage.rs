@@ -68,6 +68,11 @@ impl Config {
         set("playback", "speed", (f64::from(self.speed) / 100.).into())?;
         set("playback", "repeat", self.repeat.to_string().into())?;
         set("audio", "track", self.audio_track.to_string().into())?;
+        set(
+            "audio",
+            "device",
+            self.audio_device.as_deref().unwrap_or("default").into(),
+        )?;
         set("audio", "delay_ms", i64::from(self.audio_delay).into())?;
         set("audio", "volume", i64::from(self.volume).into())?;
         set("audio", "muted", self.muted.into())?;

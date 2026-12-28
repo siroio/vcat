@@ -102,6 +102,7 @@ pub enum Command {
     SpeedUp,
     SpeedDown,
     AudioTrack(Track),
+    AudioDevice(Option<String>),
     NextAudio,
     AudioDelay(i32),
     Subtitle(Track),
@@ -223,6 +224,12 @@ fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
         ("speed-up", None) => SpeedUp,
         ("speed-down", None) => SpeedDown,
         ("audio-track", Some(n)) => AudioTrack(n.parse()?),
+        ("audio-device", Some("default")) => AudioDevice(None),
+        ("audio-device", Some(id))
+            if !id.trim().is_empty() && !id.chars().any(char::is_control) =>
+        {
+            AudioDevice(Some(id.into()))
+        }
         ("audio-next", None) => NextAudio,
         ("audio-delay", Some(n)) => AudioDelay(delay(n.parse().ok())?),
         ("subtitle", Some(n)) => Subtitle(n.parse()?),
@@ -313,6 +320,7 @@ impl Command {
             SpeedUp => "speed-up".into(),
             SpeedDown => "speed-down".into(),
             AudioTrack(t) => format!("audio-track {t}"),
+            AudioDevice(id) => format!("audio-device {}", id.as_deref().unwrap_or("default")),
             NextAudio => "audio-next".into(),
             AudioDelay(n) => format!("audio-delay {n}"),
             Subtitle(t) => format!("subtitle {t}"),
@@ -427,6 +435,8 @@ mod tests {
             "speed-up",
             "speed-down",
             "audio-track auto",
+            "audio-device default",
+            "audio-device {0.0.0.00000000}.{test-id}",
             "audio-track 2",
             "audio-delay -300",
             "audio-next",

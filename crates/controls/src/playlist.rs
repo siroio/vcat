@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Playlist {
     files: Arc<Vec<PathBuf>>,
     index: usize,

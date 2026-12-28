@@ -137,7 +137,11 @@ impl Movie {
         let speed = f64::from(config.speed) / 100.;
         let mut audio =
             if enabled && !self.audio_tracks.is_empty() && config.audio_track != Track::Off {
-                match Audio::open(path, track, speed) {
+                let output = match config.audio_device.as_deref() {
+                    None => Audio::open(path, track, speed),
+                    Some(id) => Audio::open_on(path, track, speed, Some(id)),
+                };
+                match output {
                     Ok(mut a) => {
                         a.set_volume(config.volume, config.muted);
                         Some(a)

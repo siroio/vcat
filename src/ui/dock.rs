@@ -1,0 +1,724 @@
+//! The dock is constructed on first use. A large folder only lays out visible rows.
+use super::{
+    View,
+    entry::{Edit, Entry},
+    icons::Icon,
+    ruler,
+    theme::*,
+};
+use gpui::{
+    Context, Div, Entity, FontWeight, ScrollHandle, ScrollStrategy, Stateful,
+    UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
+};
+use vcat_controls::{Command, Dock, LoopAction, Playlist, Review};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Field {
+    Search,
+    Frame,
+    Label,
+}
+
+pub(super) struct Panel {
+    search: Entity<Entry>,
+    frame: Entity<Entry>,
+    label: Entity<Entry>,
+    list: UniformListScrollHandle,
+    review_scroll: ScrollHandle,
+    order: Option<Playlist>,
+    matches: Option<Vec<usize>>,
+    dirty: bool,
+    return_focus: bool,
+    error: Option<&'static str>,
+}
+impl Panel {
+    fn new(cx: &mut Context<View>) -> Self {
+        let mut entry = |kind, placeholder, limit| {
+            let e = cx.new(|cx| Entry::new(placeholder, limit, cx));
+            cx.subscribe(&e, move |v, input, edit, cx| {
+                let Some(panel) = v.panel.as_mut() else {
+                    return;
+                };
+                panel.error = None;
+                match edit {
+                    Edit::Changed => {
+                        if kind == Field::Search {
+                            panel.dirty = true;
+                        }
+                    }
+                    Edit::Cancel => {
+                        if kind == Field::Search {
+                            panel.dirty = true;
+                        }
+                        panel.return_focus = true;
+                        input.update(cx, |field, cx| field.set(String::new(), cx));
+                    }
+                    Edit::Submit => {
+                        panel.return_focus = true;
+                        v.submit(kind, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .detach();
+            e
+        };
+        Self {
+            search: entry(Field::Search, "ファイル名で検索", 140),
+            frame: entry(Field::Frame, "コマ番号", 15),
+            label: entry(Field::Label, "マーカー名（任意）", 100),
+            list: UniformListScrollHandle::new(),
+            review_scroll: ScrollHandle::new(),
+            order: None,
+            matches: None,
+            dirty: true,
+            return_focus: false,
+            error: None,
+        }
+    }
+    fn update_queue(&mut self, list: &Playlist, cx: &Context<View>) {
+        let changed = self.order.as_ref().is_none_or(|old| !old.same_order(list));
+        if changed || self.dirty {
+            let q = self.search.read(cx).value().trim().to_lowercase();
+            self.matches = (!q.is_empty()).then(|| {
+                list.entries()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| {
+                        p.file_name()?
+                            .to_string_lossy()
+                            .to_lowercase()
+                            .contains(&q)
+                            .then_some(i)
+                    })
+                    .collect()
+            });
+            if self.matches.is_some() {
+                self.list.scroll_to_item_strict(0, ScrollStrategy::Top);
+            }
+        }
+        if changed
+            || self.dirty
+            || self
+                .order
+                .as_ref()
+                .is_none_or(|old| old.index() != list.index())
+        {
+            if self.matches.is_none() {
+                self.list
+                    .scroll_to_item(list.index(), ScrollStrategy::Center);
+            }
+            self.order = Some(list.clone());
+        }
+        self.dirty = false;
+    }
+    fn row(&self, i: usize) -> Option<usize> {
+        self.matches.as_ref().map_or(Some(i), |v| v.get(i).copied())
+    }
+}
+
+fn label(text: &'static str) -> Div {
+    div()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(13.))
+        .text_color(rgb(SUBTLE))
+        .child(text)
+}
+
+fn group() -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .py(px(13.))
+        .border_b_1()
+        .border_color(rgb(RULE))
+}
+fn key(id: &'static str, text: &'static str) -> Stateful<Div> {
+    button(id, text)
+        .h(px(31.))
+        .px(px(9.))
+        .gap(px(5.))
+        .border_1()
+        .border_color(rgb(0x464a52))
+        .bg(rgb(0x303339))
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+}
+fn icon_button(id: impl Into<gpui::ElementId>, tip: &'static str, icon: Icon) -> Stateful<Div> {
+    button(id, tip)
+        .size(px(25.))
+        .child(icon.draw(14., SUBTLE))
+        .tooltip(tooltip(tip))
+}
+fn time_text(t: Option<i64>) -> String {
+    t.map_or_else(
+        || "--:--.---".into(),
+        |t| ruler::clock(t, false) + &ruler::milliseconds(t),
+    )
+}
+
+impl View {
+    pub(super) fn review(&self, action: Review) {
+        self.player.command(Command::Review(action));
+    }
+    pub(super) fn toggle_dock(&self, mode: Dock) {
+        self.review(Review::Panel(if self.state.dock == mode {
+            Dock::Off
+        } else {
+            mode
+        }));
+    }
+    pub(super) fn dock_width(&self, w: f32) -> f32 {
+        if self.state.dock == Dock::Off {
+            0.
+        } else if w < 780. {
+            280.
+        } else if w < 1060. {
+            306.
+        } else {
+            330.
+        }
+    }
+    fn submit(&mut self, field: Field, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.panel else { return };
+        let cmd = match field {
+            Field::Frame => {
+                let s = panel.frame.read(cx).value().trim();
+                match s.parse::<u64>() {
+                    Ok(n) if n > 0 => Review::FrameSeek(n),
+                    _ => {
+                        panel.error = Some("1 以上のコマ番号を入力してください");
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            Field::Search => {
+                if let Some(list) = &self.state.playlist {
+                    panel.update_queue(list, cx);
+                }
+                let Some(i) = panel.row(0) else { return };
+                Review::Select(i + 1)
+            }
+            Field::Label => {
+                let name = panel.label.read(cx).value().trim().to_owned();
+                panel.label.update(cx, |e, cx| e.set(String::new(), cx));
+                Review::Mark(name)
+            }
+        };
+        panel.return_focus = true;
+        panel.error = None;
+        self.review(cmd);
+        cx.notify();
+    }
+
+    pub(super) fn dock_panel(
+        &mut self,
+        w: f32,
+        h: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let panel = self.panel.get_or_insert_with(|| Panel::new(cx));
+        if std::mem::take(&mut panel.return_focus) {
+            self.focus.focus(window, cx);
+        }
+        let mode = self.state.dock;
+        if let Some(field) = self.focus_field
+            && matches!(
+                (mode, field),
+                (Dock::List, Field::Search) | (Dock::Review, Field::Frame)
+            )
+        {
+            let edit = if field == Field::Search {
+                &panel.search
+            } else {
+                panel.review_scroll.set_offset(Default::default());
+                &panel.frame
+            };
+            edit.update(cx, |input, cx| input.focus(window, cx));
+            self.focus_field = None;
+        }
+        let mut tabs = row()
+            .w_full()
+            .h(px(44.))
+            .gap(px(3.))
+            .px(px(9.))
+            .bg(rgb(0x202227))
+            .border_b_1()
+            .border_color(rgb(OUTLINE));
+        for (id, title, icon, target) in [
+            ("list-tab", "リスト", Icon::Queue, Dock::List),
+            ("review-tab", "レビュー", Icon::Review, Dock::Review),
+        ] {
+            let active = target == mode;
+            let color = if active { ACCENT } else { SUBTLE };
+            tabs = tabs.child(
+                button(id, title)
+                    .h(px(31.))
+                    .flex_1()
+                    .gap(px(7.))
+                    .text_color(rgb(color))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(13.))
+                    .when(active, |s| s.bg(rgb(SELECTED)))
+                    .child(icon.draw(16., color))
+                    .child(title)
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.focus.focus(w, cx);
+                        v.review(Review::Panel(target))
+                    })),
+            );
+        }
+        tabs = tabs.child(
+            icon_button("hide-panel", "パネルを閉じる  Esc", Icon::Close)
+                .ml(px(6.))
+                .on_click(cx.listener(|v, _, w, cx| {
+                    v.focus.focus(w, cx);
+                    v.review(Review::Panel(Dock::Off))
+                })),
+        );
+        let (scroll, top, bottom) = if mode == Dock::Review {
+            (panel.review_scroll.clone(), 49., 5.)
+        } else {
+            (
+                panel.list.0.borrow().base_handle.clone(),
+                if h < 215. { 86. } else { 99. },
+                if h > 214. { 51. } else { 3. },
+            )
+        };
+        let body = if mode == Dock::List {
+            self.queue_panel(h, cx).into_any_element()
+        } else {
+            self.review_panel(cx).into_any_element()
+        };
+        div()
+            .w(px(w))
+            .h_full()
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .bg(rgb(PANEL))
+            .border_l_1()
+            .border_color(rgb(OUTLINE))
+            .child(tabs)
+            .child(body)
+            .child(scroll_indicator(scroll, top, bottom, 3.))
+            .id("right-panel")
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+    }
+
+    fn queue_panel(&mut self, h: f32, cx: &mut Context<Self>) -> Div {
+        let Some(list) = self.state.playlist.as_ref() else {
+            return centered()
+                .flex_1()
+                .text_color(rgb(MUTED))
+                .child("動画を開くと一覧が表示されます");
+        };
+        let panel = self.panel.as_mut().unwrap();
+        panel.update_queue(list, cx);
+        let count = panel.matches.as_ref().map_or(list.len(), Vec::len);
+        let summary = if panel.matches.is_some() {
+            format!("{count} / {} 件", list.len())
+        } else {
+            format!("{} 件", list.len())
+        };
+        let mut queue = div().flex().flex_col().flex_1().min_h_0().child(
+            div()
+                .flex_none()
+                .px(px(11.))
+                .py(px(if h < 215. { 4. } else { 11. }))
+                .child(panel.search.clone()),
+        );
+        if count == 0 {
+            queue = queue.child(
+                centered()
+                    .flex_1()
+                    .text_color(rgb(MUTED))
+                    .child("一致する動画がありません"),
+            );
+        } else {
+            queue = queue.child(
+                uniform_list(
+                    "playlist-rows",
+                    count,
+                    cx.processor(|v, range: std::ops::Range<usize>, _, cx| {
+                        range.filter_map(|row| v.queue_row(row, cx)).collect()
+                    }),
+                )
+                .track_scroll(&panel.list)
+                .min_h_0()
+                .flex_1()
+                .w_full(),
+            );
+        }
+        queue.when(h > 214., |s| {
+            s.child(
+                row()
+                    .w_full()
+                    .h(px(49.))
+                    .px(px(10.))
+                    .gap(px(6.))
+                    .border_t_1()
+                    .border_color(rgb(RULE))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child(summary),
+                    )
+                    .child(
+                        key("sort", "名前順")
+                            .child("名前順")
+                            .on_click(cx.listener(|v, _, _, _| v.review(Review::Sort))),
+                    )
+                    .child(
+                        key("reverse", "逆順")
+                            .child("逆順")
+                            .on_click(cx.listener(|v, _, _, _| v.review(Review::Reverse))),
+                    ),
+            )
+        })
+    }
+    fn queue_row(&self, i: usize, cx: &mut Context<Self>) -> Option<Div> {
+        let list = self.state.playlist.as_ref()?;
+        let panel = self.panel.as_ref()?;
+        let index = panel.row(i)?;
+        let n = index + 1;
+        let active = index == list.index();
+        let title = list
+            .entries()
+            .get(index)?
+            .file_name()?
+            .to_string_lossy()
+            .into_owned();
+        let ink = if active { ACCENT } else { MUTED };
+        let mut item = row()
+            .w_full()
+            .h(px(42.))
+            .pr(px(7.))
+            .border_l(px(3.))
+            .border_color(rgb(if active { ACCENT } else { PANEL }))
+            .when(active, |s| s.bg(rgb(SELECTED)))
+            .child(
+                button(("queue-item", index), "この動画を開く")
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .justify_start()
+                    .pr(px(5.))
+                    .child(
+                        number(11.)
+                            .flex_none()
+                            .w(px(39.))
+                            .text_center()
+                            .text_color(rgb(ink))
+                            .child(format!("{n:02}")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.))
+                            .truncate()
+                            .child(title),
+                    )
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.focus.focus(w, cx);
+                        v.review(Review::Select(n))
+                    })),
+            );
+        if panel.matches.is_none() {
+            for (can, id, label, icon, to) in [
+                (index > 0, "up-item", "前に移動", Icon::Up, n - 1),
+                (n < list.len(), "down-item", "後ろに移動", Icon::Down, n + 1),
+            ] {
+                item = if can {
+                    item.child(
+                        icon_button((id, index), label, icon)
+                            .on_click(cx.listener(move |v, _, _, _| v.review(Review::Move(n, to)))),
+                    )
+                } else {
+                    item.child(div().w(px(25.)).flex_none())
+                };
+            }
+        }
+        Some(if active {
+            item.child(centered().size(px(25.)).child(Icon::Play.draw(13., ACCENT)))
+        } else {
+            item.child(
+                icon_button(("remove", index), "リストから外す", Icon::Close)
+                    .on_click(cx.listener(move |v, _, _, _| v.review(Review::Remove(n)))),
+            )
+        })
+    }
+
+    fn review_panel(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let panel = self.panel.as_ref().unwrap();
+        let state = &self.state;
+        let info = &state.review;
+        let key_cmd = |id: &'static str, title: &'static str, cmd: Review| {
+            key(id, title).on_click(cx.listener(move |v, _, win, cx| {
+                v.focus.focus(win, cx);
+                v.review(cmd.clone())
+            }))
+        };
+        let mut body = div()
+            .id("review-page")
+            .track_scroll(&panel.review_scroll)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(14.))
+            .pb(px(15.));
+        if state.size.0 == 0 {
+            return body.child(label("動画を開くと操作できます").mt(px(18.)));
+        }
+        let status = if let Some(n) = state.pending_frame {
+            format!("#{} / {}", state.indexed, n)
+        } else if state.indexing {
+            format!("照合中  {}", state.indexed)
+        } else {
+            state
+                .frame
+                .map_or_else(|| "—".into(), |n| format!("#{n:06}"))
+        };
+        body = body.child(
+            group()
+                .child(
+                    row()
+                        .justify_between()
+                        .child(label("コマ番号へ移動"))
+                        .child(number(13.).text_color(rgb(ACCENT)).child(status)),
+                )
+                .child(
+                    row()
+                        .gap(px(7.))
+                        .child(div().flex_1().min_w_0().child(panel.frame.clone()))
+                        .child(
+                            key("goto", "移動")
+                                .w(px(59.))
+                                .child("移動")
+                                .on_click(cx.listener(|v, _, _, cx| v.submit(Field::Frame, cx))),
+                        ),
+                )
+                .when_some(panel.error, |s, error| {
+                    s.child(div().text_color(rgb(ERROR)).text_size(px(12.)).child(error))
+                }),
+        );
+        let span = info.span;
+        let mut points = row().w_full().gap(px(6.));
+        for (which, letter, time, tooltip_text) in [
+            (LoopAction::A, "A", span.a, "開始位置を指定  I"),
+            (LoopAction::B, "B", span.b, "終了位置を指定  O"),
+        ] {
+            points = points.child(
+                button(letter, tooltip_text)
+                    .h(px(35.))
+                    .flex_1()
+                    .gap(px(7.))
+                    .bg(rgb(INSET))
+                    .border_1()
+                    .border_color(rgb(if time.is_some() { 0x477e6e } else { OUTLINE }))
+                    .child(
+                        number(13.)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(SIGNAL))
+                            .child(letter),
+                    )
+                    .child(
+                        number(12.)
+                            .text_color(rgb(if time.is_some() { TEXT } else { MUTED }))
+                            .child(time_text(time)),
+                    )
+                    .tooltip(tooltip(tooltip_text))
+                    .on_click(cx.listener(move |v, _, _, _| v.review(Review::Loop(which)))),
+            );
+        }
+        body = body.child(
+            group()
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .child(label("区間リピート").flex_1())
+                        .child(
+                            button("toggle-region", "リピート切替  L")
+                                .h(px(25.))
+                                .px(px(9.))
+                                .gap(px(5.))
+                                .text_size(px(12.))
+                                .bg(rgb(if span.active { 0x253f38 } else { RULE }))
+                                .text_color(rgb(if span.active { SIGNAL } else { SUBTLE }))
+                                .child(
+                                    Icon::Loop.draw(14., if span.active { SIGNAL } else { SUBTLE }),
+                                )
+                                .child(if span.active { "オン" } else { "オフ" })
+                                .on_click(cx.listener(|v, _, _, _| {
+                                    v.review(Review::Loop(LoopAction::Toggle))
+                                })),
+                        )
+                        .child(
+                            icon_button("clear-region", "区間を解除  U", Icon::Close).on_click(
+                                cx.listener(|v, _, _, _| v.review(Review::Loop(LoopAction::Clear))),
+                            ),
+                        ),
+                )
+                .child(points),
+        );
+        body = body.child(
+            group()
+                .child(
+                    row()
+                        .gap(px(5.))
+                        .child(label("映像").flex_1())
+                        .child(
+                            icon_button("zoom-out", "縮小", Icon::Minus)
+                                .on_click(cx.listener(|v, _, _, _| v.review(Review::ZoomOut))),
+                        )
+                        .child(
+                            button("fit-video", "拡大を解除  Ctrl+0")
+                                .h(px(26.))
+                                .w(px(62.))
+                                .bg(rgb(INSET))
+                                .child(
+                                    number(13.)
+                                        .text_color(rgb(if info.zoom > 100 {
+                                            ACCENT
+                                        } else {
+                                            TEXT
+                                        }))
+                                        .child(format!("{}%", info.zoom)),
+                                )
+                                .on_click(cx.listener(|v, _, _, _| v.review(Review::Zoom(100)))),
+                        )
+                        .child(
+                            icon_button("zoom-in", "拡大", Icon::Plus)
+                                .on_click(cx.listener(|v, _, _, _| v.review(Review::ZoomIn))),
+                        ),
+                )
+                .when(info.zoom > 100, |s| {
+                    s.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child("Ctrl ＋ ドラッグで表示位置を移動"),
+                    )
+                })
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .child(
+                            key_cmd("png", "元解像度で保存  F8", Review::SaveFrame(None))
+                                .flex_1()
+                                .child(Icon::Camera.draw(16., ACCENT))
+                                .child("PNG 保存"),
+                        )
+                        .child(
+                            key_cmd("copy", "画像コピー  Ctrl+C", Review::CopyFrame)
+                                .flex_1()
+                                .child(Icon::Copy.draw(15., SUBTLE))
+                                .child("コピー"),
+                        ),
+                ),
+        );
+        let mut marks = group()
+            .child(
+                row()
+                    .gap(px(7.))
+                    .child(label("マーカー"))
+                    .child(
+                        number(12.)
+                            .text_color(rgb(MUTED))
+                            .flex_1()
+                            .child(format!("{}", info.markers.len())),
+                    )
+                    .child(
+                        icon_button("mark-prev", "前のマーカー", Icon::StepBack)
+                            .on_click(cx.listener(|v, _, _, _| v.review(Review::PrevMark))),
+                    )
+                    .child(
+                        icon_button("mark-next", "次のマーカー", Icon::StepForward)
+                            .on_click(cx.listener(|v, _, _, _| v.review(Review::NextMark))),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(px(7.))
+                    .child(div().flex_1().min_w_0().child(panel.label.clone()))
+                    .child(
+                        key("new-mark", "マーカーを追加  K")
+                            .w(px(59.))
+                            .text_color(rgb(ACCENT))
+                            .child("追加")
+                            .on_click(cx.listener(|v, _, _, cx| v.submit(Field::Label, cx))),
+                    ),
+            );
+        for (i, m) in info.markers.iter().enumerate() {
+            let n = i + 1;
+            let title = if m.label.is_empty() {
+                format!("マーカー {n}")
+            } else {
+                m.label.clone()
+            };
+            marks = marks.child(
+                row()
+                    .gap(px(3.))
+                    .child(
+                        button(("mark", i), "記録したコマへ移動")
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(29.))
+                            .gap(px(9.))
+                            .justify_start()
+                            .child(
+                                number(12.)
+                                    .text_color(rgb(0x78bcf7))
+                                    .child(time_text(Some(m.time))),
+                            )
+                            .child(div().flex_1().text_size(px(13.)).truncate().child(title))
+                            .on_click(cx.listener(move |v, _, _, _| v.review(Review::GoMark(n)))),
+                    )
+                    .child(
+                        icon_button(("delete-mark", i), "マーカーを削除", Icon::Close).on_click(
+                            cx.listener(move |v, _, _, _| v.review(Review::DeleteMark(n))),
+                        ),
+                    ),
+            );
+        }
+        body = body.child(marks);
+        if !info.chapters.is_empty() {
+            let mut section = group().child(label("チャプター"));
+            for (i, (us, title)) in info.chapters.iter().enumerate() {
+                section = section.child(
+                    button(("chapter", i), "チャプターへ移動")
+                        .h(px(29.))
+                        .w_full()
+                        .gap(px(9.))
+                        .justify_start()
+                        .child(
+                            number(12.)
+                                .text_color(rgb(SUBTLE))
+                                .child(time_text(Some(*us))),
+                        )
+                        .child(div().flex_1().truncate().text_size(px(13.)).child(
+                            if title.is_empty() {
+                                format!("チャプター {}", i + 1)
+                            } else {
+                                title.clone()
+                            },
+                        ))
+                        .on_click(cx.listener(move |v, _, _, _| v.review(Review::Chapter(i + 1)))),
+                );
+            }
+            body = body.child(section);
+        }
+        body
+    }
+}

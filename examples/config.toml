@@ -7,6 +7,7 @@ resume = true           # 前回の位置から再開
 speed = 1.0             # 0.25..4.00
 
 [audio]
+device = "default"      # Windows 既定の出力。vcat ctl get audio-devices で ID を確認
 volume = 100            # 0..100
 muted = false
 track = "auto"          # auto / off / 1始まりの番号
@@ -45,6 +46,12 @@ s = "subtitle-next"
 "0" = "speed 1.0"
 n = "next"
 p = "prev"
+i = "loop a"
+o = "loop b"
+u = "loop clear"
+l = "loop toggle"
+k = "mark"
+f8 = "snapshot"
 esc = "quit"
 # b = "plugin mark"
 # j = "plugin jump"

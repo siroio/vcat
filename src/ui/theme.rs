@@ -1,7 +1,8 @@
 use super::icons::Icon;
 use gpui::{
-    AnyView, App, Background, Context, Div, FontWeight, Render, Stateful, Window,
-    WindowControlArea, div, linear_color_stop, linear_gradient, prelude::*, px, rgb,
+    AnyView, App, Background, Context, Div, FontWeight, Render, ScrollHandle, Stateful, Window,
+    WindowControlArea, bounds, canvas, div, fill, linear_color_stop, linear_gradient, point,
+    prelude::*, px, rgb, size,
 };
 
 pub(super) const BG: u32 = 0x181a1e;
@@ -57,6 +58,43 @@ pub(super) fn number(size: f32) -> Div {
 
 pub(super) fn divider(h: f32) -> Div {
     div().w(px(1.)).h(px(h)).flex_none().bg(rgb(RULE))
+}
+
+pub(super) fn scroll_indicator(
+    scroll: ScrollHandle,
+    top: f32,
+    bottom: f32,
+    right: f32,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |area, _, window, _| {
+            let range = scroll.max_offset().y;
+            let height = area.size.height;
+            if range <= px(0.) || height <= px(0.) {
+                return;
+            }
+            let thumb = (height * (height / (height + range)))
+                .max(px(20.))
+                .min(height);
+            let offset = (height - thumb) * (-scroll.offset().y / range).clamp(0., 1.);
+            window.paint_quad(
+                fill(
+                    bounds(
+                        area.origin + point(px(0.), offset),
+                        size(area.size.width, thumb),
+                    ),
+                    rgb(0x696e77),
+                )
+                .corner_radii(px(2.)),
+            );
+        },
+    )
+    .absolute()
+    .right(px(right))
+    .top(px(top))
+    .bottom(px(bottom))
+    .w(px(4.))
 }
 
 pub(super) fn tint(top: u32, bottom: u32) -> Background {

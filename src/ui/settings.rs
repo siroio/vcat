@@ -3,10 +3,11 @@
 use super::{Source, View, icons::Icon, pick, theme::*, title_options};
 use gpui::{
     AnyElement, Bounds, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, Role,
-    ScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, bounds, canvas, div,
-    fill, point, prelude::*, px, rgb, size,
+    ScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, div, point, prelude::*,
+    px, rgb, size,
 };
 use vcat_controls::{Command, Config, Repeat, Track};
+use vcat_controls::{LoopAction, Review as ReviewCommand};
 
 pub(super) const KEYS: usize = 4;
 const PAGES: [(&str, Icon); 5] = [
@@ -21,6 +22,16 @@ pub(super) struct Settings {
     owner: Entity<View>,
     focus: FocusHandle,
     scroll: [ScrollHandle; PAGES.len()],
+    devices: Outputs,
+}
+
+#[derive(Default)]
+enum Outputs {
+    #[default]
+    Unrequested,
+    Loading,
+    Ready(Vec<(String, String)>),
+    Failed(String),
 }
 
 impl View {
@@ -69,6 +80,7 @@ impl View {
                     owner,
                     focus,
                     scroll: Default::default(),
+                    devices: Outputs::default(),
                 }
             })
         });
@@ -94,6 +106,28 @@ impl View {
 }
 
 impl Settings {
+    fn refresh_outputs(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.devices, Outputs::Loading) {
+            return;
+        }
+        self.devices = Outputs::Loading;
+        let query = cx
+            .background_executor()
+            .spawn(async { crate::audio::output_devices() });
+        cx.spawn(async move |this, cx| {
+            let result = query.await;
+            let _ = this.update(cx, |s, cx| {
+                s.devices = match result {
+                    Ok(outputs) => Outputs::Ready(outputs),
+                    Err(e) => Outputs::Failed(e),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn command(&self, cmd: Command, cx: &Context<Self>) {
         self.owner.read(cx).player.command(cmd);
     }
@@ -468,7 +502,67 @@ fn video(owner: &View, cx: &Context<Settings>) -> Vec<AnyElement> {
     items
 }
 
-fn tracks(owner: &View, sub: bool, cx: &Context<Settings>) -> Vec<AnyElement> {
+fn output_choices(
+    devices: &Outputs,
+    selected: Option<&str>,
+    cx: &Context<Settings>,
+) -> Vec<AnyElement> {
+    let loading = matches!(devices, Outputs::Loading);
+    let mut items = vec![setting(
+        "出力デバイス",
+        button("refresh-devices", "音声出力先を再取得")
+            .h(px(29.))
+            .px(px(11.))
+            .bg(rgb(RULE))
+            .text_size(px(13.))
+            .child(if loading {
+                "取得中…"
+            } else {
+                "一覧を更新"
+            })
+            .on_click(cx.listener(|s, _, _, cx| s.refresh_outputs(cx))),
+    )];
+    let mut add = |i, id: Option<String>, name: String| {
+        let on = selected == id.as_deref();
+        items.push(
+            button(("audio-device", i), "音声出力先を選択")
+                .aria_label(name.clone())
+                .w_full()
+                .h(px(36.))
+                .justify_start()
+                .px(px(12.))
+                .mb(px(2.))
+                .gap(px(9.))
+                .bg(rgb(if on { SELECTED } else { 0x1e2024 }))
+                .child(Icon::Audio.draw(16., if on { ACCENT } else { MUTED }))
+                .child(div().flex_1().min_w_0().truncate().child(name))
+                .when(on, |s| s.child(Icon::Check.draw(15., ACCENT)))
+                .on_click(
+                    cx.listener(move |s, _, _, cx| s.command(Command::AudioDevice(id.clone()), cx)),
+                )
+                .into_any_element(),
+        );
+    };
+    add(0usize, None, "Windows の既定のデバイス".into());
+    match devices {
+        Outputs::Ready(outputs) => {
+            for (i, (id, name)) in outputs.iter().enumerate() {
+                add(i + 1, Some(id.clone()), name.clone());
+            }
+            if selected.is_some_and(|s| !outputs.iter().any(|(id, _)| id == s)) {
+                items.push(note(
+                    "保存した出力先が見つかりません。デバイスを選び直してください。",
+                ));
+            }
+        }
+        Outputs::Failed(e) => items.push(note(e.clone())),
+        _ => {}
+    }
+    items.push(rule());
+    items
+}
+
+fn tracks(owner: &View, sub: bool, devices: &Outputs, cx: &Context<Settings>) -> Vec<AnyElement> {
     let cfg = owner.cfg();
     let state = &owner.state;
     let (current, mode, labels, delay) = if sub {
@@ -524,6 +618,9 @@ fn tracks(owner: &View, sub: bool, cx: &Context<Settings>) -> Vec<AnyElement> {
     ));
     items.push(note("マイナスで早く、プラスで遅くなります。"));
     items.push(rule());
+    if !sub {
+        items.extend(output_choices(devices, cfg.audio_device.as_deref(), cx));
+    }
     items.push(
         row()
             .w_full()
@@ -623,7 +720,13 @@ fn key_name(key: &str) -> String {
         "down" => "↓".into(),
         "up" => "↑".into(),
         "esc" => "Esc".into(),
-        _ if key.len() == 1 => key.to_uppercase(),
+        _ if key.len() == 1
+            || key
+                .strip_prefix('f')
+                .is_some_and(|n| n.parse::<u8>().is_ok()) =>
+        {
+            key.to_uppercase()
+        }
         _ => key.to_owned(),
     }
 }
@@ -662,11 +765,24 @@ fn shortcuts(cfg: &Config) -> Vec<AnyElement> {
         key_row("全画面切替".into(), vec!["F".into()]),
         key_row("設定".into(), vec!["F2".into(), "Ctrl + ,".into()]),
         key_row("キー操作".into(), vec!["F1".into()]),
+        key_row("再生リスト".into(), vec!["F3".into()]),
+        key_row("リスト内を検索".into(), vec!["Ctrl + F".into()]),
+        key_row("レビュー".into(), vec!["F4".into()]),
+        key_row("コマ番号へ移動".into(), vec!["Ctrl + G".into()]),
+        key_row("フレームをコピー".into(), vec!["Ctrl + C".into()]),
+        key_row(
+            "拡大・縮小・全体表示".into(),
+            vec!["Ctrl + ＋".into(), "Ctrl + －".into(), "Ctrl + 0".into()],
+        ),
+        key_row(
+            "拡大中の表示位置を移動".into(),
+            vec!["Ctrl + ドラッグ".into()],
+        ),
     ];
     let mut groups: Vec<(&Command, Vec<String>)> = Vec::new();
     for (key, cmd) in cfg
         .bindings()
-        .filter(|(key, _)| !matches!(*key, "f1" | "f2" | "f"))
+        .filter(|(key, _)| !matches!(*key, "f1" | "f2" | "f3" | "f4" | "f"))
     {
         if let Some((_, keys)) = groups.iter_mut().find(|(other, _)| *other == cmd) {
             keys.push(key_name(key));
@@ -689,6 +805,12 @@ fn shortcuts(cfg: &Config) -> Vec<AnyElement> {
             Speed(100) => "等速に戻す",
             SpeedDown => "減速",
             SpeedUp => "加速",
+            Review(ReviewCommand::Loop(LoopAction::A)) => "区間の開始点 A",
+            Review(ReviewCommand::Loop(LoopAction::B)) => "終了点 B を設定してリピート",
+            Review(ReviewCommand::Loop(LoopAction::Toggle)) => "A–B リピート切替",
+            Review(ReviewCommand::Loop(LoopAction::Clear)) => "区間を解除",
+            Review(ReviewCommand::Mark(_)) => "マーカーを追加",
+            Review(ReviewCommand::SaveFrame(None)) => "フレームを PNG 保存",
             Play => "再生",
             Pause => "一時停止",
             Quit => "終了",
@@ -701,8 +823,11 @@ fn shortcuts(cfg: &Config) -> Vec<AnyElement> {
 
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = self.owner.read(cx).page.unwrap_or(0).min(PAGES.len() - 1);
+        if page == 2 && matches!(self.devices, Outputs::Unrequested) {
+            self.refresh_outputs(cx);
+        }
         let owner = self.owner.read(cx);
-        let page = owner.page.unwrap_or(0).min(PAGES.len() - 1);
         let cfg = owner.cfg();
         let dirty = cfg != &owner.config;
         let saved = owner.state.saved;
@@ -715,7 +840,7 @@ impl Render for Settings {
         let items = match page {
             0 => playback(cfg, cx),
             1 => video(owner, cx),
-            2 | 3 => tracks(owner, page == 3, cx),
+            2 | 3 => tracks(owner, page == 3, &self.devices, cx),
             _ => shortcuts(cfg),
         };
         let feedback = if !err.is_empty() {
@@ -798,37 +923,7 @@ impl Render for Settings {
                                     .flex_col()
                                     .children(items),
                             )
-                            .child(
-                                canvas(
-                                    |_, _, _| (),
-                                    move |area, _, window, _| {
-                                        let range = scroll.max_offset().y;
-                                        if range <= px(0.) {
-                                            return;
-                                        }
-                                        let height = area.size.height;
-                                        let thumb =
-                                            (height * (height / (height + range))).max(px(20.));
-                                        let offset = (height - thumb)
-                                            * (-scroll.offset().y / range).clamp(0., 1.);
-                                        window.paint_quad(
-                                            fill(
-                                                bounds(
-                                                    area.origin + point(px(0.), offset),
-                                                    size(area.size.width, thumb),
-                                                ),
-                                                rgb(0x696e77),
-                                            )
-                                            .corner_radii(px(2.)),
-                                        );
-                                    },
-                                )
-                                .absolute()
-                                .right(px(7.))
-                                .top(px(72.))
-                                .bottom(px(7.))
-                                .w(px(4.)),
-                            ),
+                            .child(scroll_indicator(scroll, 72., 7., 7.)),
                     ),
             )
             .child(

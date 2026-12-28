@@ -2,8 +2,9 @@
 use crate::command::micros;
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Dock {
+    #[default]
     Off,
     List,
     Review,
