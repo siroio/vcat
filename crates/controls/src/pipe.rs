@@ -262,12 +262,17 @@ mod tests {
             };
             let path = std::path::absolute(args[2]).unwrap();
             assert_eq!(send(&cmd).unwrap(), path.to_str().unwrap());
+            assert_eq!(
+                send(&Command::Plugin("review-2".into())).unwrap(),
+                "review-2"
+            );
             return;
         }
         serve(|cmd| match cmd {
             Command::Get(name) if name == "frame" => Ok("42".into()),
             Command::Open(p) => Ok(p.to_string_lossy().into_owned()),
             Command::Seek(t) => Ok(t.to_string()),
+            Command::Plugin(name) => Ok(name),
             _ => Err("unsupported".into()),
         })
         .unwrap();

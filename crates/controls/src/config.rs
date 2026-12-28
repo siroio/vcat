@@ -1,4 +1,4 @@
-use crate::{Command, command::parse_command};
+use crate::{Command, command::plugin_name, parse_command};
 use std::{collections::BTreeMap, env, fs, io, path::PathBuf, str::FromStr};
 
 #[derive(Clone, Debug)]
@@ -9,6 +9,8 @@ pub struct Config {
     pub step_rate: u32,
     pub backstep_rate: u32,
     pub hwdec: bool,
+    /// Ordered names of scripts in `plugins/<name>.lua` next to the config file.
+    pub plugins: Vec<String>,
     bindings: BTreeMap<String, Command>,
 }
 
@@ -22,6 +24,7 @@ impl Default for Config {
             step_rate: 30,
             backstep_rate: 15,
             hwdec: true,
+            plugins: Vec::new(),
             bindings: [
                 ("space", Toggle),
                 (",", Step(-1)),
@@ -51,21 +54,25 @@ fn key_name(key: &str) -> String {
 }
 
 impl Config {
-    /// Read VCAT_CONFIG, or %APPDATA%\vcat\config.toml. A missing default file is fine.
+    /// Return VCAT_CONFIG or %APPDATA%\vcat\config.toml, even if the file is absent.
+    pub fn path() -> Option<PathBuf> {
+        env::var_os("VCAT_CONFIG").map(PathBuf::from).or_else(|| {
+            env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("vcat").join("config.toml"))
+        })
+    }
+
+    /// A missing default file is fine. An explicit override must exist.
     pub fn load() -> Result<Self, String> {
-        let explicit = env::var_os("VCAT_CONFIG");
-        let path = if let Some(ref path) = explicit {
-            PathBuf::from(path)
-        } else if let Some(dir) = env::var_os("APPDATA") {
-            PathBuf::from(dir).join("vcat").join("config.toml")
-        } else {
+        let Some(path) = Self::path() else {
             return Ok(Self::default());
         };
         match fs::read_to_string(&path) {
             Ok(text) => text
                 .parse()
                 .map_err(|e: String| format!("{}: {e}", path.display())),
-            Err(e) if explicit.is_none() && e.kind() == io::ErrorKind::NotFound => {
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound && env::var_os("VCAT_CONFIG").is_none() =>
+            {
                 Ok(Self::default())
             }
             Err(e) => Err(format!("{}: {e}", path.display())),
@@ -125,6 +132,18 @@ impl FromStr for Config {
                         .ok_or_else(|| format!("frame.{name} must be an integer in 1..=1000"))?
                         as u32;
                 }
+            }
+        }
+        if let Some(v) = section("plugins")?.and_then(|t| t.get("enabled")) {
+            let expected = "plugins.enabled must be an array of plugin names";
+            for entry in v.as_array().ok_or(expected)? {
+                let name = plugin_name(entry.as_str().ok_or(expected)?)
+                    .map_err(|e| format!("plugins.enabled: {e}"))?;
+                // Windows file names are usually case-insensitive. Load each script once.
+                if cfg.plugins.iter().any(|p| p.eq_ignore_ascii_case(name)) {
+                    return Err(format!("plugins.enabled: duplicate plugin '{name}'"));
+                }
+                cfg.plugins.push(name.into());
             }
         }
         if let Some(t) = section("keybinds")? {
