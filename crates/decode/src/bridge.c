@@ -7,6 +7,7 @@
 #include <libavutil/avstring.h>
 #include <libavutil/hwcontext_d3d11va.h>
 #include <libavutil/mastering_display_metadata.h>
+#include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
@@ -122,7 +123,9 @@ static enum AVPixelFormat choose_format(AVCodecContext *codec, const enum AVPixe
     return sw;
 }
 
-static int open_codec(Input *d, const AVCodec *codec, ID3D11Device *device, int threads) {
+enum DecoderMode { DECODE_NORMAL, DECODE_WORKER, DECODE_INDEX };
+
+static int open_codec(Input *d, const AVCodec *codec, ID3D11Device *device, enum DecoderMode mode) {
     AVCodecContext *ctx = d->codec = avcodec_alloc_context3(codec);
     if (!ctx)
         return AVERROR(ENOMEM);
@@ -130,8 +133,15 @@ static int open_codec(Input *d, const AVCodec *codec, ID3D11Device *device, int 
     if (ret < 0)
         return ret;
     ctx->pkt_timebase = d->stream->time_base;
-    if (threads > 0)
-        ctx->thread_count = threads;
+    if (mode != DECODE_NORMAL)
+        ctx->thread_count = 2;
+    // Keep actual decoder output order, including delayed and duplicate PTS.
+    // Recent FFmpeg can omit pixel reconstruction while emitting metadata
+    // for every picture. Older SDKs fall back to a full decode.
+    if (mode == DECODE_INDEX && av_opt_set_int(ctx, "skip_pred", AVDISCARD_ALL, 0) >= 0) {
+        ctx->skip_idct = AVDISCARD_ALL;
+        ctx->skip_loop_filter = AVDISCARD_ALL;
+    }
     if (device)
         ctx->hw_device_ctx = wrap_device(device, codec);
     d->hardware = ctx->hw_device_ctx != NULL;
@@ -209,7 +219,7 @@ int vcat_audio_info(const Input *d, int from, const char **language, const char 
 }
 
 int vcat_open(Input **out, const char *path, ID3D11Device *device, int rate,
-              int *track, int threads, int64_t *duration_us, double *fps) {
+              int *track, enum DecoderMode mode, int64_t *duration_us, double *fps) {
     Input *d = *out = av_mallocz(sizeof(*d));
     if (!d)
         return AVERROR(ENOMEM);
@@ -253,10 +263,10 @@ int vcat_open(Input **out, const char *path, ID3D11Device *device, int rate,
     d->packet = av_packet_alloc();
     if (!d->frame || !d->packet)
         return AVERROR(ENOMEM);
-    ret = open_codec(d, codec, device, threads);
+    ret = open_codec(d, codec, device, mode);
     if (ret < 0 && d->hardware) {
         avcodec_free_context(&d->codec);
-        ret = open_codec(d, codec, NULL, threads);
+        ret = open_codec(d, codec, NULL, mode);
     }
     return ret;
 }

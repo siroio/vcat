@@ -2,11 +2,19 @@
 //! No worker, file handle or index allocation until a user requests it.
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender, SyncSender, TryRecvError},
+    },
     thread,
     time::{Duration, Instant},
 };
-use vcat_decode::Decoder;
+use vcat_controls::Config;
+use vcat_decode::TimestampDecoder;
+
+mod cache;
+use cache::Cache;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Target {
@@ -32,6 +40,7 @@ enum Update {
 struct Worker {
     requests: Sender<Target>,
     updates: Receiver<Update>,
+    persistent: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -66,10 +75,29 @@ impl FrameIndex {
     }
     pub fn cancel(&mut self) {
         // Already indexed timestamps remain valid for this movie.
+        self.set_persistent(false);
         self.worker = None;
         self.target = None;
     }
-    pub fn request(&mut self, path: &Path, target: Target) -> Result<(), String> {
+    pub fn set_persistent(&self, enabled: bool) {
+        if let Some(w) = &self.worker {
+            w.persistent.store(enabled, Ordering::Release);
+        }
+    }
+    pub fn request(&mut self, path: &Path, target: Target, resume: bool) -> Result<(), String> {
+        let cache_dir = resume
+            .then(Config::path)
+            .flatten()
+            .map(|p| p.with_extension("frame-index"));
+        self.request_with_cache(path, target, cache_dir)
+    }
+    pub(crate) fn request_with_cache(
+        &mut self,
+        path: &Path,
+        target: Target,
+        cache_dir: Option<PathBuf>,
+    ) -> Result<(), String> {
+        self.set_persistent(cache_dir.is_some());
         if self.complete {
             return Err("frame not found in this video".into());
         }
@@ -95,15 +123,29 @@ impl FrameIndex {
         let length = self.len();
         let tail = self.time(length);
         let path = path.to_owned();
+        let persistent = Arc::new(AtomicBool::new(cache_dir.is_some()));
+        let enabled = persistent.clone();
+        let seed = cache_dir
+            .filter(|_| self.times.len() < cache::MAX_TIMES)
+            .map(|dir| (dir, self.times.clone()));
         thread::Builder::new()
             .name("vcat-index".into())
             .spawn(move || {
-                if let Err(message) = scan(path, length, tail, target, rx, &tx) {
+                let cache = seed.and_then(|(dir, prefix)| {
+                    let mut cache = Cache::new(&path, &dir, enabled)?;
+                    cache.extend(&prefix);
+                    Some(cache)
+                });
+                if let Err(message) = scan(path, length, tail, target, rx, &tx, cache) {
                     let _ = tx.send(Update::Error(message));
                 }
             })
             .map_err(|e| e.to_string())?;
-        self.worker = Some(Worker { requests, updates });
+        self.worker = Some(Worker {
+            requests,
+            updates,
+            persistent,
+        });
         self.target = Some(target);
         Ok(())
     }
@@ -154,32 +196,20 @@ fn scan(
     mut goal: Target,
     requests: Receiver<Target>,
     updates: &SyncSender<Update>,
+    mut cache: Option<Cache>,
 ) -> Result<(), String> {
-    // Bounded CPU decoder. No renderer or frame buffers cross threads.
-    let mut decoder = Decoder::open_worker(&path)?;
-    if let Some((us, repeat)) = last {
-        // Re-open at the tail after an idle period. Never assume average fps.
-        decoder.seek(us.saturating_sub(1))?;
-        let mut seen = 0;
-        loop {
-            match requests.try_recv() {
-                Ok(request) => goal = request,
-                Err(TryRecvError::Disconnected) => return Ok(()),
-                Err(TryRecvError::Empty) => {}
-            }
-            let t = decoder.next_timestamp()?.ok_or("missing index anchor")?;
-            if t > us {
-                return Err("could not recover frame index anchor".into());
-            }
-            if t == us {
-                if seen == repeat {
-                    break;
-                }
-                seen += 1;
-            }
+    if count == 0
+        && let Some(times) = cache.as_mut().and_then(Cache::load)
+    {
+        count = times.len() as u64;
+        last = stamp(&times, count);
+        if updates.send(Update::Times(times)).is_err() {
+            return Ok(());
         }
     }
-    let mut batch = Vec::with_capacity(256);
+    // No decoder is needed for a hit, even on the first request after reopen.
+    let mut decoder = None;
+    let mut batch = Vec::with_capacity(1024);
     let mut start = Instant::now();
     loop {
         match requests.try_recv() {
@@ -189,8 +219,14 @@ fn scan(
         }
         let ready = last.is_some_and(|s| goal.reached(count, s));
         if !batch.is_empty()
-            && (batch.len() == 256 || ready || start.elapsed() >= Duration::from_millis(50))
+            && (batch.len() == 1024 || ready || start.elapsed() >= Duration::from_millis(50))
         {
+            if let Some(cache) = &mut cache {
+                cache.extend(&batch);
+                if ready {
+                    let _ = cache.save(&path);
+                }
+            }
             if updates
                 .send(Update::Times(std::mem::take(&mut batch)))
                 .is_err()
@@ -209,10 +245,46 @@ fn scan(
                     goal = t;
                     continue;
                 }
-                Err(_) => return Ok(()),
+                Err(_) => {
+                    if let Some(cache) = &mut cache {
+                        let _ = cache.finish(&path);
+                    }
+                    return Ok(());
+                }
             }
         }
-        let Some(us) = decoder.next_timestamp()? else {
+        if decoder.is_none() {
+            let mut d = TimestampDecoder::open(&path)?;
+            if let Some((us, repeat)) = last {
+                // Restore the tail after idle or reopening, including exactly
+                // the right occurrence in a group of repeated timestamps.
+                d.seek(us.saturating_sub(1))?;
+                let mut seen = 0;
+                loop {
+                    match requests.try_recv() {
+                        Ok(request) => goal = request,
+                        Err(TryRecvError::Disconnected) => return Ok(()),
+                        Err(TryRecvError::Empty) => {}
+                    }
+                    let t = d.next_timestamp()?.ok_or("missing index anchor")?;
+                    if t > us {
+                        return Err("could not recover frame index anchor".into());
+                    }
+                    if t == us {
+                        if seen == repeat {
+                            break;
+                        }
+                        seen += 1;
+                    }
+                }
+            }
+            decoder = Some(d);
+        }
+        let Some(us) = decoder.as_mut().unwrap().next_timestamp()? else {
+            if let Some(cache) = &mut cache {
+                cache.extend(&batch);
+                let _ = cache.finish(&path);
+            }
             if !batch.is_empty() {
                 let _ = updates.send(Update::Times(batch));
             }
@@ -239,7 +311,7 @@ mod tests {
             ..Default::default()
         };
         for t in [Target::Time(40_000, 1), Target::Time(60_000, 0)] {
-            assert!(index.request(Path::new("unused"), t).is_err());
+            assert!(index.request(Path::new("unused"), t, false).is_err());
             assert!(index.worker.is_none());
             assert!(index.target.is_none());
         }

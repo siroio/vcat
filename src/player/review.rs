@@ -221,9 +221,11 @@ impl Player {
             m.identify_current(n);
         } else {
             let path = self.playlist.as_ref().unwrap().current();
-            self.review
-                .map
-                .request(path, Target::Time(sample.us, sample.occurrence()))?;
+            self.review.map.request(
+                path,
+                Target::Time(sample.us, sample.occurrence()),
+                self.config.resume,
+            )?;
             self.last_error.clear();
         }
         Ok(())
@@ -249,9 +251,11 @@ impl Player {
             self.jump_to(us, k, Some(n))?;
             return Ok(String::new());
         }
-        self.review
-            .map
-            .request(self.playlist.as_ref().unwrap().current(), Target::Number(n))?;
+        self.review.map.request(
+            self.playlist.as_ref().unwrap().current(),
+            Target::Number(n),
+            self.config.resume,
+        )?;
         self.review.pending = Some(n);
         Ok("indexing".into())
     }
