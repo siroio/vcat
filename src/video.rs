@@ -63,6 +63,7 @@ pub struct Movie {
     pub size: (u32, u32),
     pub audio: Option<Audio>,
     pub retry_output: bool,
+    pub review_mode: bool,
     pub audio_tracks: Arc<[String]>,
     speed: f64,
     audio_offset: i64,
@@ -125,6 +126,7 @@ impl Movie {
             pending: None,
             size: (0, 0),
             clock: None,
+            review_mode: false,
             audio: None,
             retry_output: false,
             prefix: Vec::new(),
@@ -689,7 +691,14 @@ impl Movie {
             self.append(frame, display)?;
         }
         if let Some(s) = self.current() {
-            self.history.trim(s.image.bytes().saturating_mul(2));
+            // During review keep a short runway for reversing over long GOPs.
+            // History::append already applied the byte and GPU-pressure limits.
+            let keep = if self.review_mode {
+                reverse::LOOKAHEAD
+            } else {
+                2
+            };
+            self.history.trim(s.image.bytes().saturating_mul(keep));
         }
         self.show(display)?;
         Ok(Some(Duration::ZERO))

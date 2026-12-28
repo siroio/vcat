@@ -365,6 +365,9 @@ impl Player {
         match action {
             Panel(mode) => {
                 self.dock = mode;
+                if let Some(movie) = &mut self.movie {
+                    movie.review_mode = mode == Dock::Review;
+                }
                 self.resolve_visible_frame()?;
                 if mode == Dock::Review && self.movie.is_some() {
                     self.review_details()?;

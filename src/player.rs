@@ -703,6 +703,7 @@ impl Player {
         let movie = self
             .movie
             .insert(Movie::from_first(decoder, first, &self.config, display)?);
+        movie.review_mode = self.dock == Dock::Review;
         if !auto
             && self.config.resume
             && let Some(pos) = self.positions.lookup(path)

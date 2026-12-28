@@ -5,7 +5,10 @@ use super::{Frame, Movie, Presenter, Stamp};
 use crate::history::available_history;
 use std::collections::VecDeque;
 
-const LOOKAHEAD: usize = 12;
+// A larger user-selected history can cover the first GOP scan on slower GPUs.
+// Avoid borrowing additional decoder slices when that window is already large.
+pub(super) const LOOKAHEAD: usize = 24;
+const BORROW_WINDOW: usize = 12;
 
 struct Deferred {
     frame: Frame,
@@ -31,7 +34,7 @@ fn defer(lead: &mut VecDeque<Deferred>, item: Deferred, slots: usize) {
 // the renderer's full window first, then allow at most half that many
 // slices, and at most 64 MiB of estimated additional residency.
 fn hold_limit(capacity: usize, bytes: usize, slots: usize, available: usize) -> usize {
-    if !(2..=LOOKAHEAD).contains(&capacity) || bytes == 0 {
+    if !(2..=BORROW_WINDOW).contains(&capacity) || bytes == 0 {
         return 0;
     }
     const MIB: usize = 1024 * 1024;
@@ -199,7 +202,7 @@ impl Movie {
     pub(super) fn rewind_slots(&self, display: &Presenter) -> usize {
         let slots = self.decoder.rewind_slots();
         let capacity = self.history.capacity();
-        if slots == 0 || !(2..=LOOKAHEAD).contains(&capacity) {
+        if slots == 0 || !(2..=BORROW_WINDOW).contains(&capacity) {
             return 0;
         }
         let bytes = self.history.first().unwrap().image.bytes();
@@ -252,9 +255,9 @@ impl Movie {
                     && (self.history.can_stage()
                         || scan.last.is_none_or(|s| s.us < scan.keep_from)));
         }
-        // Two consecutive presses distinguish a run from a single inspection.
-        // Don't seek while there is still ample history (e.g. small SD clips).
-        self.reverse.steps >= 2
+        // A single tap in normal playback should not start a long GOP scan.
+        // In review mode prepare as soon as the first step frees space.
+        self.reverse.steps >= if self.review_mode { 1 } else { 2 }
             && !self.reverse.ready
             && (self.reverse.lead.is_empty() || self.history.can_stage())
             && self.history.before() <= LOOKAHEAD

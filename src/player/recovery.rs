@@ -126,6 +126,7 @@ impl Player {
             output.clear_reference()?;
         }
         movie.ended = old.ended;
+        movie.review_mode = old.review_mode;
         movie.retry_output = old.retry_output;
         if let Some((top, w, h)) = self.video_rect {
             output.resize(0, top, w, h)?;

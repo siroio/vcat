@@ -601,6 +601,33 @@ fn small_history_keeps_exact_neighbors_across_idle_scans_and_direction_changes()
 }
 
 #[test]
+fn only_review_playback_retains_a_larger_window_and_never_exceeds_the_budget() -> Result<(), String>
+{
+    let clip = Clip::generate("review-history", &["-c:v", "ffv1", "-g", "40"]);
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let mut movie = Movie::open(&clip.0, &Config::default(), display)?;
+    let bytes = movie.current().unwrap().image.bytes();
+    movie.clock = Some((Instant::now(), 4_000_000));
+    for (review, capacity, keep) in [
+        (false, 32, 2),
+        (true, 32, 24),
+        (true, 5, 5),
+        (false, 5, 2),
+        (true, 0, 0),
+    ] {
+        movie.review_mode = review;
+        movie.set_history_budget(capacity * bytes);
+        for _ in 0..keep.max(1) {
+            assert_eq!(movie.tick(display, None)?, Some(Duration::ZERO));
+            assert!(movie.history.extra_bytes() <= capacity * bytes);
+        }
+        assert_eq!(movie.history.before(), keep);
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires VCAT_REVERSE_PROBE pointing to a 30 fps clip with at least 171 frames"]
 fn measure_rewind() -> Result<(), String> {
     let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
@@ -620,7 +647,10 @@ fn measure_rewind() -> Result<(), String> {
         1.0 / f64::from(rate)
     });
     let mut config = Config::default();
-    config.frame_limit_mib = 128;
+    config.frame_limit_mib = env::var("VCAT_REVERSE_MIB")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(128);
     let movie = &mut Movie::open(&path, &config, display)?;
     let open_local = display.memory_budget().map(|m| m.usage_bytes);
     let from = env::var("VCAT_REVERSE_FROM").unwrap_or_else(|_| "step".into());
@@ -631,7 +661,8 @@ fn measure_rewind() -> Result<(), String> {
             movie.seek(5_666_667, display)?;
             assert_eq!(movie.reverse.retained(), 0);
         }
-        "play" => {
+        "play" | "review" => {
+            movie.review_mode = from == "review";
             movie.play();
             while movie.current().unwrap().number != Some(171) {
                 display.pump()?;
@@ -642,9 +673,14 @@ fn measure_rewind() -> Result<(), String> {
             }
             movie.pause();
             assert_eq!(movie.reverse.retained(), 0);
-            assert!(movie.history.before() <= 2);
+            let limit = if movie.review_mode {
+                reverse::LOOKAHEAD
+            } else {
+                2
+            };
+            assert_eq!(movie.history.before(), movie.history.capacity().min(limit));
         }
-        _ => return Err("VCAT_REVERSE_FROM must be step, seek, or play".into()),
+        _ => return Err("VCAT_REVERSE_FROM must be step, seek, play, or review".into()),
     }
     let forward = start.elapsed();
     at(movie, 171, 5_666_667, 0);
@@ -750,7 +786,7 @@ fn measure_rewind() -> Result<(), String> {
         submitted.last().unwrap()
     );
     eprintln!("DXGI local bytes open={open_local:?} forward={forward_local:?} peak={peak_local:?}");
-    assert!(peak <= 128 * 1024 * 1024);
+    assert!(peak <= config.frame_limit_mib * 1024 * 1024);
     assert!(retained <= movie.decoder.rewind_slots());
     assert_eq!(hits.len(), movie.cache_hits - initial_hits);
     let first = latency[0];
@@ -764,7 +800,13 @@ fn measure_rewind() -> Result<(), String> {
     );
     hits.sort_by(f64::total_cmp);
     misses.sort_by(f64::total_cmp);
-    let pct = |p| hits[(hits.len() - 1) * p / 100];
+    let pct = |p| {
+        if hits.is_empty() {
+            f64::NAN
+        } else {
+            hits[(hits.len() - 1) * p / 100]
+        }
+    };
     eprintln!(
         "{:?} hw={} retained={retained} slots={} rate={rate} forward={forward:.1?} reversed={total:.2?} peak={peak} hits={} p50={:.2}ms p95={:.2}ms max={:.2}ms idle-max={worst_idle:.2?} prerolls={} used={} misses={misses:.1?}",
         movie.size,
