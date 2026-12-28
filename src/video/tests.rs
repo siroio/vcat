@@ -2,9 +2,31 @@ use super::*;
 use crate::frame_index::{FrameIndex, Target};
 use std::{env, fs, os::windows::process::CommandExt, path::PathBuf, process::Command, thread};
 use windows::{
-    Win32::{Foundation::HWND, UI::WindowsAndMessaging::*},
-    core::w,
+    Win32::{
+        Foundation::HWND,
+        Graphics::{
+            Direct3D11::ID3D11Device,
+            Dxgi::{IDXGIAdapter1, IDXGIDevice},
+        },
+        UI::WindowsAndMessaging::*,
+    },
+    core::{Interface, w},
 };
+
+fn adapter_description(display: &Presenter) -> windows::core::Result<String> {
+    // SAFETY: The presenter's device is borrowed only while the presenter lives.
+    let ptr = display.device();
+    let device = unsafe { ID3D11Device::from_raw_borrowed(&ptr) }.unwrap();
+    let dxgi = device.cast::<IDXGIDevice>()?;
+    let adapter = unsafe { dxgi.GetAdapter()? }.cast::<IDXGIAdapter1>()?;
+    let desc = unsafe { adapter.GetDesc1()? };
+    let name = String::from_utf16_lossy(&desc.Description);
+    Ok(format!(
+        "{} flags={:#x}",
+        name.trim_end_matches('\0'),
+        desc.Flags
+    ))
+}
 
 struct Hidden(HWND);
 
@@ -171,6 +193,42 @@ fn index_matches_decoded_order_and_resumes_in_a_duplicate_group() -> Result<(), 
 }
 
 #[test]
+#[ignore = "requires VCAT_INDEX_FIXTURES pointing to a directory of short video clips"]
+fn measure_rewind_index_compatibility() -> Result<(), String> {
+    let folder = env::var_os("VCAT_INDEX_FIXTURES").unwrap();
+    let mut clips = 0;
+    let mut frames = 0;
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.is_file() {
+            continue;
+        }
+        let mut normal = Decoder::open_worker(&path)?;
+        let mut index = FrameIndex::default();
+        index.request(&path, Target::Number(u64::MAX), false)?;
+        wait_index(&mut index)?;
+        let mut stamp = None;
+        let mut count = 0;
+        while let Some(frame) = normal.next_frame()? {
+            count += 1;
+            stamp = Some(Stamp::next(stamp, frame.pts_us));
+            assert_eq!(
+                index.time(count),
+                stamp.map(|s| (s.us, s.repeat)),
+                "{path:?} frame {count}"
+            );
+        }
+        assert!(count > 0);
+        assert_eq!(index.len(), count, "{path:?}");
+        clips += 1;
+        frames += count;
+    }
+    assert!(clips > 0);
+    eprintln!("Matched {frames} timestamps from {clips} files");
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires VCAT_REVERSE_PROBE, a 30 fps clip, and VCAT_INDEX_TARGET, a one-based frame"]
 fn measure_rewind_frame_seek() -> Result<(), String> {
     let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
@@ -231,9 +289,93 @@ fn idle(movie: &mut Movie, display: &mut Presenter) {
         let before = movie.current().unwrap().stamp();
         movie.preroll(display);
         assert_eq!(movie.current().unwrap().stamp(), before);
+        assert!(movie.reverse.retained() <= movie.decoder.rewind_slots());
         turns += 1;
         assert!(turns < 1000, "idle work did not stop");
     }
+}
+
+#[test]
+fn reverse_after_time_seek_matches_forward_pixels_across_duplicate_keyframes() -> Result<(), String>
+{
+    let clip = Clip::generate(
+        "vfr-array",
+        &[
+            "-vf",
+            "setpts=floor(N/2)*2+floor(N/6)",
+            "-fps_mode",
+            "passthrough",
+            "-c:v",
+            "libopenh264",
+            "-g",
+            "31",
+            "-b:v",
+            "1M",
+        ],
+    );
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let png = clip.0.with_extension("png");
+    let capture = |display: &Presenter| -> Result<Vec<u8>, String> {
+        display.save_png(&png)?;
+        let bytes = fs::read(&png).unwrap();
+        fs::remove_file(&png).unwrap();
+        Ok(bytes)
+    };
+    let mut reference = Vec::new();
+    {
+        let mut movie = Movie::open(&clip.0, &Config::default(), display)?;
+        for i in 0..92 {
+            if i != 0 {
+                movie.step(1, display)?;
+            }
+            reference.push((movie.current().unwrap().stamp(), capture(display)?));
+        }
+    }
+    assert_eq!(reference[30].0.us, reference[31].0.us);
+    assert!(reference[30].1 != reference[31].1);
+    let mut movie = Movie::open(&clip.0, &Config::default(), display)?;
+    let bytes = movie.current().unwrap().image.bytes();
+    let mut slots = 6;
+    movie.set_history_budget(slots * bytes);
+    let target = reference.last().unwrap().0;
+    movie.seek_occurrence(target.us, target.repeat, None, display)?;
+    assert!(movie.current().unwrap().number.is_none());
+    assert_eq!(movie.reverse.retained(), 0);
+    for i in (0..reference.len()).rev() {
+        if i == 77 {
+            movie.identify_current(i as u64 + 1);
+        }
+        if i == 64 {
+            movie.step(3, display)?;
+            movie.step(-3, display)?;
+        }
+        if matches!(i, 58 | 49 | 25 | 19) {
+            slots = match i {
+                58 => 2,
+                25 => 0,
+                _ => 6,
+            };
+            movie.set_history_budget(slots * bytes);
+        }
+        let current = movie.current().unwrap();
+        assert_eq!(current.stamp(), reference[i].0, "wrong stamp at {i}");
+        assert!(capture(display)? == reference[i].1, "wrong pixels at {i}");
+        if i <= 77 {
+            assert_eq!(current.number, Some(i as u64 + 1));
+        }
+        assert!(movie.history.extra_bytes() <= slots * bytes);
+        assert!(movie.reverse.retained() <= slots.min(movie.decoder.rewind_slots()));
+        if !(35..44).contains(&i) {
+            idle(&mut movie, display);
+        }
+        if i > 0 {
+            movie.step(-1, display)?;
+        }
+    }
+    movie.step(45, display)?;
+    assert!(capture(display)? == reference[45].1);
+    Ok(())
 }
 
 #[test]
@@ -464,6 +606,10 @@ fn measure_rewind() -> Result<(), String> {
     let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
     let parent = Hidden::new()?;
     let display = &mut parent.presenter()?;
+    eprintln!(
+        "DXGI adapter {}",
+        adapter_description(display).map_err(|e| e.to_string())?
+    );
     let rate = env::var("VCAT_REVERSE_FPS")
         .unwrap_or_default()
         .parse::<u32>()
@@ -476,11 +622,37 @@ fn measure_rewind() -> Result<(), String> {
     let mut config = Config::default();
     config.frame_limit_mib = 128;
     let movie = &mut Movie::open(&path, &config, display)?;
+    let open_local = display.memory_budget().map(|m| m.usage_bytes);
+    let from = env::var("VCAT_REVERSE_FROM").unwrap_or_else(|_| "step".into());
     let start = Instant::now();
-    movie.step(170, display)?;
+    match from.as_str() {
+        "step" => movie.step(170, display)?,
+        "seek" => {
+            movie.seek(5_666_667, display)?;
+            assert_eq!(movie.reverse.retained(), 0);
+        }
+        "play" => {
+            movie.play();
+            while movie.current().unwrap().number != Some(171) {
+                let wait = movie
+                    .tick(display, None)?
+                    .ok_or("video ended before frame 171")?;
+                thread::sleep(wait.min(Duration::from_millis(20)));
+            }
+            movie.pause();
+            assert_eq!(movie.reverse.retained(), 0);
+            assert!(movie.history.before() <= 2);
+        }
+        _ => return Err("VCAT_REVERSE_FROM must be step, seek, or play".into()),
+    }
     let forward = start.elapsed();
     at(movie, 171, 5_666_667, 0);
     let mut peak = movie.history.extra_bytes();
+    let mut retained = movie.reverse.retained();
+    let initial_hits = movie.cache_hits;
+    let initial_history = movie.history.extra_bytes();
+    let forward_local = display.memory_budget().map(|m| m.usage_bytes);
+    let mut peak_local = forward_local;
     let mut hits = Vec::new();
     let mut misses = Vec::new();
     let mut latency = Vec::new();
@@ -496,6 +668,7 @@ fn measure_rewind() -> Result<(), String> {
                 movie.preroll(display);
                 worst_idle = worst_idle.max(before.elapsed());
                 peak = peak.max(movie.history.extra_bytes());
+                retained = retained.max(movie.reverse.retained());
             }
             thread::sleep(due.saturating_duration_since(Instant::now()));
         }
@@ -527,14 +700,19 @@ fn measure_rewind() -> Result<(), String> {
             0,
         );
         peak = peak.max(movie.history.extra_bytes());
+        retained = retained.max(movie.reverse.retained());
+        peak_local = peak_local.max(display.memory_budget().map(|m| m.usage_bytes));
     }
     let total = start.elapsed();
+    eprintln!("DXGI local bytes open={open_local:?} forward={forward_local:?} peak={peak_local:?}");
     assert!(peak <= 128 * 1024 * 1024);
-    assert_eq!(hits.len(), movie.cache_hits);
+    assert!(retained <= movie.decoder.rewind_slots());
+    assert_eq!(hits.len(), movie.cache_hits - initial_hits);
+    let first = latency[0];
     latency.sort_by(f64::total_cmp);
     let pct_all = |p| latency[(latency.len() - 1) * p / 100];
     eprintln!(
-        "all steps p50={:.2}ms p95={:.2}ms max={:.2}ms longest call={worst_command:.2?}",
+        "all steps from={from} initial={initial_history} first={first:.2}ms p50={:.2}ms p95={:.2}ms max={:.2}ms longest call={worst_command:.2?}",
         pct_all(50),
         pct_all(95),
         pct_all(100)
@@ -543,9 +721,10 @@ fn measure_rewind() -> Result<(), String> {
     misses.sort_by(f64::total_cmp);
     let pct = |p| hits[(hits.len() - 1) * p / 100];
     eprintln!(
-        "{:?} hw={} rate={rate} forward={forward:.1?} reversed={total:.2?} peak={peak} hits={} p50={:.2}ms p95={:.2}ms max={:.2}ms idle-max={worst_idle:.2?} prerolls={} used={} misses={misses:.1?}",
+        "{:?} hw={} retained={retained} slots={} rate={rate} forward={forward:.1?} reversed={total:.2?} peak={peak} hits={} p50={:.2}ms p95={:.2}ms max={:.2}ms idle-max={worst_idle:.2?} prerolls={} used={} misses={misses:.1?}",
         movie.size,
         movie.decoder.hardware(),
+        movie.decoder.rewind_slots(),
         hits.len(),
         pct(50),
         pct(95),

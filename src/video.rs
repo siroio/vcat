@@ -274,6 +274,10 @@ impl Movie {
         let sample = Self::upload(frame, number, repeat, display)?;
         let bytes = sample.image.bytes();
         self.history.append(sample, bytes);
+        self.reverse.validate_lead(
+            self.history.first().unwrap().stamp(),
+            self.decoder.rewind_slots(),
+        );
         Ok(())
     }
 
@@ -410,6 +414,13 @@ impl Movie {
         self.refills += 1;
         self.reverse = Reverse::default();
         let capacity = self.history.capacity();
+        // A resume or ordinary time seek must not activate the larger
+        // reverse window. Numbered jumps and actual backsteps can use it.
+        let slots = if before || number.is_some() {
+            self.rewind_slots(display)
+        } else {
+            0
+        };
         let keep_from = self.keep_from(target, number, capacity + usize::from(before));
         // An index can point to a later keyframe with the same PTS. Start
         // before that group to count occurrences from its first picture.
@@ -430,7 +441,7 @@ impl Movie {
             self.decoder.seek(start)?;
             self.history.clear();
             let mut previous = None;
-            let mut distant = None;
+            let mut distant: Option<(Frame, Option<u64>, usize)> = None;
             let mut partial = None;
             while let Some(frame) = self.decoder.next_frame()? {
                 let stamp = Stamp::next(previous, frame.pts_us);
@@ -449,6 +460,13 @@ impl Movie {
                     self.pending = Some(frame);
                     break;
                 }
+                if let Some(prior) = distant.take()
+                    && partial != Some(prior.0.pts_us)
+                    && slots > 0
+                {
+                    self.reverse
+                        .defer(prior, stamp, slots.min(self.decoder.rewind_slots()));
+                }
                 let n = self.number(stamp.us);
                 if stamp < target
                     && (capacity == 0 || stamp.us < keep_from || partial == Some(stamp.us))
@@ -457,7 +475,6 @@ impl Movie {
                     distant = Some((frame, n, stamp.repeat));
                     continue;
                 }
-                distant = None;
                 self.cache(frame, n, stamp.repeat, display)?;
                 if stamp >= target {
                     break;
@@ -571,6 +588,11 @@ impl Movie {
             count -= 1;
         }
         let capacity = self.history.capacity();
+        let slots = if count > capacity.saturating_add(1) {
+            self.rewind_slots(display)
+        } else {
+            0
+        };
         let mut previous = self.current().map(Sample::stamp);
         let mut skipped = None;
         while count > 0 {
@@ -584,10 +606,16 @@ impl Movie {
             // Decode dependencies, but don't upload pictures that would be
             // evicted by the same command. Retain the last one in case of EOF.
             if count > capacity {
-                skipped = Some((frame, number, stamp.repeat));
+                if let Some(prior) = skipped.replace((frame, number, stamp.repeat))
+                    && count <= capacity.saturating_add(slots)
+                {
+                    self.reverse
+                        .defer(prior, stamp, slots.min(self.decoder.rewind_slots()));
+                }
             } else {
                 if let Some(prior) = skipped.take() {
-                    self.reverse.defer(prior, capacity);
+                    self.reverse
+                        .defer(prior, stamp, slots.min(self.decoder.rewind_slots()));
                     self.history.clear();
                 }
                 self.cache(frame, number, stamp.repeat, display)?;
