@@ -244,6 +244,7 @@ impl Player {
         self.cancel_jump();
         let movie = self.movie.as_mut().ok_or("open a video first")?;
         let playing = movie.playing();
+        self.recovery.cancel_resume();
         movie.pause();
         if playing {
             self.notify("pause");

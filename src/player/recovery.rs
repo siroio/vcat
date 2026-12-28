@@ -16,7 +16,14 @@ pub(super) struct Recovery {
 }
 
 impl Recovery {
+    pub(super) fn cancel_resume(&mut self) {
+        self.resume = false;
+    }
+
     fn begin_reset(&mut self, playing: bool) -> bool {
+        // The caller must pause even during the cooldown after a previous
+        // success. Carry that intent across the pause until a user intervenes.
+        self.resume |= playing;
         if let Some(last) = self.last_reset {
             if last.elapsed() < Duration::from_secs(1) {
                 return false;
@@ -30,7 +37,6 @@ impl Recovery {
         }
         self.attempts += 1;
         self.last_reset = Some(Instant::now());
-        self.resume |= playing;
         true
     }
 }
@@ -187,4 +193,22 @@ impl Player {
             Some(Instant::now() + Duration::from_millis(500 << self.recovery.failures));
         self.update();
     }
+}
+
+#[test]
+fn a_second_device_loss_during_cooldown_remembers_playback_and_respects_pause() {
+    let mut state = Recovery::default();
+    assert!(state.begin_reset(true));
+    state.cancel_resume();
+    assert!(!state.begin_reset(true));
+    assert!(state.resume);
+    state.last_reset = Some(Instant::now() - Duration::from_secs(2));
+    assert!(state.begin_reset(false));
+    assert!(state.resume);
+    state.cancel_resume();
+    state.last_reset = Some(Instant::now() - Duration::from_secs(2));
+    assert!(state.begin_reset(false));
+    assert!(!state.resume);
+    state.last_reset = Some(Instant::now() - Duration::from_secs(2));
+    assert!(!state.begin_reset(false));
 }

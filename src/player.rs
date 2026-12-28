@@ -639,6 +639,16 @@ impl Player {
     }
 
     fn load_candidate(&mut self, auto: bool, skip_failed: bool) -> Result<(), String> {
+        let result = self.try_open(auto, skip_failed);
+        if result.is_err() && self.movie.is_none() {
+            // Do not leave the previous movie's last pixels on screen when
+            // the next source (or an entire folder) failed to open.
+            self.display = None;
+            self.gpu = None;
+        }
+        result
+    }
+    fn try_open(&mut self, auto: bool, skip_failed: bool) -> Result<(), String> {
         self.recovery = Recovery::default();
         self.skipped = 0;
         if self.display.as_ref().is_some_and(Presenter::device_lost) {
@@ -1030,8 +1040,14 @@ impl Player {
                 let display = self.display.as_mut().ok_or("no display")?;
                 let was_playing = movie.playing();
                 match other {
-                    Pause => movie.pause(),
-                    Toggle if was_playing => movie.pause(),
+                    Pause => {
+                        self.recovery.cancel_resume();
+                        movie.pause();
+                    }
+                    Toggle if was_playing => {
+                        self.recovery.cancel_resume();
+                        movie.pause();
+                    }
                     Play | Toggle => {
                         if let Some((a, b)) = self.review.info.span.range()
                             && movie.current().is_none_or(|s| s.us < a || s.us >= b)
@@ -1043,6 +1059,7 @@ impl Player {
                         movie.play();
                     }
                     Step(n) if n.unsigned_abs() <= 1000 => {
+                        self.recovery.cancel_resume();
                         // Large backwards jumps can reuse an index even when the
                         // regular playback prefix ended before the last seek.
                         let count = n.unsigned_abs() as usize;

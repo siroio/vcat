@@ -550,6 +550,8 @@ fn exercise_recovery(p: &Session, dir: &Path, first: &Path) {
     assert!(p.send(&format!("open {}", invalid.display())).is_err());
     assert_eq!(p.run("get skipped"), "3");
     assert_eq!(p.run("get index"), "3");
+    assert!(p.handle.snapshot().gpu.is_none());
+    assert_eq!(p.run("get cache-bytes"), "0");
     p.run(&format!("open {}", c.display()));
     p.run("seek 7.96");
     p.run("play");
