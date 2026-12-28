@@ -552,7 +552,8 @@ impl Movie {
             if count > capacity {
                 skipped = Some((frame, number, stamp.repeat));
             } else {
-                if skipped.take().is_some() {
+                if let Some(prior) = skipped.take() {
+                    self.reverse.defer(prior, capacity);
                     self.history.clear();
                 }
                 self.cache(frame, number, stamp.repeat, display)?;
