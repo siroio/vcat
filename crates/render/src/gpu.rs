@@ -277,7 +277,7 @@ impl Gpu {
         })
     }
 
-    pub fn swap_chain(&self, hwnd: HWND) -> Result<IDXGISwapChain1> {
+    pub fn swap_chain(&self, hwnd: HWND) -> Result<(IDXGISwapChain1, Option<IDXGIAdapter3>)> {
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: 1,
             Height: 1,
@@ -293,10 +293,12 @@ impl Gpu {
         unsafe {
             let dxgi = self.device.cast::<IDXGIDevice1>()?;
             dxgi.SetMaximumFrameLatency(1)?;
-            let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+            let adapter = dxgi.GetAdapter()?;
+            let factory: IDXGIFactory2 = adapter.GetParent()?;
             let swap = factory.CreateSwapChainForHwnd(&self.device, hwnd, &desc, None, None)?;
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
-            Ok(swap)
+            // Budget queries are optional; older drivers can still present.
+            Ok((swap, adapter.cast().ok()))
         }
     }
 
