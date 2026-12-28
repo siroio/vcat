@@ -1,6 +1,8 @@
 //! Direct FFmpeg decoding. Each decoder owns a local file handle and is driven
 //! on its caller's thread. Audio and video share the video stream's time origin.
 
+pub mod subtitles;
+
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     path::Path,
