@@ -26,6 +26,7 @@ pub struct Snapshot {
     pub count: usize,
     pub hardware: bool,
     pub audio: bool,
+    pub peaks: [f32; 2],
     pub settings: Option<Arc<Config>>,
     pub saved: bool,
     pub panel_request: (u64, Option<usize>),
@@ -169,7 +170,7 @@ impl Snapshot {
 type Answer = Result<String, String>;
 enum Action {
     Command(Command, Option<Sender<Answer>>),
-    Resize(u32, u32),
+    Resize(i32, u32, u32),
 }
 
 pub struct Handle {
@@ -260,8 +261,8 @@ impl Handle {
         self.last_step = Some(rx);
         let _ = self.tx.send(Action::Command(Command::Step(n), Some(reply)));
     }
-    pub fn resize(&self, w: u32, h: u32) {
-        let _ = self.tx.send(Action::Resize(w, h));
+    pub fn resize(&self, top: i32, w: u32, h: u32) {
+        let _ = self.tx.send(Action::Resize(top, w, h));
     }
     pub fn snapshot(&self) -> Snapshot {
         self.view.lock().unwrap().clone()
@@ -322,6 +323,9 @@ impl Player {
             snapshot.hardware = movie.decoder.hardware();
             snapshot.size = movie.size;
             snapshot.audio = movie.audio.is_some();
+            if let Some(output) = &movie.audio {
+                snapshot.peaks = output.peaks();
+            }
             snapshot.audio_track = movie.audio.as_ref().map_or(0, |a| a.track());
             snapshot.audio_labels = movie.audio_tracks.clone();
             snapshot.cache = movie.history.extra_bytes();
@@ -705,6 +709,9 @@ impl Player {
                         }));
                         if wait.is_zero() {
                             self.update();
+                        } else if let Some(output) = &movie.audio {
+                            // Audio still advances between frames of slow or VFR video.
+                            self.view.lock().unwrap().peaks = output.peaks();
                         }
                     }
                     Ok(None) => {
@@ -721,8 +728,8 @@ impl Player {
                 }
             }
             match rx.recv_timeout(delay) {
-                Ok(Action::Resize(w, h)) => {
-                    if let Err(e) = self.display.resize(0, 0, w, h) {
+                Ok(Action::Resize(top, w, h)) => {
+                    if let Err(e) = self.display.resize(0, top, w, h) {
                         self.last_error = e;
                         self.update();
                     }

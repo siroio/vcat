@@ -132,7 +132,7 @@ impl Drop for Session {
 fn audio_controls_and_resume_survive_restart() {
     let mut app = Session::new();
     app.launch();
-    for page in ["playback", "video", "audio", "subtitle", "off"] {
+    for page in ["playback", "video", "audio", "subtitle", "keys", "off"] {
         app.ctl(&["settings", page]);
         sleep(Duration::from_millis(100));
         app.expect("state", "paused");

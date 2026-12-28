@@ -118,6 +118,11 @@ impl Config {
     pub fn binding(&self, key: &str) -> Option<Command> {
         self.bindings.get(&key_name(key)).cloned()
     }
+
+    /// Active bindings after applying user overrides and removals.
+    pub fn bindings(&self) -> impl Iterator<Item = (&str, &Command)> {
+        self.bindings.iter().map(|(key, cmd)| (key.as_str(), cmd))
+    }
 }
 
 impl FromStr for Config {

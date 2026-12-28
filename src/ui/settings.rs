@@ -1,46 +1,245 @@
-use super::*;
-use gpui::{AnyElement, Div};
-use vcat_controls::{Repeat, Track};
+//! The inspector is a separate GPUI window. It issues the same player commands
+//! as the transport and CLI; opening it never resizes the D3D video surface.
+use super::{Source, View, icons::Icon, pick, theme::*, title_options};
+use gpui::{
+    AnyElement, Bounds, Context, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, Role,
+    ScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, bounds, canvas, div,
+    fill, point, prelude::*, px, rgb, size,
+};
+use vcat_controls::{Command, Config, Repeat, Track};
 
-fn row() -> Div {
-    div()
-        .flex()
-        .w_full()
-        .flex_none()
-        .min_h(px(44.))
-        .gap(px(6.))
-        .items_center()
-        .border_b_1()
-        .border_color(rgb(0x282f3a))
+pub(super) const KEYS: usize = 4;
+const PAGES: [(&str, Icon); 5] = [
+    ("再生", Icon::Play),
+    ("映像", Icon::Video),
+    ("音声", Icon::Audio),
+    ("字幕", Icon::Subtitle),
+    ("キー操作", Icon::Keys),
+];
+
+pub(super) struct Settings {
+    owner: Entity<View>,
+    focus: FocusHandle,
+    scroll: [ScrollHandle; PAGES.len()],
 }
 
-fn label(text: &'static str) -> Div {
-    div().flex_1().min_w_0().child(text)
+impl View {
+    pub(super) fn show_settings(&mut self, page: Option<usize>, cx: &mut Context<Self>) {
+        self.page = page;
+        cx.notify();
+        if let Some(handle) = self.preferences.take()
+            && handle
+                .update(cx, |_, window, cx| {
+                    if page.is_some() {
+                        window.activate_window();
+                        cx.notify();
+                    } else {
+                        window.remove_window();
+                    }
+                })
+                .is_ok()
+        {
+            if page.is_some() {
+                self.preferences = Some(handle);
+            }
+            return;
+        }
+        if page.is_none() || self.opening {
+            return;
+        }
+        self.opening = true;
+        let owner = cx.entity();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                self.display,
+                size(px(766.), px(600.)),
+                cx,
+            ))),
+            window_min_size: Some(size(px(605.), px(360.))),
+            display_id: self.display,
+            titlebar: title_options("設定  ·  vcat"),
+            ..Default::default()
+        };
+        let opening = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| {
+                let focus = cx.focus_handle();
+                focus.focus(window, cx);
+                cx.observe(&owner, |_, _, cx| cx.notify()).detach();
+                Settings {
+                    owner,
+                    focus,
+                    scroll: Default::default(),
+                }
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let ready = opening.await;
+            let _ = this.update(cx, |v, cx| {
+                v.opening = false;
+                match ready {
+                    Ok(handle) if v.page.is_some() => v.preferences = Some(handle),
+                    Ok(handle) => {
+                        let _ = handle.update(cx, |_, w, _| w.remove_window());
+                    }
+                    Err(err) => {
+                        v.page = None;
+                        eprintln!("Settings: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
-fn choice(
-    title: &'static str,
-    value: impl Into<String>,
-    cmd: Command,
-    active: bool,
-    cx: &mut Context<View>,
-) -> AnyElement {
+impl Settings {
+    fn command(&self, cmd: Command, cx: &Context<Self>) {
+        self.owner.read(cx).player.command(cmd);
+    }
+
+    fn select(&self, page: usize, cx: &mut Context<Self>) {
+        self.owner.update(cx, |v, cx| {
+            v.page = Some(page);
+            cx.notify();
+        });
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.is_held {
+            return;
+        }
+        let page = self.owner.read(cx).page.unwrap_or(0);
+        let count = PAGES.len();
+        match event.keystroke.key.as_str() {
+            "f2" | "esc" | "escape" => window.remove_window(),
+            "f1" => self.select(KEYS, cx),
+            "," | "comma" if event.keystroke.modifiers.control => window.remove_window(),
+            "s" if event.keystroke.modifiers.control => self.command(Command::SaveSettings, cx),
+            "tab" if event.keystroke.modifiers.shift => self.select((page + count - 1) % count, cx),
+            "tab" | "down" => self.select((page + 1) % count, cx),
+            "up" => self.select((page + count - 1) % count, cx),
+            key @ ("pageup" | "pagedown" | "home" | "end") => {
+                let scroll = &self.scroll[page];
+                let bottom = -scroll.max_offset().y;
+                let step = (scroll.bounds().size.height - px(40.)).max(px(40.));
+                let y = match key {
+                    "home" => px(0.),
+                    "end" => bottom,
+                    "pageup" => scroll.offset().y + step,
+                    _ => scroll.offset().y - step,
+                };
+                scroll.set_offset(point(px(0.), y.clamp(bottom, px(0.))));
+                cx.notify();
+            }
+            "space" if self.owner.read(cx).state.size.0 > 0 => self.command(Command::Toggle, cx),
+            _ => {}
+        }
+    }
+
+    fn navigation(&self, page: usize, compact: bool, cx: &mut Context<Self>) -> Div {
+        let mut sidebar = div()
+            .h_full()
+            .flex_none()
+            .w(px(if compact { 136. } else { 168. }))
+            .flex()
+            .flex_col()
+            .py(px(18.))
+            .px(px(10.))
+            .gap(px(4.))
+            .bg(rgb(BG))
+            .border_r_1()
+            .border_color(rgb(OUTLINE));
+        for (i, (title, icon)) in PAGES.into_iter().enumerate() {
+            let on = page == i;
+            if i == KEYS {
+                sidebar = sidebar.child(div().mx(px(10.)).my(px(8.)).h(px(1.)).bg(rgb(RULE)));
+            }
+            sidebar = sidebar.child(
+                button_base(("page", i), title)
+                    .h(px(41.))
+                    .justify_start()
+                    .gap(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(15.))
+                    .text_color(rgb(if on { ACCENT } else { SUBTLE }))
+                    .when(on, |s| s.bg(rgb(SELECTED)))
+                    .hover(move |s| s.bg(rgb(if on { 0x53402c } else { HOVER })))
+                    .child(
+                        div()
+                            .w(px(3.))
+                            .h(px(23.))
+                            .rounded(px(2.))
+                            .when(on, |s| s.bg(rgb(ACCENT))),
+                    )
+                    .child(icon.draw(19., if on { ACCENT } else { MUTED }))
+                    .child(title)
+                    .on_click(cx.listener(move |s, _, _, cx| s.select(i, cx))),
+            );
+        }
+        sidebar
+    }
+}
+
+fn setting(label: &'static str, control: impl IntoElement) -> AnyElement {
     row()
-        .child(label(title))
+        .w_full()
+        .min_h(px(50.))
+        .gap(px(6.))
+        .justify_between()
         .child(
             div()
-                .id(title)
-                .cursor_pointer()
-                .rounded(px(7.))
-                .px(px(12.))
-                .py(px(6.))
-                .text_color(rgb(if active { ACCENT } else { 0xcad3df }))
-                .bg(rgb(if active { 0x1b3936 } else { 0x252d3b }))
-                .hover(|s| s.bg(rgb(0x334450)))
-                .on_click(cx.listener(move |v, _, _, _| v.player.command(cmd.clone())))
-                .child(value.into()),
+                .min_w_0()
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(label),
         )
+        .child(control)
         .into_any_element()
+}
+
+fn rule() -> AnyElement {
+    div()
+        .w_full()
+        .h(px(1.))
+        .my(px(7.))
+        .flex_none()
+        .bg(rgb(RULE))
+        .into_any_element()
+}
+
+fn note(text: impl Into<String>) -> AnyElement {
+    div()
+        .w_full()
+        .flex_none()
+        .text_size(px(13.))
+        .line_height(px(20.))
+        .text_color(rgb(MUTED))
+        .child(text.into())
+        .into_any_element()
+}
+
+fn switch(title: &'static str, on: bool, command: Command, cx: &Context<Settings>) -> AnyElement {
+    setting(
+        title,
+        button_base(title, title)
+            .role(Role::Switch)
+            .w(px(44.))
+            .h(px(24.))
+            .p(px(3.))
+            .rounded(px(12.))
+            .bg(rgb(if on { ACCENT } else { 0x52565e }))
+            .when(on, |s| s.justify_end())
+            .when(!on, |s| s.justify_start())
+            .hover(move |s| s.bg(rgb(if on { 0xffc280 } else { 0x666b75 })))
+            .child(
+                div()
+                    .size(px(18.))
+                    .rounded_full()
+                    .bg(rgb(if on { 0x302316 } else { 0xe8ebef })),
+            )
+            .on_click(cx.listener(move |s, _, _, cx| s.command(command.clone(), cx))),
+    )
 }
 
 fn stepper(
@@ -48,382 +247,650 @@ fn stepper(
     value: String,
     down: Command,
     up: Command,
-    cx: &mut Context<View>,
+    cx: &Context<Settings>,
 ) -> AnyElement {
-    let mut container = row().child(label(title));
-    for (id, cmd, text) in [(0usize, down, "−"), (1, up, "+")] {
-        if id == 1 {
-            container = container.child(
-                div()
-                    .w(px(76.))
-                    .font_family("Consolas")
-                    .text_color(rgb(ACCENT))
+    let key = |id: usize, icon: Icon, command: Command| {
+        button_base((title, id), if id == 0 { "減らす" } else { "増やす" })
+            .size(px(32.))
+            .rounded(px(3.))
+            .bg(tint(0x40434a, 0x34373e))
+            .hover(|s| s.bg(rgb(0x51555d)))
+            .child(icon.draw(17., TEXT))
+            .on_click(cx.listener(move |s, _, _, cx| s.command(command.clone(), cx)))
+    };
+    let font = if value.len() > 12 { 11. } else { 14. };
+    setting(
+        title,
+        row()
+            .bg(rgb(INSET))
+            .border_1()
+            .border_color(rgb(OUTLINE))
+            .rounded(px(4.))
+            .p(px(1.))
+            .child(key(0, Icon::Minus, down))
+            .child(
+                number(font)
+                    .min_w(px(105.))
+                    .px(px(5.))
+                    .text_color(rgb(TEXT))
                     .text_center()
-                    .child(value.clone()),
-            );
-        }
-        container = container.child(
-            div()
-                .id((title, id))
-                .cursor_pointer()
-                .w(px(28.))
-                .h(px(28.))
-                .rounded(px(7.))
-                .bg(rgb(0x252d3b))
-                .hover(|s| s.bg(rgb(0x354357)))
-                .flex()
-                .justify_center()
-                .items_center()
-                .text_size(px(17.))
-                .child(text)
-                .on_click(cx.listener(move |v, _, _, _| v.player.command(cmd.clone()))),
+                    .child(value),
+            )
+            .child(key(1, Icon::Plus, up)),
+    )
+}
+
+fn segment(
+    id: &'static str,
+    values: impl IntoIterator<Item = (&'static str, bool, Command)>,
+    cx: &Context<Settings>,
+) -> Div {
+    let mut segment = row()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(5.))
+        .bg(rgb(INSET))
+        .border_1()
+        .border_color(rgb(OUTLINE));
+    for (i, (label, on, cmd)) in values.into_iter().enumerate() {
+        segment = segment.child(
+            button_base((id, i), label)
+                .flex_1()
+                .min_w_0()
+                .h(px(30.))
+                .rounded(px(3.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .bg(rgb(if on { 0x63452d } else { 0x292c32 }))
+                .text_color(rgb(if on { 0xffbd76 } else { SUBTLE }))
+                .hover(move |s| s.bg(rgb(if on { 0x765236 } else { HOVER })))
+                .child(label)
+                .on_click(cx.listener(move |s, _, _, cx| s.command(cmd.clone(), cx))),
         );
     }
-    container.into_any_element()
+    segment
 }
 
-fn switch(title: &'static str, state: bool, cmd: Command, cx: &mut Context<View>) -> AnyElement {
-    choice(title, if state { "オン" } else { "オフ" }, cmd, state, cx)
-}
-
-fn note(text: &str) -> AnyElement {
-    div()
+fn playback(cfg: &Config, cx: &Context<Settings>) -> Vec<AnyElement> {
+    let speeds = [
+        ("0.5×", 50),
+        ("0.75×", 75),
+        ("1.0×", 100),
+        ("1.25×", 125),
+        ("1.5×", 150),
+        ("2.0×", 200),
+    ];
+    let modes = [
+        ("オフ", Repeat::Off),
+        ("1 本", Repeat::One),
+        ("リスト", Repeat::All),
+    ];
+    vec![
+        stepper(
+            "再生速度",
+            format!("{:.2}×", f64::from(cfg.speed) / 100.),
+            Command::SpeedDown,
+            Command::SpeedUp,
+            cx,
+        ),
+        segment(
+            "preset",
+            speeds.map(|(name, n)| (name, cfg.speed == n, Command::Speed(n))),
+            cx,
+        )
         .w_full()
-        .py(px(10.))
-        .text_size(px(12.))
-        .line_height(px(19.))
-        .text_color(rgb(MUTED))
-        .child(text.to_string())
-        .into_any_element()
+        .mt(px(6.))
+        .mb(px(10.))
+        .font_family(MONO)
+        .into_any_element(),
+        rule(),
+        switch(
+            "開いたら再生する",
+            cfg.autoplay,
+            Command::Autoplay(!cfg.autoplay),
+            cx,
+        ),
+        switch(
+            "次の動画を自動で再生",
+            cfg.auto_next,
+            Command::AutoNext(!cfg.auto_next),
+            cx,
+        ),
+        setting(
+            "リピート",
+            segment(
+                "loop-mode",
+                modes.map(|(name, m)| (name, cfg.repeat == m, Command::Repeat(m))),
+                cx,
+            )
+            .w(px(220.)),
+        ),
+        rule(),
+        switch(
+            "前回の位置から再開",
+            cfg.resume,
+            Command::Resume(!cfg.resume),
+            cx,
+        ),
+        note("オンにすると、動画のパスと再生位置を最大200件までこの PC に記録します。"),
+    ]
 }
 
-fn tracks(
-    items: &mut Vec<AnyElement>,
-    labels: &[String],
-    current: usize,
-    mode: Track,
-    sub: bool,
-    cx: &mut Context<View>,
-) {
-    let command = if sub {
-        Command::Subtitle
+fn info(name: &'static str, value: impl Into<String>) -> Div {
+    row()
+        .w_full()
+        .justify_between()
+        .h(px(26.))
+        .text_size(px(13.))
+        .text_color(rgb(MUTED))
+        .child(name)
+        .child(number(13.).text_color(rgb(SUBTLE)).child(value.into()))
+}
+
+fn video(owner: &View, cx: &Context<Settings>) -> Vec<AnyElement> {
+    let cfg = owner.cfg();
+    let state = &owner.state;
+    let limit = cfg.frame_limit_mib;
+    let mut items = vec![
+        switch(
+            "ハードウェアデコード",
+            cfg.hwdec,
+            Command::Hwdec(!cfg.hwdec),
+            cx,
+        ),
+        note("次に動画を開いたときから反映されます。"),
+        setting(
+            "HDR → SDR 変換",
+            segment(
+                "tone-map",
+                [
+                    ("自動", cfg.tone_mapping, Command::ToneMapping(true)),
+                    ("オフ", !cfg.tone_mapping, Command::ToneMapping(false)),
+                ],
+                cx,
+            )
+            .w(px(175.)),
+        ),
+        switch(
+            "対応画面で HDR10 出力",
+            cfg.native_hdr,
+            Command::NativeHdr(!cfg.native_hdr),
+            cx,
+        ),
+        rule(),
+        stepper(
+            "コマ履歴の上限",
+            format!("{limit} MiB"),
+            Command::CacheLimit(limit.saturating_sub(32)),
+            Command::CacheLimit(limit.saturating_add(32).min(usize::MAX / 1048576)),
+            cx,
+        ),
+        note("0 MiB ではコマを戻すたびに再デコードします。"),
+    ];
+    if state.size.0 > 0 {
+        let gpu = state.gpu.map_or("—".to_owned(), |m| {
+            format!(
+                "{} / {} MiB",
+                m.usage_bytes / 1048576,
+                m.budget_bytes / 1048576
+            )
+        });
+        let decoder = if state.hardware { "D3D11VA" } else { "CPU" };
+        let out = if state.native_hdr_active {
+            "HDR10"
+        } else {
+            "SDR"
+        };
+        items.push(
+            div()
+                .mt(px(14.))
+                .w_full()
+                .px(px(14.))
+                .py(px(9.))
+                .rounded(px(5.))
+                .bg(rgb(BG))
+                .flex_none()
+                .child(info(
+                    "映像",
+                    format!("{} × {}    {decoder}", state.size.0, state.size.1),
+                ))
+                .child(info(
+                    "入力 → 出力",
+                    format!("{} → {out}", state.hdr.to_uppercase()),
+                ))
+                .child(info(
+                    "コマ履歴",
+                    format!("{:.1} MiB", state.cache as f64 / 1048576.),
+                ))
+                .child(info("GPU 使用量 / 予算", gpu))
+                .into_any_element(),
+        );
+    }
+    items
+}
+
+fn tracks(owner: &View, sub: bool, cx: &Context<Settings>) -> Vec<AnyElement> {
+    let cfg = owner.cfg();
+    let state = &owner.state;
+    let (current, mode, labels, delay) = if sub {
+        (
+            state.subtitle,
+            cfg.subtitle_track,
+            &state.sub_labels,
+            cfg.subtitle_delay,
+        )
     } else {
-        Command::AudioTrack
+        (
+            state.audio_track,
+            cfg.audio_track,
+            &state.audio_labels,
+            cfg.audio_delay,
+        )
     };
-    for (i, name, t) in [(0, "自動選択", Track::Auto), (1, "オフ", Track::Off)]
+    let mut items = if sub {
+        vec![stepper(
+            "文字サイズ",
+            format!("{} px", cfg.subtitle_size),
+            Command::SubtitleSize((cfg.subtitle_size - 2).max(12)),
+            Command::SubtitleSize((cfg.subtitle_size + 2).min(64)),
+            cx,
+        )]
+    } else {
+        vec![
+            stepper(
+                "音量",
+                format!("{} %", cfg.volume),
+                Command::VolumeDown,
+                Command::VolumeUp,
+                cx,
+            ),
+            switch("ミュート", cfg.muted, Command::Mute, cx),
+        ]
+    };
+    let (title, delta, adjust) = if sub {
+        (
+            "字幕の遅延",
+            100,
+            Command::SubtitleDelay as fn(i32) -> Command,
+        )
+    } else {
+        ("音声の遅延", 50, Command::AudioDelay as fn(i32) -> Command)
+    };
+    items.push(stepper(
+        title,
+        format!("{delay:+} ms"),
+        adjust((delay - delta).max(-600000)),
+        adjust((delay + delta).min(600000)),
+        cx,
+    ));
+    items.push(note("マイナスで早く、プラスで遅くなります。"));
+    items.push(rule());
+    items.push(
+        row()
+            .w_full()
+            .h(px(48.))
+            .justify_between()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(15.))
+            .child(if sub {
+                "字幕トラック"
+            } else {
+                "音声トラック"
+            })
+            .when(sub, |s| {
+                s.child(
+                    button("add-subtitle", "字幕ファイルを追加")
+                        .h(px(32.))
+                        .px(px(12.))
+                        .gap(px(6.))
+                        .text_size(px(14.))
+                        .bg(rgb(RULE))
+                        .text_color(rgb(TEXT))
+                        .child(Icon::Plus.draw(15., TEXT))
+                        .child("字幕ファイルを追加")
+                        .on_click(
+                            cx.listener(|s, _, _, cx| pick(s.owner.clone(), Source::Subtitle, cx)),
+                        ),
+                )
+            })
+            .into_any_element(),
+    );
+    let choices = [(Track::Auto, "自動選択"), (Track::Off, "オフ")]
         .into_iter()
         .chain(
             labels
                 .iter()
                 .enumerate()
-                .map(|(i, s)| (i + 2, s.as_str(), Track::Number(i + 1))),
-        )
-    {
-        let actual = matches!(t, Track::Number(n) if n == current);
-        let selected = mode == t;
-        let number = if i < 2 {
-            String::new()
+                .map(|(i, name)| (Track::Number(i + 1), name.as_str())),
+        );
+    for (i, (track, label)) in choices.enumerate() {
+        let selected = mode == track;
+        let active = track == Track::Number(current);
+        let cmd = if sub {
+            Command::Subtitle(track)
         } else {
-            format!("{}   ", i - 1)
+            Command::AudioTrack(track)
         };
         items.push(
-            div()
-                .id(("track", i))
-                .flex()
-                .items_center()
+            button(("track", i), "トラック選択")
                 .w_full()
-                .h(px(35.))
-                .flex_none()
-                .rounded(px(6.))
-                .px(px(10.))
-                .cursor_pointer()
-                .bg(rgb(if selected { 0x1b3936 } else { 0x1c222e }))
-                .text_color(rgb(if selected || actual { ACCENT } else { 0xc6cfdc }))
-                .hover(|s| s.bg(rgb(0x304052)))
+                .justify_start()
+                .h(px(39.))
+                .px(px(12.))
+                .gap(px(10.))
+                .mb(px(2.))
+                .bg(rgb(if selected { SELECTED } else { 0x1e2024 }))
+                .aria_label(label.to_string())
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!("{number}{name}")),
+                    centered()
+                        .size(px(14.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgb(if selected { ACCENT } else { MUTED }))
+                        .when(selected, |s| {
+                            s.child(div().size(px(8.)).rounded_full().bg(rgb(ACCENT)))
+                        }),
                 )
-                .when(actual, |s| s.child("再生中"))
-                .on_click(cx.listener(move |v, _, _, _| v.player.command(command(t))))
+                .when(i >= 2, |s| {
+                    s.child(
+                        number(12.)
+                            .text_color(rgb(MUTED))
+                            .child(format!("{:02}", i - 1)),
+                    )
+                })
+                .child(div().flex_1().min_w_0().truncate().child(label.to_string()))
+                .when(active, |s| {
+                    s.child(
+                        row()
+                            .gap(px(5.))
+                            .text_color(rgb(SIGNAL))
+                            .text_size(px(13.))
+                            .child(Icon::Check.draw(14., SIGNAL))
+                            .child("使用中"),
+                    )
+                })
+                .on_click(cx.listener(move |s, _, _, cx| s.command(cmd.clone(), cx)))
                 .into_any_element(),
         );
     }
+    items
 }
 
-impl View {
-    pub(super) fn settings_panel(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
-        let state = &self.state;
-        let cfg = state.settings.as_deref().unwrap_or(&self.config);
-        let mut tabs = div().flex().w_full().flex_none().gap(px(5.));
-        for (i, title) in ["再生", "映像", "音声", "字幕"].into_iter().enumerate() {
-            let selected = i == self.page;
-            tabs = tabs.child(
-                div()
-                    .id(("settings-tab", i))
-                    .flex_1()
-                    .py(px(7.))
-                    .text_center()
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .bg(rgb(if selected { ACCENT } else { 0x252d3b }))
-                    .text_color(rgb(if selected { 0x0a2523 } else { 0xdce5ef }))
-                    .hover(move |s| s.bg(rgb(if selected { 0xbef5e7 } else { 0x364456 })))
-                    .child(title)
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.page = i;
-                        cx.notify();
-                    })),
-            );
+fn key_name(key: &str) -> String {
+    match key {
+        "space" => "Space".into(),
+        "left" => "←".into(),
+        "right" => "→".into(),
+        "down" => "↓".into(),
+        "up" => "↑".into(),
+        "esc" => "Esc".into(),
+        _ if key.len() == 1 => key.to_uppercase(),
+        _ => key.to_owned(),
+    }
+}
+
+fn key_row(label: String, keys: Vec<String>) -> AnyElement {
+    row()
+        .w_full()
+        .h(px(39.))
+        .border_b_1()
+        .border_color(rgb(RULE))
+        .gap(px(6.))
+        .child(div().flex_1().min_w_0().truncate().child(label))
+        .children(keys.into_iter().map(|key| {
+            centered()
+                .min_w(px(30.))
+                .px(px(8.))
+                .h(px(25.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(0x4d5159))
+                .bg(rgb(0x34373d))
+                .font_family(LATIN)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(13.))
+                .child(key)
+        }))
+        .into_any_element()
+}
+
+fn shortcuts(cfg: &Config) -> Vec<AnyElement> {
+    use Command::*;
+    let mut items = vec![
+        note("キー割り当ては config.toml の [keybinds] で変更できます。"),
+        key_row("ファイルを開く".into(), vec!["Ctrl + O".into()]),
+        key_row("フォルダを開く".into(), vec!["Ctrl + Shift + O".into()]),
+        key_row("全画面切替".into(), vec!["F".into()]),
+        key_row("設定".into(), vec!["F2".into(), "Ctrl + ,".into()]),
+        key_row("キー操作".into(), vec!["F1".into()]),
+    ];
+    let mut groups: Vec<(&Command, Vec<String>)> = Vec::new();
+    for (key, cmd) in cfg
+        .bindings()
+        .filter(|(key, _)| !matches!(*key, "f1" | "f2" | "f"))
+    {
+        if let Some((_, keys)) = groups.iter_mut().find(|(other, _)| *other == cmd) {
+            keys.push(key_name(key));
+        } else {
+            groups.push((cmd, vec![key_name(key)]));
         }
-        let mut items = Vec::new();
-        match self.page {
-            0 => {
-                items.push(stepper(
-                    "再生速度",
-                    format!("{:.2}×", f64::from(cfg.speed) / 100.),
-                    Command::SpeedDown,
-                    Command::SpeedUp,
-                    cx,
-                ));
-                items.push(choice(
-                    "標準速度",
-                    "1.00× に戻す",
-                    Command::Speed(100),
-                    false,
-                    cx,
-                ));
-                items.push(switch(
-                    "開いたら再生",
-                    cfg.autoplay,
-                    Command::Autoplay(!cfg.autoplay),
-                    cx,
-                ));
-                items.push(switch(
-                    "次の動画を自動再生",
-                    cfg.auto_next,
-                    Command::AutoNext(!cfg.auto_next),
-                    cx,
-                ));
-                let (title, next) = match cfg.repeat {
-                    Repeat::Off => ("オフ", Repeat::One),
-                    Repeat::One => ("1 本", Repeat::All),
-                    Repeat::All => ("リスト", Repeat::Off),
-                };
-                items.push(choice(
-                    "リピート",
-                    title,
-                    Command::Repeat(next),
-                    cfg.repeat != Repeat::Off,
-                    cx,
-                ));
-                items.push(switch(
-                    "前回の位置から再開",
-                    cfg.resume,
-                    Command::Resume(!cfg.resume),
-                    cx,
-                ));
-                items.push(note("速度は [ と ] で調整、0 で標準に戻します。再生位置は動画の切り替え時と終了時に記録します。"));
-            }
-            1 => {
-                items.push(switch(
-                    "ハードウェアデコード",
-                    cfg.hwdec,
-                    Command::Hwdec(!cfg.hwdec),
-                    cx,
-                ));
-                items.push(note(
-                    "デコーダーの変更は次に動画を開いたときに反映されます。",
-                ));
-                items.push(choice(
-                    "HDR → SDR",
-                    if cfg.tone_mapping { "自動" } else { "オフ" },
-                    Command::ToneMapping(!cfg.tone_mapping),
-                    cfg.tone_mapping,
-                    cx,
-                ));
-                items.push(switch(
-                    "対応画面で HDR10 出力",
-                    cfg.native_hdr,
-                    Command::NativeHdr(!cfg.native_hdr),
-                    cx,
-                ));
-                let cap = cfg.frame_limit_mib;
-                items.push(stepper(
-                    "履歴の上限",
-                    format!("{cap} MiB"),
-                    Command::CacheLimit(cap.saturating_sub(32)),
-                    Command::CacheLimit(cap.saturating_add(32).min(usize::MAX / 1048576)),
-                    cx,
-                ));
-                let gpu = state.gpu.map_or("取得不可".to_owned(), |m| {
-                    format!(
-                        "{} / {} MiB",
-                        m.usage_bytes / 1048576,
-                        m.budget_bytes / 1048576
+    }
+    for (cmd, keys) in groups {
+        let label = match cmd {
+            Toggle => "再生・一時停止",
+            Step(-1) => "1コマ戻す",
+            Step(1) => "1コマ進める",
+            Prev => "前の動画",
+            Next => "次の動画",
+            VolumeUp => "音量を上げる",
+            VolumeDown => "音量を下げる",
+            Mute => "ミュート",
+            NextAudio => "音声切替",
+            NextSubtitle => "字幕切替",
+            Speed(100) => "等速に戻す",
+            SpeedDown => "減速",
+            SpeedUp => "加速",
+            Play => "再生",
+            Pause => "一時停止",
+            Quit => "終了",
+            _ => &cmd.request().unwrap_or_default(),
+        };
+        items.push(key_row(label.to_string(), keys));
+    }
+    items
+}
+
+impl Render for Settings {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let owner = self.owner.read(cx);
+        let page = owner.page.unwrap_or(0).min(PAGES.len() - 1);
+        let cfg = owner.cfg();
+        let dirty = cfg != &owner.config;
+        let saved = owner.state.saved;
+        let err = owner.state.error.clone();
+        let (title, _) = PAGES[page];
+        let width = f32::from(window.viewport_size().width);
+        let compact = width < 690.;
+        let scroll = self.scroll[page].clone();
+        // Build handlers after taking a snapshot of the owner's UI settings.
+        let items = match page {
+            0 => playback(cfg, cx),
+            1 => video(owner, cx),
+            2 | 3 => tracks(owner, page == 3, cx),
+            _ => shortcuts(cfg),
+        };
+        let feedback = if !err.is_empty() {
+            err.clone()
+        } else if saved {
+            "設定を保存しました".into()
+        } else if dirty {
+            "変更は適用済みです。次回も使うには保存してください。".into()
+        } else {
+            "設定は変更するとすぐに反映されます。".into()
+        };
+        surface()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .child(
+                row()
+                    .w_full()
+                    .h(px(HEADER))
+                    .bg(rgb(0x212328))
+                    .border_b_1()
+                    .border_color(rgb(OUTLINE))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .h_full()
+                            .px(px(16.))
+                            .gap(px(14.))
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(wordmark(18.))
+                            .child(divider(17.))
+                            .child(
+                                div()
+                                    .text_color(rgb(SUBTLE))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("設定"),
+                            ),
                     )
-                });
-                items.push(note(&format!(
-                    "現在の映像　{} × {}  {}  {} → {}\n履歴　{:.1} MiB\nGPU 使用量 / 予算　{gpu}",
-                    state.size.0,
-                    state.size.1,
-                    if state.hardware { "D3D11VA" } else { "CPU" },
-                    state.hdr.to_uppercase(),
-                    if state.native_hdr_active {
-                        "HDR10"
-                    } else {
-                        "SDR"
-                    },
-                    state.cache as f64 / 1048576.
-                )));
-            }
-            2 => {
-                items.push(stepper(
-                    "音量",
-                    format!("{}%", cfg.volume),
-                    Command::VolumeDown,
-                    Command::VolumeUp,
-                    cx,
-                ));
-                items.push(switch("ミュート", cfg.muted, Command::Mute, cx));
-                items.push(stepper(
-                    "音声の遅延",
-                    format!("{:+} ms", cfg.audio_delay),
-                    Command::AudioDelay((cfg.audio_delay - 50).max(-600000)),
-                    Command::AudioDelay((cfg.audio_delay + 50).min(600000)),
-                    cx,
-                ));
-                items.push(note("音声トラック　 A で切り替え"));
-                tracks(
-                    &mut items,
-                    &state.audio_labels,
-                    state.audio_track,
-                    cfg.audio_track,
-                    false,
-                    cx,
-                );
-            }
-            _ => {
-                items.push(stepper(
-                    "字幕の遅延",
-                    format!("{:+} ms", cfg.subtitle_delay),
-                    Command::SubtitleDelay((cfg.subtitle_delay - 100).max(-600000)),
-                    Command::SubtitleDelay((cfg.subtitle_delay + 100).min(600000)),
-                    cx,
-                ));
-                items.push(stepper(
-                    "文字サイズ",
-                    format!("{} px", cfg.subtitle_size),
-                    Command::SubtitleSize((cfg.subtitle_size - 2).max(12)),
-                    Command::SubtitleSize((cfg.subtitle_size + 2).min(64)),
-                    cx,
-                ));
-                items.push(
-                    div()
-                        .id("add-subtitle")
-                        .mt(px(10.))
-                        .py(px(9.))
-                        .rounded(px(7.))
-                        .bg(rgb(0x252d3b))
-                        .hover(|s| s.bg(rgb(0x344354)))
-                        .cursor_pointer()
-                        .text_center()
-                        .child("＋  字幕ファイルを追加")
-                        .on_click(cx.listener(|_, _, _, cx| pick(cx, false, true)))
-                        .into_any_element(),
-                );
-                items.push(note("字幕トラック　 S で切り替え"));
-                tracks(
-                    &mut items,
-                    &state.sub_labels,
-                    state.subtitle,
-                    cfg.subtitle_track,
-                    true,
-                    cx,
-                );
-            }
-        }
-        div()
-            .w(px(width))
-            .h_full()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .p(px(18.))
-            .bg(rgb(0x161b24))
-            .border_l_1()
-            .border_color(rgb(0x2c3848))
+                    .child(window_buttons(window)),
+            )
             .child(
                 div()
                     .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(18.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("設定"),
-                    )
-                    .child(
-                        div()
-                            .id("close-settings")
-                            .cursor_pointer()
-                            .text_color(rgb(MUTED))
-                            .hover(|s| s.text_color(rgb(ACCENT)))
-                            .px(px(5.))
-                            .text_size(px(20.))
-                            .child("×")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.panel = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(tabs)
-            .child(
-                div()
-                    .id(("settings-body", self.page))
-                    .overflow_y_scroll()
                     .flex_1()
                     .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .children(items),
+                    .child(self.navigation(page, compact, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(if compact { 18. } else { 26. }))
+                            .bg(rgb(PANEL))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .h(px(65.))
+                                    .border_b_1()
+                                    .border_color(rgb(RULE))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_size(px(21.))
+                                            .line_height(px(30.))
+                                            .child(title),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("settings-body", page))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&scroll)
+                                    .flex_1()
+                                    .min_h_0()
+                                    .py(px(10.))
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .children(items),
+                            )
+                            .child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |area, _, window, _| {
+                                        let range = scroll.max_offset().y;
+                                        if range <= px(0.) {
+                                            return;
+                                        }
+                                        let height = area.size.height;
+                                        let thumb =
+                                            (height * (height / (height + range))).max(px(20.));
+                                        let offset = (height - thumb)
+                                            * (-scroll.offset().y / range).clamp(0., 1.);
+                                        window.paint_quad(
+                                            fill(
+                                                bounds(
+                                                    area.origin + point(px(0.), offset),
+                                                    size(area.size.width, thumb),
+                                                ),
+                                                rgb(0x696e77),
+                                            )
+                                            .corner_radii(px(2.)),
+                                        );
+                                    },
+                                )
+                                .absolute()
+                                .right(px(7.))
+                                .top(px(72.))
+                                .bottom(px(7.))
+                                .w(px(4.)),
+                            ),
+                    ),
             )
-            .when(!state.error.is_empty(), |s| {
-                s.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(0xff9e93))
-                        .truncate()
-                        .child(state.error.clone()),
-                )
-            })
             .child(
-                div()
-                    .id("save-settings")
+                row()
                     .w_full()
-                    .flex_none()
-                    .py(px(10.))
-                    .cursor_pointer()
-                    .rounded(px(8.))
-                    .bg(rgb(0x1a3c39))
-                    .text_center()
-                    .text_color(rgb(ACCENT))
-                    .hover(|s| s.bg(rgb(0x24514c)))
-                    .child(if state.saved {
-                        "保存しました"
-                    } else {
-                        "設定を保存"
+                    .h(px(64.))
+                    .gap(px(10.))
+                    .px(px(18.))
+                    .border_t_1()
+                    .border_color(rgb(OUTLINE))
+                    .bg(rgb(0x1f2126))
+                    .when(dirty && err.is_empty(), |s| {
+                        s.child(div().size(px(6.)).rounded_full().bg(rgb(ACCENT)))
                     })
-                    .on_click(cx.listener(|v, _, _, _| v.player.command(Command::SaveSettings))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.))
+                            .line_height(px(19.))
+                            .max_h(px(42.))
+                            .overflow_hidden()
+                            .text_color(rgb(if !err.is_empty() {
+                                ERROR
+                            } else if saved {
+                                SIGNAL
+                            } else {
+                                SUBTLE
+                            }))
+                            .child(feedback),
+                    )
+                    .child(
+                        button("dismiss", "閉じる")
+                            .h(px(36.))
+                            .w(px(86.))
+                            .bg(rgb(0x303339))
+                            .border_1()
+                            .border_color(rgb(0x464951))
+                            .child("閉じる")
+                            .on_click(|_, w, _| w.remove_window()),
+                    )
+                    .child(
+                        button_base("save-settings", "設定を保存")
+                            .w(px(134.))
+                            .h(px(36.))
+                            .gap(px(8.))
+                            .bg(primary())
+                            .text_color(rgb(0x261b12))
+                            .font_weight(FontWeight::BOLD)
+                            .hover(|s| s.bg(rgb(0xffc584)))
+                            .active(|s| s.bg(rgb(0xe98e3c)))
+                            .child(if saved { Icon::Check } else { Icon::Save }.draw(17., 0x261b12))
+                            .child(if saved {
+                                "保存済み"
+                            } else {
+                                "設定を保存"
+                            })
+                            .tooltip(tooltip("設定を保存  Ctrl+S"))
+                            .on_click(
+                                cx.listener(|s, _, _, cx| s.command(Command::SaveSettings, cx)),
+                            ),
+                    ),
             )
-            .into_any_element()
     }
 }

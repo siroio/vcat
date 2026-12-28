@@ -246,6 +246,7 @@ fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
         ("settings", Some("video")) => Settings(Some(1)),
         ("settings", Some("audio")) => Settings(Some(2)),
         ("settings", Some("subtitle")) => Settings(Some(3)),
+        ("settings", Some("keys")) => Settings(Some(4)),
         ("settings", Some("off")) => Settings(None),
         ("toggle", None) => Toggle,
         ("pause", None) => Pause,
@@ -296,7 +297,8 @@ fn micros(value: &str) -> Option<i64> {
 
 #[cfg(windows)]
 impl Command {
-    pub(crate) fn request(&self) -> Result<String, String> {
+    /// Format a command for the local control pipe or a shortcut reference.
+    pub fn request(&self) -> Result<String, String> {
         use Command::*;
         Ok(match self {
             Speed(n) => format!("speed {}.{:02}", n / 100, n % 100),
@@ -320,7 +322,7 @@ impl Command {
             Settings(None) => "settings off".into(),
             Settings(Some(i)) => format!(
                 "settings {}",
-                ["playback", "video", "audio", "subtitle"]
+                ["playback", "video", "audio", "subtitle", "keys"]
                     .get(*i)
                     .ok_or("unknown settings tab")?
             ),
@@ -438,6 +440,7 @@ mod tests {
             "settings video",
             "settings audio",
             "settings subtitle",
+            "settings keys",
         ] {
             let cmd = parse_command(input).unwrap();
             assert_eq!(

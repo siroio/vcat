@@ -20,7 +20,7 @@ vcat ctl subtitle auto|off|N | subtitle-next | subtitle-add PATH
 vcat ctl subtitle-delay MS | subtitle-size PX
 vcat ctl tone-mapping auto|off | native-hdr on|off | hwdec auto|no | cache-limit MIB
 vcat ctl autoplay on|off | auto-next on|off | resume on|off | save-settings
-vcat ctl settings [playback|video|audio|subtitle|off]
+vcat ctl settings [playback|video|audio|subtitle|keys|off]
 vcat ctl frame-step N        signed number of frames
 vcat ctl seek SECONDS        absolute position
 vcat ctl status

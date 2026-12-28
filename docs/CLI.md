@@ -58,7 +58,7 @@ vcat.exe ctl get subtitle-text
 | `auto-next on` / `auto-next off` | 動画の末尾で次のファイルに自動で移るかを指定 |
 | `resume on` / `resume off` | 再生位置を記録し、手動で開き直したときに続きから再生するかを指定 |
 | `save-settings` | 現在の再生・音声・字幕・映像・キャッシュ設定を TOML に保存 |
-| `settings playback` / `settings video` / `settings audio` / `settings subtitle` | 設定パネルの該当タブを開く。引数の省略で再生タブ、`settings off` で閉じる |
+| `settings playback` / `settings video` / `settings audio` / `settings subtitle` / `settings keys` | 設定ウィンドウで再生・映像・音声・字幕・キー操作の各ページを開く。引数を省略すると再生設定を開き、`settings off` で閉じる |
 
 `resume` は既定でオン。一時停止、ファイル切り替え、終了時などに再生位置を自動で記録し、最後まで再生した動画の位置は消去する。設定の変更を次回の起動にも反映するには `save-settings` を実行する。
 
