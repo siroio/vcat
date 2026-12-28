@@ -5,6 +5,7 @@
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext_d3d11va.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
@@ -41,6 +42,10 @@ typedef struct VideoFrame {
     int color_range;
     int sar_num;
     int sar_den;
+    int color_trc;
+    int color_primaries;
+    float peak_nits;
+    int rgb10;
 } VideoFrame;
 
 void vcat_close(Input *d) {
@@ -265,14 +270,61 @@ static int64_t frame_pts(const Input *d) {
     return av_sat_sub64(av_rescale_q(pts, d->stream->time_base, AV_TIME_BASE_Q), d->origin_us);
 }
 
-static int to_bgra(Input *d, AVFrame *dst) {
+// Static HDR metadata can be signalled on an individual frame or by the
+// container. A frame-specific value takes precedence.
+static const void *hdr_side_data(const Input *d, enum AVFrameSideDataType frame_type,
+                                 enum AVPacketSideDataType packet_type, size_t min_size) {
+    const AVFrameSideData *frame = av_frame_get_side_data(d->frame, frame_type);
+    if (frame && frame->size >= min_size)
+        return frame->data;
+    const AVCodecParameters *par = d->stream->codecpar;
+    const AVPacketSideData *stream = av_packet_side_data_get(
+        par->coded_side_data, par->nb_coded_side_data, packet_type);
+    return stream && stream->size >= min_size ? stream->data : NULL;
+}
+
+static float hdr_peak_nits(const Input *d) {
+    const AVContentLightMetadata *light = hdr_side_data(
+        d, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL, AV_PKT_DATA_CONTENT_LIGHT_LEVEL, sizeof(*light));
+    if (light && light->MaxCLL > 0 && light->MaxCLL <= 10000)
+        return (float)light->MaxCLL;
+
+    const AVMasteringDisplayMetadata *display = hdr_side_data(
+        d, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA, AV_PKT_DATA_MASTERING_DISPLAY_METADATA,
+        sizeof(*display));
+    if (display && display->has_luminance && display->max_luminance.den > 0) {
+        double peak = av_q2d(display->max_luminance);
+        if (peak > 0 && peak <= 10000)
+            return (float)peak;
+    }
+    return 0;
+}
+
+static int is_hdr(const AVFrame *frame) {
+    return frame->color_trc == AVCOL_TRC_SMPTE2084 || frame->color_trc == AVCOL_TRC_ARIB_STD_B67;
+}
+
+static int to_rgb(Input *d, AVFrame *dst, enum AVPixelFormat format) {
     if (!d->scale)
         d->scale = sws_alloc_context();
     if (!d->scale)
         return AVERROR(ENOMEM);
+    // The fast, subsampled RGB10 conversion can lose precision even for flat
+    // colors. Reconstruct full-resolution chroma before packing HDR pixels.
+    if (format == AV_PIX_FMT_X2BGR10LE)
+        d->scale->flags |= SWS_FULL_CHR_H_INT;
+    else
+        d->scale->flags &= ~SWS_FULL_CHR_H_INT;
+    // Match source mastering metadata as well as transfer characteristics.
+    // Otherwise swscale may perform its own HDR display adaptation here.
+    if (is_hdr(d->frame)) {
+        int ret = av_frame_copy_props(dst, d->frame);
+        if (ret < 0)
+            return ret;
+    }
     dst->width = d->frame->width;
     dst->height = d->frame->height;
-    dst->format = AV_PIX_FMT_BGRA;
+    dst->format = format;
     dst->colorspace = AVCOL_SPC_RGB;
     dst->color_range = AVCOL_RANGE_JPEG;
     dst->color_primaries = d->frame->color_primaries;
@@ -296,8 +348,29 @@ int vcat_video(Input *d, VideoFrame *out) {
 
     out->width = src->width;
     out->height = src->height;
+    const AVCodecParameters *par = d->stream->codecpar;
+    if (src->color_trc == AVCOL_TRC_UNSPECIFIED)
+        src->color_trc = par->color_trc;
+    if (src->color_primaries == AVCOL_PRI_UNSPECIFIED)
+        src->color_primaries = par->color_primaries;
+    if (src->colorspace == AVCOL_SPC_UNSPECIFIED)
+        src->colorspace = par->color_space;
+    if (src->color_range == AVCOL_RANGE_UNSPECIFIED)
+        src->color_range = par->color_range;
+    int hdr = is_hdr(src);
+    if (hdr && src->colorspace == AVCOL_SPC_UNSPECIFIED) {
+        const AVPixFmtDescriptor *fmt = av_pix_fmt_desc_get(src->format);
+        if (fmt && (fmt->flags & AV_PIX_FMT_FLAG_RGB))
+            src->colorspace = AVCOL_SPC_RGB;
+        else
+            src->colorspace = src->color_primaries == AVCOL_PRI_BT709 ?
+                AVCOL_SPC_BT709 : AVCOL_SPC_BT2020_NCL;
+    }
     out->color_space = src->colorspace;
     out->color_range = src->color_range;
+    out->color_trc = src->color_trc;
+    out->color_primaries = src->color_primaries;
+    out->peak_nits = hdr ? hdr_peak_nits(d) : 0;
     AVRational sar = av_guess_sample_aspect_ratio(d->file, d->stream, src);
     out->sar_num = sar.num;
     out->sar_den = sar.den;
@@ -314,10 +387,17 @@ int vcat_video(Input *d, VideoFrame *out) {
         out->texture = owner->data[0];
         out->index = (uint32_t)(uintptr_t)owner->data[1];
     } else {
-        ret = to_bgra(d, owner);
+        // Preserve HDR precision at the same 4 bytes/pixel as BGRA8. Keep the
+        // source transfer curve so both decode paths use the same GPU EETF.
+        ret = to_rgb(d, owner, hdr ? AV_PIX_FMT_X2BGR10LE : AV_PIX_FMT_BGRA);
+        if (hdr && ret < 0 && ret != AVERROR(ENOMEM)) {
+            av_frame_unref(owner);
+            ret = to_rgb(d, owner, AV_PIX_FMT_BGRA);
+        }
         av_frame_unref(src);
         if (ret < 0)
             return ret;
+        out->rgb10 = owner->format == AV_PIX_FMT_X2BGR10LE;
         out->bytes = owner->data[0];
         out->len = (size_t)owner->linesize[0] * owner->height;
     }
