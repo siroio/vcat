@@ -95,7 +95,10 @@ impl Movie {
         let open = |device| -> Result<_, String> {
             // SAFETY: The presenter outlives the decoder; both run on this thread.
             let mut decoder = unsafe { Decoder::open(path, device)? };
-            let first = decoder.next_frame()?.ok_or("No video frames")?;
+            let first = decoder
+                .next_frame()
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .ok_or_else(|| format!("{}: No video frames", path.display()))?;
             Ok((decoder, first))
         };
         if hwdec {

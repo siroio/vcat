@@ -337,6 +337,9 @@ fn exercise(dir: &Path) {
     assert_eq!(p.run("get compare-file"), second.to_string_lossy());
     p.run("compare diff");
     assert_eq!(p.run("get compare-mode"), "diff");
+    assert_eq!(p.run("get compare-gain"), "1");
+    p.run("compare diff 16");
+    assert_eq!(p.run("get compare-gain"), "16");
     p.run("frame-step 1");
     assert_eq!(p.run("get reference-frame"), "2");
     p.run("compare offset +1");
@@ -356,8 +359,10 @@ fn exercise(dir: &Path) {
     p.run("compare toggle");
     assert_eq!(p.run("get reference"), "4.320000");
     assert_eq!(p.run("get compare-mode"), "diff");
+    assert_eq!(p.run("get compare-gain"), "16");
     p.run("compare 40");
     assert_eq!(p.run("get compare-mode"), "wipe");
+    assert_eq!(p.run("get compare-gain"), "0");
     p.run("compare offset 0");
     p.run("seek 7.96");
     assert_eq!(p.run("get reference"), "7.920000");
@@ -533,11 +538,8 @@ fn exercise_recovery(p: &Session, dir: &Path, first: &Path) {
         assert!(p.handle.snapshot().muted);
         p.run("audio-track off");
     }
-    assert!(
-        p.send(&format!("open {}", b.display()))
-            .unwrap_err()
-            .contains("02.mkv")
-    );
+    let reason = p.send(&format!("open {}", b.display())).unwrap_err();
+    assert_eq!(reason.matches("02.mkv").count(), 1, "{reason}");
     assert_eq!(p.run("get skipped"), "0");
     p.run("next");
     assert_eq!(p.run("get index"), "3");

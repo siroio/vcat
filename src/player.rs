@@ -175,11 +175,24 @@ impl Snapshot {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             "compare-offset" => self.compare_offset.to_string(),
+            "compare-gain" => self
+                .review
+                .reference
+                .filter(|r| r.visible && !self.native_hdr_active)
+                .and_then(|r| r.difference_gain)
+                .unwrap_or(0)
+                .to_string(),
             "compare-mode" => self
                 .review
                 .reference
                 .filter(|r| r.visible && !self.native_hdr_active)
-                .map_or("off", |r| if r.difference { "diff" } else { "wipe" })
+                .map_or("off", |r| {
+                    if r.difference_gain.is_some() {
+                        "diff"
+                    } else {
+                        "wipe"
+                    }
+                })
                 .into(),
             "reference" => self
                 .review
@@ -200,7 +213,7 @@ impl Snapshot {
                 .map_or_else(
                     || "off".to_owned(),
                     |r| {
-                        if r.difference {
+                        if r.difference_gain.is_some() {
                             "diff".into()
                         } else {
                             r.split.to_string()
@@ -274,6 +287,7 @@ impl Snapshot {
             "compare-file",
             "compare-offset",
             "compare-mode",
+            "compare-gain",
             "pan",
             "resolution",
             "decoder",
@@ -689,8 +703,7 @@ impl Player {
             let path = list.current();
             match Movie::read_first(path, self.config.hwdec, display) {
                 Ok(source) => break source,
-                Err(e) => {
-                    let reason = format!("{}: {e}", path.display());
+                Err(reason) => {
                     if !skip_failed || display.device_lost() {
                         return Err(reason);
                     }

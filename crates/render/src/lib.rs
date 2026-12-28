@@ -293,25 +293,31 @@ impl Presenter {
     /// Set the reference fraction in 0..=1, or hide it without losing the pin.
     /// Native HDR10 shows only the current frame. Comparison resumes in SDR.
     pub fn set_comparison(&mut self, split: Option<f32>) -> Result<(), String> {
-        self.comparison_mode(split, false)
+        self.comparison_mode(split, None)
     }
 
-    pub fn comparison_mode(&mut self, split: Option<f32>, difference: bool) -> Result<(), String> {
+    /// Gain applies to the absolute RGB difference in the SDR display pass only.
+    pub fn comparison_mode(&mut self, split: Option<f32>, gain: Option<u8>) -> Result<(), String> {
+        if gain.is_some_and(|n| !matches!(n, 1 | 4 | 16)) {
+            return Err("Difference gain must be 1, 4 or 16".into());
+        }
         if split.is_some_and(|x| !(0.0..=1.0).contains(&x)) {
             return Err("Comparison split must be between 0 and 1".into());
         }
         let old = self.gpu.reference.as_ref();
         if old.and_then(|r| r.split) == split
-            && old.is_some_and(|r| r.difference.is_some()) == difference
+            && old.and_then(|r| r.difference.as_ref()).map(|d| d.gain) == gain
         {
             return Ok(());
         }
-        let shader = if difference {
-            Some(match old.and_then(|r| r.difference.as_ref()) {
+        let shader = if let Some(gain) = gain {
+            let mut diff = match old.and_then(|r| r.difference.as_ref()) {
                 Some(shader) => shader.clone(),
                 None => gpu::Difference::new(&self.gpu)
                     .map_err(|e| self.device_error("D3D11 difference", e))?,
-            })
+            };
+            diff.gain = gain;
+            Some(diff)
         } else {
             None
         };

@@ -87,7 +87,15 @@ impl Callback {
             t.set("reference_frame", pin.number)?;
             t.set("reference_occurrence", pin.occurrence)?;
             if pin.visible && !state.native_hdr_active {
-                t.set("compare_mode", if pin.difference { "diff" } else { "wipe" })?;
+                t.set(
+                    "compare_mode",
+                    if pin.difference_gain.is_some() {
+                        "diff"
+                    } else {
+                        "wipe"
+                    },
+                )?;
+                t.set("compare_gain", pin.difference_gain)?;
             }
             t.set(
                 "compare",

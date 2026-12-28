@@ -816,26 +816,39 @@ impl View {
             );
         }
         let visible = pin.visible && !state.native_hdr_active;
+        let gain = pin.difference_gain.filter(|_| visible);
+        let (difference_title, next_gain) = match gain {
+            Some(1) => ("差分", 4),
+            Some(4) => ("差分×4", 16),
+            Some(16) => ("差分×16", 1),
+            _ => ("差分", 1),
+        };
         let mut modes = row().gap(px(4.));
         for (title, cmd, active) in [
             (
                 "現在",
                 Review::HideComparison,
-                !visible || (!pin.difference && pin.split == 0),
+                !visible || (gain.is_none() && pin.split == 0),
             ),
             (
                 "左右",
                 Review::Compare(50),
-                visible && !pin.difference && (1..100).contains(&pin.split),
+                visible && gain.is_none() && (1..100).contains(&pin.split),
             ),
             (
                 "基準",
                 Review::Compare(100),
-                visible && !pin.difference && pin.split == 100,
+                visible && gain.is_none() && pin.split == 100,
             ),
-            ("差分", Review::Difference, visible && pin.difference),
+            (
+                difference_title,
+                Review::Difference(next_gain),
+                gain.is_some(),
+            ),
         ] {
-            let hint = if matches!(&cmd, Review::Compare(50)) {
+            let hint = if let Review::Difference(n) = &cmd {
+                format!("RGB 差分を表示　{n}倍（クリックで倍率を変更）")
+            } else if matches!(&cmd, Review::Compare(50)) {
                 self.shortcut(Device::Mouse, InputAction::Split)
                     .map_or_else(
                         || title.to_string(),

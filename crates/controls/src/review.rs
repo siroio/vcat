@@ -38,7 +38,7 @@ pub enum Review {
     Pin,
     CompareFile(PathBuf),
     CompareOffset(i16),
-    Difference,
+    Difference(u8),
     Compare(u8),
     HideComparison,
     ToggleComparison,
@@ -105,7 +105,9 @@ impl Review {
             ("snapshot", Some(p)) if !p.is_empty() => SaveFrame(Some(p.into())),
             ("copy-frame", None) => CopyFrame,
             ("compare", Some("pin")) => Pin,
-            ("compare", Some("diff")) => Difference,
+            ("compare", Some("diff" | "diff 1")) => Difference(1),
+            ("compare", Some("diff 4")) => Difference(4),
+            ("compare", Some("diff 16")) => Difference(16),
             ("compare", Some("wipe")) => Compare(50),
             ("compare", Some(arg)) if arg.starts_with("open ") => {
                 let path = arg[5..].trim_start();
@@ -205,7 +207,8 @@ impl Review {
                 )
             }
             CompareOffset(n) => format!("compare offset {n}"),
-            Difference => "compare diff".into(),
+            Difference(1) => "compare diff".into(),
+            Difference(gain) => format!("compare diff {gain}"),
             Compare(n) => format!("compare {n}"),
             HideComparison => "compare off".into(),
             ToggleComparison => "compare toggle".into(),
@@ -255,6 +258,8 @@ mod tests {
             "zoom in",
             "compare pin",
             "compare diff",
+            "compare diff 4",
+            "compare diff 16",
             "compare wipe",
             "compare offset -12",
             r"compare open C:\比較\別の テイク.mkv",
@@ -288,6 +293,7 @@ mod tests {
             ["loop", "0.500", "1.250"],
             ["compare", "open", r"C:\比較\別の テイク.mkv"],
             ["compare", "offset", "+3"],
+            ["compare", "diff", "16"],
             ["pan", "-20", "40"],
             ["playlist-move", "2", "3"],
         ] {
@@ -300,6 +306,8 @@ mod tests {
         for s in [
             "frame-seek 0",
             "compare -1",
+            "compare diff 0",
+            "compare diff 5",
             "compare open ",
             "compare offset -1001",
             "compare offset 1001",

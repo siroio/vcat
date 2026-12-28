@@ -70,7 +70,7 @@ pub struct Reference {
     pub bytes: usize,
     pub split: u8,
     pub visible: bool,
-    pub difference: bool,
+    pub difference_gain: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -430,7 +430,7 @@ impl Player {
                     bytes: b.image.bytes(),
                     split: 50,
                     visible: true,
-                    difference: false,
+                    difference_gain: None,
                 });
                 self.refresh_memory();
                 self.notify("compare");
@@ -456,7 +456,7 @@ impl Player {
                     bytes: display.pin_reference()?,
                     split: 50,
                     visible: true,
-                    difference: false,
+                    difference_gain: None,
                 };
                 self.movie.as_mut().unwrap().companion = None;
                 Arc::make_mut(&mut self.review.info).reference = Some(reference);
@@ -464,17 +464,17 @@ impl Player {
                 self.notify("compare");
                 self.note("左に基準コマを固定しました");
             }
-            Compare(_) | Difference | HideComparison | ToggleComparison => {
+            Compare(_) | Difference(_) | HideComparison | ToggleComparison => {
                 let mut reference = info
                     .reference
                     .ok_or("基準コマを固定するか、比較用の動画を開いてください")?;
                 match action {
-                    Difference => {
-                        reference.difference = true;
+                    Difference(gain) => {
+                        reference.difference_gain = Some(gain);
                         reference.visible = true;
                     }
                     Compare(split) => {
-                        reference.difference = false;
+                        reference.difference_gain = None;
                         reference.split = split;
                         reference.visible = true;
                     }
@@ -489,7 +489,7 @@ impl Player {
                 movie.comparison_visible(reference.visible, display)?;
                 display.comparison_mode(
                     reference.visible.then_some(reference.split as f32 / 100.),
-                    reference.difference,
+                    reference.difference_gain,
                 )?;
                 Arc::make_mut(&mut self.review.info).reference = Some(reference);
                 self.notify("compare");

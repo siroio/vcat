@@ -87,6 +87,18 @@ fn difference_is_absolute_rgb_across_two_surfaces_and_preserves_source_export() 
     gpu.reference = Some(reference);
     gpu.view = View::new(2., -0.4, 0.8);
     assert_eq!(render(&gpu, &a, 8, 4)?, vec![[118, 180, 0, 255]; 32]);
+    let b = gpu.upload_bgra(&[11, 244, 62, 255], 1, 1)?;
+    gpu.reference.as_mut().unwrap().picture = b;
+    for (gain, expected) in [(4, [4, 16, 84, 255]), (16, [16, 64, 255, 255])] {
+        gpu.reference
+            .as_mut()
+            .unwrap()
+            .difference
+            .as_mut()
+            .unwrap()
+            .gain = gain;
+        assert_eq!(render(&gpu, &a, 8, 4)?, vec![expected; 32]);
+    }
     assert!(gpu.capture(&a.0)?.rows().flatten().all(|p| p == &pixels));
     gpu.reference.as_mut().unwrap().picture = Picture(a.0.clone());
     assert_eq!(render(&gpu, &a, 8, 4)?, vec![[0, 0, 0, 255]; 32]);

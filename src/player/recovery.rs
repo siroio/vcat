@@ -125,7 +125,7 @@ impl Player {
             movie.comparison_visible(pin.visible, &mut output)?;
             output.comparison_mode(
                 pin.visible.then_some(pin.split as f32 / 100.),
-                pin.difference,
+                pin.difference_gain,
             )?;
         } else {
             movie.companion = None;

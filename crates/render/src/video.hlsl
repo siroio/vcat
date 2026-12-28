@@ -28,6 +28,7 @@ struct Parameters {
     float peakPQ;
     float toneMap;
     float2 origin;
+    float differenceGain;
 };
 
 cbuffer Video : register(b0) { Parameters a; };
@@ -170,5 +171,5 @@ float4 difference(Vertex v) : SV_TARGET {
     float3 second = saturate(sampleVideo(v, b, otherSource, otherChroma));
     if (a.toneMap) first = mapHDR(first, a);
     if (b.toneMap) second = mapHDR(second, b);
-    return float4(abs(first - second), 1);
+    return float4(saturate(abs(first - second) * b.differenceGain), 1);
 }

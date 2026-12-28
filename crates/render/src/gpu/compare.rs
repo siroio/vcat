@@ -13,6 +13,7 @@ pub(crate) struct Reference {
 
 #[derive(Clone)]
 pub(crate) struct Difference {
+    pub gain: u8,
     shader: ID3D11PixelShader,
     constants: ID3D11Buffer,
 }
@@ -26,6 +27,7 @@ impl Difference {
             ..Default::default()
         };
         Ok(Self {
+            gain: 1,
             shader: create(|out| unsafe { gpu.device.CreatePixelShader(ps, None, Some(out)) })?,
             constants: create(|out| unsafe { gpu.device.CreateBuffer(&desc, None, Some(out)) })?,
         })
@@ -43,6 +45,7 @@ impl Difference {
         for (buffer, frame) in [(&gpu.constants, current), (&self.constants, other)] {
             let mut p = frame.constants(gpu.view);
             p[15] = f32::from(gpu.tone_mapping && frame.info.get().hdr.is_some());
+            p[18] = f32::from(self.gain);
             unsafe { ctx.UpdateSubresource(buffer, 0, None, p.as_ptr().cast(), 0, 0) };
         }
         unsafe {
