@@ -13,12 +13,20 @@ unsafe extern "C" {
         path: *const c_char,
         device: *mut c_void,
         audio_rate: c_int,
+        track: *mut c_int,
         duration_us: *mut i64,
         fps: *mut f64,
     ) -> c_int;
     fn vcat_close(decoder: *mut c_void);
     fn vcat_seek(decoder: *mut c_void, time_us: i64) -> c_int;
     fn vcat_has_audio(decoder: *mut c_void) -> c_int;
+    fn vcat_audio_info(
+        decoder: *mut c_void,
+        from: c_int,
+        language: *mut *const c_char,
+        title: *mut *const c_char,
+        name: *mut *const c_char,
+    ) -> c_int;
     fn vcat_hardware(decoder: *mut c_void) -> c_int;
     fn vcat_video(decoder: *mut c_void, frame: *mut Frame) -> c_int;
     fn vcat_audio(decoder: *mut c_void, pts_us: *mut i64, samples: *mut *const f32) -> c_int;
@@ -39,16 +47,23 @@ fn check(code: c_int, operation: &str) -> Result<c_int, String> {
 
 struct Input {
     raw: *mut c_void,
+    track: c_int,
     duration_us: i64,
     fps: f64,
 }
 
 impl Input {
-    unsafe fn open(path: &Path, device: *mut c_void, rate: c_int) -> Result<Self, String> {
+    unsafe fn open(
+        path: &Path,
+        device: *mut c_void,
+        rate: c_int,
+        track: c_int,
+    ) -> Result<Self, String> {
         let path = path.to_str().ok_or("Invalid Unicode in file path")?;
         let name = CString::new(path).map_err(|_| "NUL in file path")?;
         let mut input = Self {
             raw: ptr::null_mut(),
+            track,
             duration_us: 0,
             fps: 0.,
         };
@@ -59,6 +74,7 @@ impl Input {
                 name.as_ptr(),
                 device,
                 rate,
+                &mut input.track,
                 &mut input.duration_us,
                 &mut input.fps,
             )
@@ -92,7 +108,7 @@ impl Decoder {
     /// this call. The decoder enables multithread protection on its immediate
     /// context and retains its own COM reference when using D3D11VA.
     pub unsafe fn open(path: &Path, device: *mut c_void) -> Result<Self, String> {
-        let input = unsafe { Input::open(path, device, 0) }?;
+        let input = unsafe { Input::open(path, device, 0, 0) }?;
         Ok(Self {
             input,
             seek_target: None,
@@ -133,6 +149,33 @@ impl Decoder {
     /// Whether the open file has an audio stream with an available decoder.
     pub fn has_audio(&self) -> bool {
         unsafe { vcat_has_audio(self.input.raw) != 0 }
+    }
+
+    /// Available tracks in stream order. The first label corresponds to track 1.
+    pub fn audio_tracks(&self) -> Vec<String> {
+        let mut labels = Vec::new();
+        let mut from = 0;
+        loop {
+            let mut language = ptr::null();
+            let mut title = ptr::null();
+            let mut codec = ptr::null();
+            from = unsafe {
+                vcat_audio_info(self.input.raw, from, &mut language, &mut title, &mut codec)
+            };
+            if from == 0 {
+                return labels;
+            }
+            // The open format context owns the metadata and codec strings.
+            let fields =
+                [language, title, codec].map(|s| unsafe { CStr::from_ptr(s) }.to_string_lossy());
+            let label = fields
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && *s != "und")
+                .collect::<Vec<_>>()
+                .join(" · ");
+            labels.push(label.replace(char::is_control, " "));
+        }
     }
 
     /// Nominal rate for timing estimates. Frame identity comes from decode order and PTS.
@@ -188,6 +231,9 @@ impl Drop for Frame {
     }
 }
 
+mod tempo;
+pub use tempo::AudioStream;
+
 pub struct AudioDecoder {
     input: Input,
     // Wide arithmetic keeps i64 PTS × sample rate in range.
@@ -204,17 +250,32 @@ pub struct AudioFrame {
 
 impl AudioDecoder {
     pub fn open(path: &Path, sample_rate: u32) -> Result<Self, String> {
+        Self::open_track(path, sample_rate, None)
+    }
+
+    /// Select one available audio track by one-based number or use FFmpeg's default.
+    pub fn open_track(path: &Path, sample_rate: u32, track: Option<usize>) -> Result<Self, String> {
+        let track = match track {
+            None => 0,
+            Some(0) => return Err("Audio tracks start at 1".into()),
+            Some(n) => c_int::try_from(n).map_err(|_| "Invalid audio track")?,
+        };
         let rate = c_int::try_from(sample_rate)
             .ok()
             .filter(|&r| r > 0)
             .ok_or("Invalid output sample rate")?;
-        let input = unsafe { Input::open(path, ptr::null_mut(), rate) }?;
+        let input = unsafe { Input::open(path, ptr::null_mut(), rate, track) }?;
         Ok(Self {
             input,
             rate: i128::from(sample_rate),
             trim_before: 0,
             next_sample: None,
         })
+    }
+
+    /// The one-based track selected at open, including automatic selection.
+    pub fn track(&self) -> usize {
+        self.input.track as usize
     }
 
     /// Decode a short preroll for the codec and resampler. The first output

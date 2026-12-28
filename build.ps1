@@ -24,7 +24,7 @@ function Find-VcatFfmpegSdk {
 $sdk = Find-VcatFfmpegSdk
 $bin = Join-Path $sdk 'bin'
 $dlls = Get-ChildItem -LiteralPath $bin -File -Filter '*.dll'
-$runtime = foreach ($name in 'avformat', 'avcodec', 'avutil', 'swscale', 'swresample') {
+$runtime = foreach ($name in 'avformat', 'avcodec', 'avfilter', 'avutil', 'swscale', 'swresample') {
     $files = @($dlls | Where-Object { $_.Name -match "^$name-\d+\.dll$" })
     if ($files.Count -ne 1) {
         throw "Expected one $name-<version>.dll in $bin, found $($files.Count)."

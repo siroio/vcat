@@ -1,6 +1,6 @@
 //! Shared-mode WASAPI. The video worker owns all COM objects and services the queue.
 use std::path::Path;
-use vcat_decode::{AudioDecoder, AudioFrame};
+use vcat_decode::AudioStream;
 use windows::Win32::{Media::Audio::*, System::Com::*};
 
 const RATE: u32 = 48_000;
@@ -27,24 +27,21 @@ impl Drop for ComApartment {
 }
 
 pub struct Audio {
-    decoder: AudioDecoder,
+    stream: AudioStream,
     client: IAudioClient,
     renderer: IAudioRenderClient,
     capacity: u32,
-    pending: Option<AudioFrame>,
+    pending: Vec<f32>,
+    offset: usize,
     written: i64,
     playing: bool,
     exhausted: bool,
     gain: f32,
 }
 
-fn sample_at(us: i64) -> i64 {
-    (us * i64::from(RATE)).div_euclid(1_000_000)
-}
-
 impl Audio {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let decoder = AudioDecoder::open(path, RATE)?;
+    pub fn open(path: &Path, track: Option<usize>, speed: f64) -> Result<Self, String> {
+        let stream = AudioStream::open(path, RATE, track, speed)?;
         let format = WAVEFORMATEX {
             wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
             nChannels: CHANNELS as u16,
@@ -77,16 +74,21 @@ impl Audio {
         };
         let (client, renderer, capacity) = init().map_err(|e| e.to_string())?;
         Ok(Self {
-            decoder,
+            stream,
             client,
             renderer,
             capacity,
-            pending: None,
+            pending: Vec::new(),
+            offset: 0,
             written: 0,
             playing: false,
             exhausted: false,
             gain: 1.0,
         })
+    }
+
+    pub fn track(&self) -> usize {
+        self.stream.track()
     }
 
     pub fn set_volume(&mut self, volume: u8, muted: bool) {
@@ -105,17 +107,18 @@ impl Audio {
             }
             self.playing = false;
         }
-        self.pending = None;
+        self.pending.clear();
+        self.offset = 0;
     }
 
     pub fn start(&mut self, us: i64) -> Result<(), String> {
         let fresh = self.written == 0 && !self.exhausted && us == 0;
         self.stop();
         if !fresh {
-            self.decoder.seek(us)?;
+            self.stream.seek(us)?;
         }
         self.exhausted = false;
-        self.written = sample_at(us);
+        self.written = 0;
         self.pump()?;
         unsafe {
             self.client.Start().map_err(|e| e.to_string())?;
@@ -131,30 +134,25 @@ impl Audio {
         let played = self.written - i64::from(queued);
         let mut room = self.capacity.saturating_sub(queued);
         while room > 0 && !self.exhausted {
-            if self.pending.is_none() {
-                self.pending = self.decoder.next_frame()?;
+            if self.offset == self.pending.len() {
+                let Some(block) = self.stream.next_block()? else {
+                    self.exhausted = true;
+                    break;
+                };
+                self.pending = block;
+                self.offset = 0;
             }
-            let Some(frame) = self.pending.as_ref() else {
-                self.exhausted = true;
-                break;
-            };
-            let offset = self.written - sample_at(frame.pts_us);
-            let len = (frame.samples.len() / CHANNELS) as i64;
-            if offset >= len {
-                self.pending = None;
-                continue;
-            }
-            let available = if offset < 0 { -offset } else { len - offset };
-            let count = i64::from(room).min(available) as u32;
+            let available = (self.pending.len() - self.offset) / CHANNELS;
+            let count = room.min(available as u32);
             // SAFETY: count <= free WASAPI frames. Every frame contains two
-            // f32 values. Gaps are silent; overlaps are trimmed at the cursor.
+            // f32 values and pending contains at least that many samples.
             unsafe {
                 let dst = self.renderer.GetBuffer(count).map_err(|e| e.to_string())?;
                 let samples = count as usize * CHANNELS;
-                if offset < 0 || self.gain == 0.0 {
+                if self.gain == 0.0 {
                     std::ptr::write_bytes(dst, 0, samples * size_of::<f32>());
                 } else {
-                    let src = frame.samples.as_ptr().add(offset as usize * CHANNELS);
+                    let src = self.pending.as_ptr().add(self.offset);
                     let out = dst.cast::<f32>();
                     if self.gain == 1.0 {
                         std::ptr::copy_nonoverlapping(src, out, samples);
@@ -169,12 +167,10 @@ impl Audio {
                     .map_err(|e| e.to_string())?;
             }
             room -= count;
+            self.offset += count as usize * CHANNELS;
             self.written += i64::from(count);
         }
-        Ok(
-            (!self.exhausted || self.written > played)
-                .then(|| played * 1_000_000 / i64::from(RATE)),
-        )
+        Ok((!self.exhausted || self.written > played).then(|| self.stream.media_time_us(played)))
     }
 }
 

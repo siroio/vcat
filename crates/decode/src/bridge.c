@@ -135,18 +135,58 @@ static int open_codec(Input *d, const AVCodec *codec, ID3D11Device *device) {
     return avcodec_open2(ctx, codec, NULL);
 }
 
-// Requesting a decoder excludes tracks for which FFmpeg has no audio codec.
-static int select_audio(AVFormatContext *file, int video, const AVCodec **codec) {
-    return av_find_best_stream(file, AVMEDIA_TYPE_AUDIO, -1, video >= 0 ? video : -1, codec, 0);
+// Keep the menu and one-based track selection in the same order. Skip
+// unplayable tracks, which otherwise shift the numbers presented to users.
+static int next_audio(AVFormatContext *file, int from, const AVCodec **codec) {
+    for (unsigned i = from; i < file->nb_streams; ++i) {
+        const AVCodecParameters *params = file->streams[i]->codecpar;
+        if (params->codec_type == AVMEDIA_TYPE_AUDIO && params->sample_rate > 0 &&
+            params->ch_layout.nb_channels > 0) {
+            *codec = avcodec_find_decoder(params->codec_id);
+            if (*codec)
+                return (int)i;
+        }
+    }
+    return AVERROR_STREAM_NOT_FOUND;
+}
+
+static int select_audio(AVFormatContext *file, int video, int *track, const AVCodec **codec) {
+    int preferred = *track ? -1 : av_find_best_stream(file, AVMEDIA_TYPE_AUDIO, -1,
+                                                      video >= 0 ? video : -1, codec, 0);
+    int index = -1;
+    for (int n = 1;; ++n) {
+        index = next_audio(file, index + 1, codec);
+        if (index < 0)
+            return index;
+        if (n == *track || index == preferred || (!*track && preferred < 0)) {
+            *track = n;
+            return index;
+        }
+    }
 }
 
 int vcat_has_audio(const Input *d) {
     const AVCodec *codec = NULL;
-    return select_audio(d->file, d->stream->index, &codec) >= 0;
+    return next_audio(d->file, 0, &codec) >= 0;
+}
+
+int vcat_audio_info(const Input *d, int from, const char **language, const char **title,
+                    const char **name) {
+    const AVCodec *codec = NULL;
+    int index = next_audio(d->file, from, &codec);
+    if (index < 0)
+        return 0;
+    AVDictionary *metadata = d->file->streams[index]->metadata;
+    const AVDictionaryEntry *lang = av_dict_get(metadata, "language", NULL, 0);
+    const AVDictionaryEntry *label = av_dict_get(metadata, "title", NULL, 0);
+    *language = lang ? lang->value : "";
+    *title = label ? label->value : "";
+    *name = codec->name;
+    return index + 1;
 }
 
 int vcat_open(Input **out, const char *path, ID3D11Device *device, int rate,
-              int64_t *duration_us, double *fps) {
+              int *track, int64_t *duration_us, double *fps) {
     Input *d = *out = av_mallocz(sizeof(*d));
     if (!d)
         return AVERROR(ENOMEM);
@@ -161,7 +201,7 @@ int vcat_open(Input **out, const char *path, ID3D11Device *device, int rate,
         return ret;
     const AVCodec *codec = NULL;
     int video = av_find_best_stream(d->file, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
-    int index = rate ? select_audio(d->file, video, &codec) : video;
+    int index = rate ? select_audio(d->file, video, track, &codec) : video;
     if (index < 0)
         return index;
     AVStream *stream = d->stream = d->file->streams[index];
