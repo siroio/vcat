@@ -7,12 +7,12 @@ use windows::{
     Win32::{
         Foundation::{E_FAIL, E_INVALIDARG, HMODULE, HWND},
         Graphics::{
-            Direct3D::{Fxc::D3DCompile, *},
+            Direct3D::*,
             Direct3D11::*,
             Dxgi::{Common::*, *},
         },
     },
-    core::{Error, Interface, PCSTR, Result, s},
+    core::{Error, Interface, Result},
 };
 
 const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -246,10 +246,10 @@ impl Gpu {
                 .cast::<ID3D11Multithread>()?
                 .SetMultithreadProtected(true)
         };
-        let vs = compile(s!("vertex"), s!("vs_4_0"))?;
-        let ps = compile(s!("pixel"), s!("ps_4_0"))?;
-        let vertex = create(|out| unsafe { device.CreateVertexShader(&vs, None, Some(out)) })?;
-        let pixel = create(|out| unsafe { device.CreatePixelShader(&ps, None, Some(out)) })?;
+        let vs = include_bytes!(concat!(env!("OUT_DIR"), "/vertex.cso"));
+        let ps = include_bytes!(concat!(env!("OUT_DIR"), "/pixel.cso"));
+        let vertex = create(|out| unsafe { device.CreateVertexShader(vs, None, Some(out)) })?;
+        let pixel = create(|out| unsafe { device.CreatePixelShader(ps, None, Some(out)) })?;
         let sampler_desc = D3D11_SAMPLER_DESC {
             Filter: D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
             AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -456,38 +456,6 @@ fn make_device(driver: D3D_DRIVER_TYPE, flags: D3D11_CREATE_DEVICE_FLAG) -> Resu
             None,
         )
     })
-}
-
-fn compile(entry: PCSTR, profile: PCSTR) -> Result<Vec<u8>> {
-    const SOURCE: &[u8] = include_bytes!("video.hlsl");
-    let mut errors = None;
-    let code = create(|out| unsafe {
-        D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
-            s!("video.hlsl"),
-            None,
-            None,
-            entry,
-            profile,
-            0,
-            0,
-            out,
-            Some(&mut errors),
-        )
-    });
-    let bytes = |blob: ID3DBlob| unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
-            .to_vec()
-    };
-    match (code, errors) {
-        (Ok(blob), _) => Ok(bytes(blob)),
-        (Err(error), Some(log)) => Err(Error::new(
-            error.code(),
-            String::from_utf8_lossy(&bytes(log)),
-        )),
-        (Err(error), None) => Err(error),
-    }
 }
 
 #[cfg(test)]
