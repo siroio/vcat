@@ -117,6 +117,20 @@ struct Session {
 
 impl Session {
     fn start() -> Self {
+        let mut cfg = Config::default();
+        cfg.autoplay = false;
+        cfg.resume = false;
+        cfg.audio_track = Track::Off;
+        cfg.frame_limit_mib = 2;
+        cfg.plugins = vec!["compare".into()];
+        Self::with_config(cfg)
+    }
+
+    fn with_config(cfg: Config) -> Self {
+        Self::with_size(cfg, 400, 300)
+    }
+
+    fn with_size(cfg: Config, width: u32, height: u32) -> Self {
         // No WS_VISIBLE or activation. Keep pumping until the worker has
         // destroyed the child window, including during synchronous requests.
         let parent = unsafe {
@@ -127,8 +141,8 @@ impl Session {
                 WS_POPUP,
                 0,
                 0,
-                400,
-                300,
+                width as i32,
+                height as i32,
                 None,
                 None,
                 None,
@@ -136,13 +150,7 @@ impl Session {
             )
             .unwrap()
         };
-        let mut cfg = Config::default();
-        cfg.autoplay = false;
-        cfg.resume = false;
-        cfg.audio_track = Track::Off;
-        cfg.frame_limit_mib = 2;
-        cfg.plugins = vec!["compare".into()];
-        let handle = Handle::start(parent.0 as isize, cfg, None, Some((0, 400, 300)));
+        let handle = Handle::start(parent.0 as isize, cfg, None, Some((0, width, height)));
         Self { parent, handle }
     }
 
@@ -212,6 +220,208 @@ impl Drop for Session {
     }
 }
 
+// One record per completed step. Polling the UI snapshot could itself skip
+// a presentation when the test runner is descheduled for more than a frame.
+pub(super) struct Presentation {
+    at: Instant,
+    count: u32,
+    frame: Option<u64>,
+    position: (i64, usize),
+    history: usize,
+    local: u64,
+}
+
+impl Presentation {
+    pub(super) fn read(player: &super::Player) -> Self {
+        let display = player.display.as_ref().unwrap();
+        let movie = player.movie.as_ref().unwrap();
+        let sample = movie.current().unwrap();
+        Self {
+            at: Instant::now(),
+            count: display.present_count().unwrap(),
+            frame: sample.number,
+            position: (sample.us, sample.occurrence()),
+            history: movie.history.extra_bytes(),
+            local: display.memory_budget().map_or(0, |m| m.usage_bytes),
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires VCAT_REVERSE_PROBE with a constant frame rate and at least 171 frames"]
+fn measure_rewind_hold() {
+    let clip = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let rate = env::var("VCAT_REVERSE_FPS")
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    let from = env::var("VCAT_REVERSE_FROM").unwrap();
+    let start: u64 = env::var("VCAT_REVERSE_START")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(171);
+    let steps: u64 = env::var("VCAT_REVERSE_STEPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(150);
+    // Use the source time base independently of vcat's timestamp index.
+    let source = env::var("VCAT_REVERSE_SOURCE").unwrap_or_else(|_| "30".into());
+    let (num, den) = source.split_once('/').unwrap_or((&source, "1"));
+    let num = num.parse::<u64>().unwrap();
+    let den = den.parse::<u64>().unwrap();
+    assert!(start > steps && steps > 3 && num > 0 && den > 0 && rate > 0);
+    let pts = |n: u64| (((n - 1) * 1_000_000 * den + num / 2) / num) as i64;
+    let id = format!("rewind-test-{}", process::id());
+    if env::var_os(CHILD).is_none() {
+        let dir = env::temp_dir().join(&id);
+        fs::create_dir(&dir).unwrap();
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "player::tests::measure_rewind_hold",
+                "--nocapture",
+            ])
+            .env(CHILD, &dir)
+            .env("VCAT_INSTANCE", &id)
+            .env("VCAT_CONFIG", dir.join("config.toml"))
+            .creation_flags(0x08000000)
+            .output()
+            .unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success() && output.stderr.windows(5).any(|w| w == b"held="));
+        return;
+    }
+    assert!(
+        env::var("VCAT_INSTANCE")
+            .unwrap()
+            .starts_with("rewind-test-")
+    );
+    let mut cfg = Config::default();
+    cfg.autoplay = false;
+    cfg.auto_next = false;
+    cfg.audio_track = Track::Off;
+    cfg.resume = false;
+    cfg.backstep_rate = rate;
+    let limit = cfg.frame_limit_mib * 1024 * 1024;
+    // Exercise the shader and swap chain at full UHD resolution too.
+    let p = Session::with_size(cfg, 3840, 2160);
+    p.run(&format!("open {}", clip.display()));
+    p.frame(1, 0);
+    match from.as_str() {
+        "play" | "review" => {
+            if from == "review" {
+                p.run("panel review");
+            }
+            p.run("play");
+            if pts(start) > 8_000_000 {
+                p.until(|s| s.position >= pts(start) / 2);
+            }
+            p.until(|s| s.frame.is_some_and(|n| n >= start));
+            p.run("pause");
+        }
+        "step" => {
+            p.run(&format!("frame-step {}", start - 1));
+            p.frame(start, pts(start));
+        }
+        "seek" => {
+            p.run(&format!("frame-seek {start}"));
+            p.frame(start, pts(start));
+        }
+        "time" => {
+            p.run(&format!("seek {:.6}", pts(start) as f64 / 1e6));
+            p.until(|s| s.position == pts(start));
+            assert_eq!(p.run("get indexed-frames"), "0");
+        }
+        _ => panic!("unexpected start mode"),
+    }
+    // The OS can deschedule the polling thread across the target picture.
+    // Freeze and validate the real starting point before issuing the press.
+    let paused = p.handle.snapshot();
+    let actual_start = if from == "time" {
+        start
+    } else {
+        paused.frame.unwrap()
+    };
+    assert!(actual_start >= start && actual_start <= start + num / den / 2);
+    assert_eq!(paused.position, pts(actual_start));
+    let start = actual_start;
+    let (tx, rx) = mpsc::channel();
+    p.handle.tx.send(Action::ObserveRewind(tx)).unwrap();
+    let baseline = rx.recv_timeout(LIMIT).expect("initial presentation");
+    assert_eq!(baseline.position, (pts(start), 0));
+    if from != "time" {
+        assert_eq!(baseline.frame, Some(start));
+    }
+    let mut count = baseline.count;
+    let key = Instant::now();
+    p.handle.rewind(true);
+    let mut points = Vec::new();
+    for n in (start - steps..start).rev() {
+        let deadline = Instant::now() + LIMIT;
+        let sample = loop {
+            p.pump();
+            match rx.recv_timeout(Duration::from_millis(1)) {
+                Ok(s) => break s,
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => (),
+                _ => panic!("waiting for {n}: {}", p.handle.snapshot().status()),
+            }
+        };
+        assert_eq!(sample.count.wrapping_sub(count), 1, "DXGI before frame {n}");
+        count = sample.count;
+        if from != "time" || sample.frame.is_some() {
+            assert_eq!(sample.frame, Some(n));
+        }
+        assert_eq!(sample.position, (pts(n), 0));
+        assert!(sample.history <= limit);
+        if env::var_os("VCAT_REVERSE_TRACE").is_some() {
+            eprintln!(
+                "n={n} frame={} time={:.2?} gpu={} cache={}",
+                sample.count,
+                sample.at - key,
+                sample.local,
+                sample.history
+            );
+        }
+        points.push(sample);
+    }
+    p.handle.rewind(false);
+    p.run("get position");
+    if from == "time" {
+        assert_eq!(p.run("get indexed-frames"), "0");
+    }
+    assert!(rx.try_recv().is_err(), "continued after release");
+    let first = points[0].at - key;
+    let initial = points[1].at - points[0].at;
+    let duration = points.last().unwrap().at - points[1].at;
+    let actual = (steps - 2) as f64 / duration.as_secs_f64();
+    let mut gaps = Vec::new();
+    for (i, pair) in points.windows(2).enumerate() {
+        if i == 0 {
+            continue;
+        }
+        let gap = pair[1].at - pair[0].at;
+        if gap > Duration::from_secs_f64(1.5 / rate as f64) {
+            eprintln!("slow step {} {gap:.2?}", i + 2);
+        }
+        gaps.push(gap);
+    }
+    gaps.sort_unstable();
+    let pct = |p| gaps[(gaps.len() - 1) * p / 100];
+    eprintln!(
+        "held={rate}-{from} start={start} accepted={}/{} fps={actual:.3} elapsed={duration:.3?} tap={first:.2?} delay={initial:.2?} intervals={:.2?}/{:.2?}/{:.2?} history={} local={}",
+        points.len(),
+        steps,
+        pct(50),
+        pct(95),
+        pct(100),
+        points.iter().map(|p| p.history).max().unwrap(),
+        points.iter().map(|p| p.local).max().unwrap()
+    );
+    assert!(actual >= 0.985 * f64::from(rate), "held cadence too slow");
+}
+
 fn exercise(dir: &Path) {
     let first = dir.join("第2話.mp4");
     let second = dir.join("第10話.mkv");
@@ -251,6 +461,48 @@ fn exercise(dir: &Path) {
     assert!(p.send("get markers").is_err());
     assert!(p.run("get chapters").is_empty());
     fs::write(&marker_path, "").unwrap();
+
+    // Drive the same press/release messages as GPUI, with no OS key repeat.
+    p.run("seek 0");
+    p.run("frame-step 80");
+    p.handle.rewind(true);
+    p.handle.rewind(false);
+    assert_eq!(p.run("get position"), "3.160000");
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(p.run("get position"), "3.160000");
+    p.handle.rewind(true);
+    assert_eq!(p.run("get position"), "3.120000");
+    p.until(|s| s.position <= 3_000_000);
+    p.handle.rewind(false);
+    let released = p.run("get position");
+    thread::sleep(Duration::from_millis(130));
+    assert_eq!(p.run("get position"), released);
+    p.handle.rewind(true);
+    p.run("frame-step 1");
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(p.run("get position"), released);
+    p.handle.rewind(false);
+
+    // One IPC command drives the same clock, even if a script polls status.
+    p.run("seek 0");
+    p.run("frame-step 80");
+    p.run("rewind on");
+    p.run("rewind on");
+    assert_eq!(p.run("get position"), "3.160000");
+    assert_eq!(p.run("get rewinding"), "true");
+    p.until(|s| s.position <= 3_040_000);
+    p.run("rewind off");
+    p.run("rewind off");
+    assert_eq!(p.run("get rewinding"), "false");
+    let stopped = p.run("get position");
+    thread::sleep(Duration::from_millis(130));
+    assert_eq!(p.run("get position"), stopped);
+    p.run("rewind on");
+    p.run("seek 0");
+    assert_eq!(p.run("get rewinding"), "false");
+    p.run("rewind on");
+    assert_eq!(p.run("get position"), "0.000000");
+    assert_eq!(p.run("get rewinding"), "false");
 
     p.run("seek 2.56");
     p.run("frame-step 1");
@@ -445,6 +697,8 @@ fn exercise_profiles(p: &Session) {
     p.run("audio-layout native");
     p.run("subtitle-delay 400");
     p.run("cache-limit 0");
+    p.run("backstep-rate 24");
+    assert_eq!(p.run("get backstep-rate"), "24");
     assert!(p.handle.snapshot().dirty);
     assert!(
         p.run("get keybinds")
@@ -468,6 +722,7 @@ fn exercise_profiles(p: &Session) {
     assert_eq!(p.run("get audio-layout"), "stereo");
     assert_eq!(p.run("get subtitle-delay"), "0");
     assert_eq!(p.run("get cache-limit"), "2");
+    assert_eq!(p.run("get backstep-rate"), "30");
     assert!(p.run("get keybinds").lines().any(|s| s == "n\tnext"));
     assert!(
         p.run("get mouse")
@@ -482,6 +737,7 @@ fn exercise_profiles(p: &Session) {
     assert_eq!(p.run("get audio-layout"), "native");
     assert_eq!(p.run("get subtitle-delay"), "400");
     assert_eq!(p.run("get cache-limit"), "0");
+    assert_eq!(p.run("get backstep-rate"), "24");
     assert!(!p.run("get keybinds").lines().any(|s| s.starts_with("n\t")));
     assert!(
         !p.run("get mouse")

@@ -522,6 +522,13 @@ fn video(owner: &View, open: bool, cx: &Context<Settings>) -> Vec<AnyElement> {
         ),
         rule(),
         stepper(
+            "逆送りの速さ",
+            format!("{} コマ/秒", cfg.backstep_rate),
+            Command::BackstepRate((cfg.backstep_rate - 1).max(1)),
+            Command::BackstepRate((cfg.backstep_rate + 1).min(1000)),
+            cx,
+        ),
+        stepper(
             "コマ履歴の上限",
             format!("{limit} MiB"),
             Command::CacheLimit(limit.saturating_sub(32)),

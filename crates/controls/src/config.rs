@@ -68,7 +68,7 @@ impl Default for Config {
             repeat: crate::Repeat::Off,
             frame_limit_mib: 128,
             step_rate: 30,
-            backstep_rate: 15,
+            backstep_rate: 30,
             hwdec: true,
             plugins: Vec::new(),
             profile: DEFAULT_PROFILE.into(),
@@ -310,6 +310,13 @@ fn track(v: &toml_edit::Item) -> Result<Track, String> {
 mod tests {
     use super::*;
     use crate::Command;
+
+    #[test]
+    fn reverse_rate_can_follow_thirty_or_twenty_four_frame_footage() {
+        assert_eq!(Config::default().backstep_rate, 30);
+        let config: Config = "frame.backstep_rate = 24".parse().unwrap();
+        assert_eq!(config.backstep_rate, 24);
+    }
 
     #[test]
     fn overrides_keep_untouched_defaults() {

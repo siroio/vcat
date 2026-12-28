@@ -3,7 +3,7 @@
 
 use super::{Frame, Movie, Presenter, Stamp};
 use crate::history::available_history;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Duration};
 
 // A larger user-selected history can cover the first GOP scan on slower GPUs.
 // Avoid borrowing additional decoder slices when that window is already large.
@@ -45,9 +45,33 @@ fn hold_limit(capacity: usize, bytes: usize, slots: usize, available: usize) -> 
     slots.min(1 + (capacity / 2).min(spare / per_slice))
 }
 
+// During a hold or a burst the next seek may cover a whole GOP. Retain
+// references to the decoder's existing array, never allocate extra slices.
+// Reserve the full history first. Do not enlarge a reduced cache or borrow
+// more than 12 UHD NV12 (6 P010) pictures' worth of spare residency.
+fn paced_limit(capacity: usize, bytes: usize, slots: usize, available: usize) -> usize {
+    if !(5..=BORROW_WINDOW).contains(&capacity) || bytes == 0 || slots <= 1 {
+        return hold_limit(capacity, bytes, slots, available);
+    }
+    const MIB: usize = 1024 * 1024;
+    let spare = available
+        .saturating_sub(capacity.saturating_mul(bytes))
+        .min(144 * MIB);
+    let per_slice = bytes.div_ceil(MIB).saturating_mul(MIB);
+    slots.min(capacity + 2).min(spare / per_slice)
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Input {
+    #[default]
+    Idle,
+    Single,
+    Continuous,
+}
+
 #[derive(Default)]
 pub(super) struct Reverse {
-    steps: usize,
+    input: Input,
     scan: Option<Scan>,
     ready: bool,
     rejoin: bool,
@@ -82,9 +106,30 @@ impl Reverse {
     }
 }
 
+// A seek need not have a frame index. In that case only use the fast
+// path for an uninterrupted run of actual PTS, including several full
+// frames before the first borrowed slice. A fractional frame period can
+// round up or down by one microsecond. Never infer a frame number here.
+fn consecutive_after_cutoff(last: Option<Stamp>, stamp: Stamp, cutoff: i64, period: i64) -> bool {
+    if stamp.us < cutoff {
+        return true;
+    }
+    if period <= 0 || stamp.repeat != 0 {
+        return false;
+    }
+    if let Some(last) = last.filter(|s| s.us >= cutoff) {
+        stamp.us.saturating_sub(last.us).abs_diff(period) <= 1
+    } else {
+        stamp.us - cutoff <= period.saturating_add(1)
+    }
+}
+
 struct Scan {
     anchor: Stamp,
     keep_from: i64,
+    borrow_from: i64,
+    discard_before: i64,
+    expected: Option<u64>,
     slots: usize,
     last: Option<Stamp>,
     first: Option<i64>,
@@ -98,6 +143,9 @@ impl Scan {
         Self {
             anchor,
             keep_from,
+            borrow_from: keep_from,
+            discard_before: 0,
+            expected: None,
             slots,
             last: None,
             first: None,
@@ -125,7 +173,7 @@ impl Scan {
             }
             let frame = movie
                 .decoder
-                .next_frame()?
+                .next_dependency(self.discard_before)?
                 .ok_or("End of video before rewind anchor")?;
             let slots = self.slots.min(movie.decoder.rewind_slots());
             if movie.reverse.lead.len() + self.lead.len() > slots {
@@ -133,12 +181,34 @@ impl Scan {
             }
             let stamp = Stamp::next(self.last, frame.pts_us);
             self.first.get_or_insert(stamp.us);
+            if frame.pruned_prefix()
+                && self.expected.is_none()
+                && !consecutive_after_cutoff(
+                    self.last,
+                    stamp,
+                    self.discard_before,
+                    (1e6 / movie.decoder.fps()).round() as i64,
+                )
+            {
+                return Err("Irregular timestamps in rewind guard".into());
+            }
+            if stamp.us >= self.borrow_from
+                && let Some(expected) = &mut self.expected
+            {
+                if movie.known_stamp(*expected) != Some(stamp) {
+                    return Err("Dependency scan lost a picture".into());
+                }
+                *expected += 1;
+                self.discard_before = 0;
+            }
             if stamp < self.anchor {
                 // The first PTS after a seek can be a partial group. Its
                 // occurrence within the group is not yet reliable.
                 if slots > movie.reverse.lead.len()
                     && let (Some(prior), Some(previous)) = (self.candidate.take(), self.last)
                     && (self.first != Some(previous.us) || previous.us <= 0)
+                    && ((!frame.pruned_prefix() && self.expected.is_none())
+                        || previous.us >= self.borrow_from)
                     && prior.d3d11().is_some()
                 {
                     defer(
@@ -214,7 +284,11 @@ impl Movie {
                 m.usage_bytes,
             )
         });
-        hold_limit(capacity, bytes, slots, available)
+        if self.reverse.input == Input::Continuous {
+            paced_limit(capacity, bytes, slots, available)
+        } else {
+            hold_limit(capacity, bytes, slots.min(6), available)
+        }
     }
 
     pub fn set_history_budget(&mut self, bytes: usize) {
@@ -244,22 +318,74 @@ impl Movie {
         Some((stamp, number))
     }
 
+    // A long dependency scan can otherwise fill the driver's command queue
+    // with dozens of 4K decodes, delaying unrelated flips and allocating
+    // large temporary buffers. Spread the scan and the final texture copies
+    // over the display time left in the current window. Never use a timing
+    // estimate to select an actual frame.
+    pub fn preroll_interval(&self, until_step: Duration, interval: Duration) -> Duration {
+        let Some(scan) = &self.reverse.scan else {
+            return Duration::ZERO;
+        };
+        let Some(last) = scan.last else {
+            return Duration::ZERO;
+        };
+        if self.reverse.rejoin
+            || scan.at_anchor
+            || !self.decoder.hardware()
+            || (!self.reverse.lead.is_empty() && self.history.can_stage())
+        {
+            return Duration::ZERO;
+        }
+        let count = self
+            .known_number(scan.anchor)
+            .zip(self.known_number(last))
+            .and_then(|(end, at)| end.checked_sub(at))
+            .unwrap_or_else(|| {
+                let span = scan.anchor.us.saturating_sub(last.us);
+                (span as f64 * self.decoder.fps() / 1e6).ceil() as u64
+            });
+        // Leave one interval of headroom for the window change.
+        let ready = self.history.before() + self.reverse.lead.len();
+        let budget = until_step + interval * ready.saturating_sub(1).min(LOOKAHEAD) as u32;
+        (budget / count.clamp(1, u32::MAX as u64) as u32).min(Duration::from_millis(8))
+    }
+
+    pub fn prepare_rewind(&mut self) {
+        self.reverse.input = Input::Continuous;
+    }
+
+    // Preserve an incomplete scan for the next press, but stop scheduling
+    // additional decodes as soon as the key or mouse button is released.
+    pub fn suspend_rewind(&mut self) {
+        self.reverse.input = Input::Idle;
+    }
+
     pub fn preroll_pending(&self) -> bool {
         if self.reverse.rejoin {
             return self.reverse.scan.is_some();
         }
+        if self.reverse.input == Input::Idle {
+            return false;
+        }
         if let Some(scan) = &self.reverse.scan {
+            // A short decode can reach the next window while the previous
+            // one still owns its borrowed slices. Wait until the cursor frees
+            // them before decoding pictures that must survive the handoff.
+            let cutoff = if self.reverse.lead.is_empty() {
+                scan.keep_from
+            } else {
+                scan.borrow_from
+            };
             return self.history.before() == 0
                 || self.rewind_anchor().map(|(stamp, _)| stamp) != Some(scan.anchor)
                 || (!scan.at_anchor
-                    && (self.history.can_stage()
-                        || scan.last.is_none_or(|s| s.us < scan.keep_from)));
+                    && (self.history.can_stage() || scan.last.is_none_or(|s| s.us < cutoff)));
         }
         // A single tap in normal playback should not start a long GOP scan.
         // In review mode prepare as soon as the first step frees space.
-        self.reverse.steps >= if self.review_mode { 1 } else { 2 }
-            && !self.reverse.ready
-            && (self.reverse.lead.is_empty() || self.history.can_stage())
+        (self.reverse.input != Input::Single || self.review_mode)
+            && (!self.reverse.ready || !self.reverse.lead.is_empty())
             && self.history.before() <= LOOKAHEAD
             && self.history.capacity() >= 2
             && self.history.first().is_some_and(|s| s.number != Some(1))
@@ -327,6 +453,7 @@ impl Movie {
             scan
         } else {
             let slots = self.rewind_slots(display);
+            let accelerate = self.reverse.input == Input::Continuous && slots > 1;
             while self.reverse.lead.len() > slots {
                 self.reverse.lead.pop_front();
             }
@@ -334,8 +461,34 @@ impl Movie {
             let capacity = self.history.capacity();
             let keep_from = self.keep_from(anchor, number, capacity);
             self.pending = None;
-            self.decoder.seek(keep_from.saturating_sub(1))?;
-            Scan::new(anchor, keep_from, slots)
+            let start = if accelerate {
+                self.keep_from(anchor, number, capacity + slots)
+            } else {
+                keep_from
+            };
+            self.decoder.seek(start.saturating_sub(1))?;
+            let mut scan = Scan::new(anchor, keep_from, slots);
+            scan.borrow_from = start;
+            if accelerate {
+                if self.known_number(anchor).is_some() {
+                    // Check every retained PTS and occurrence against the prefix.
+                    if let Some(first) = self.known_number(Stamp {
+                        us: start,
+                        repeat: 0,
+                    }) && let Some(cutoff) = self.known_time(first.saturating_sub(4))
+                        && cutoff > 0
+                    {
+                        scan.discard_before = cutoff;
+                        scan.expected = Some(first);
+                    }
+                } else {
+                    // Without an index, require a continuous guard interval
+                    // and abandon speculative work on VFR or duplicate PTS.
+                    let guard = (5e6 / self.decoder.fps()).ceil() as i64;
+                    scan.discard_before = start.saturating_sub(guard).max(0);
+                }
+            }
+            scan
         };
         let done = scan.advance(self, display)?;
         if !done {
@@ -346,7 +499,7 @@ impl Movie {
 
     pub(super) fn stop_reversing(&mut self) {
         self.reverse.lead.clear();
-        self.reverse.steps = 0;
+        self.reverse.input = Input::Idle;
         self.reverse.ready = false;
         if let Some(scan) = self.reverse.scan.as_mut() {
             self.history.cancel_stage();
@@ -411,7 +564,11 @@ impl Movie {
                 return self.refill(stamp, false, Some(dest), display);
             }
         }
-        self.reverse.steps = self.reverse.steps.saturating_add(1);
+        self.reverse.input = match self.reverse.input {
+            Input::Idle => Input::Single,
+            Input::Single => Input::Continuous,
+            active => active,
+        };
         for _ in 0..count {
             if self.history.advance(true) {
                 self.cache_hits += 1;
@@ -425,10 +582,14 @@ impl Movie {
                 break;
             }
             let (stamp, number) = (current.stamp(), current.number);
-            // A rapid burst can outrun idle preparation. Finish the same
-            // decode, rather than seeking back to the keyframe a second time.
-            if (self.reverse.scan.is_some() || !self.reverse.lead.is_empty())
-                && !self.reverse.rejoin
+            // A burst of single-step commands can leave no idle time.
+            // Finish the existing scan or start the same window on demand.
+            if !self.reverse.rejoin
+                && (self.reverse.scan.is_some()
+                    || !self.reverse.lead.is_empty()
+                    || (count == 1
+                        && self.reverse.input == Input::Continuous
+                        && self.rewind_slots(display) > 1))
             {
                 while let Ok(done) = self.scan_one(display) {
                     if done || self.history.before() > 0 {
@@ -440,15 +601,33 @@ impl Movie {
                     continue;
                 }
             }
-            let steps = self.reverse.steps;
+            let input = self.reverse.input;
             self.refill(stamp, true, number, display)?;
-            self.reverse.steps = steps;
+            self.reverse.input = input;
         }
         Ok(())
     }
 }
 
-#[cfg(test)]
+#[test]
+fn an_unindexed_dependency_scan_rejects_gaps_and_repeated_timestamps() {
+    let pts = |us| Stamp { us, repeat: 0 };
+    let valid = |prev, current| consecutive_after_cutoff(prev, current, 100_000, 33_333);
+    assert!(valid(None, pts(50_000)));
+    assert!(valid(Some(pts(40_000)), pts(133_333)));
+    assert!(valid(Some(pts(133_333)), pts(166_667)));
+    assert!(!valid(Some(pts(133_333)), pts(200_000)));
+    assert!(!valid(Some(pts(133_333)), pts(130_000)));
+    assert!(!valid(Some(pts(99_999)), pts(166_667)));
+    assert!(!valid(
+        Some(pts(133_333)),
+        Stamp {
+            us: 133_333,
+            repeat: 1
+        }
+    ));
+}
+
 #[test]
 fn borrowed_slices_respect_decoder_limits_and_reserved_memory() {
     const MIB: usize = 1024 * 1024;
@@ -463,4 +642,19 @@ fn borrowed_slices_respect_decoder_limits_and_reserved_memory() {
     assert_eq!(hold_limit(4, frame, 6, usize::MAX), 3);
     assert_eq!(hold_limit(10, frame, 2, usize::MAX), 2);
     assert_eq!(hold_limit(10, 32 * MIB, 6, usize::MAX), 3);
+}
+
+#[test]
+fn held_rewind_only_borrows_spare_slices_with_headroom() {
+    const MIB: usize = 1024 * 1024;
+    let frame = 12 * MIB;
+    assert_eq!(paced_limit(10, frame, 12, usize::MAX), 12);
+    assert_eq!(paced_limit(5, 2 * frame, 12, usize::MAX), 6);
+    assert_eq!(paced_limit(10, frame, 3, usize::MAX), 3);
+    assert_eq!(paced_limit(10, frame, 12, 144 * MIB), 2);
+    assert_eq!(paced_limit(10, frame, 12, 120 * MIB), 0);
+    assert_eq!(paced_limit(4, frame, 12, usize::MAX), 3);
+    assert_eq!(paced_limit(13, frame, 12, usize::MAX), 0);
+    assert_eq!(paced_limit(10, 0, 12, usize::MAX), 0);
+    assert_eq!(paced_limit(10, frame, 0, usize::MAX), 0);
 }

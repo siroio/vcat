@@ -1,6 +1,7 @@
 use super::{
     TRANSPORT, View,
     icons::Icon,
+    input::RewindSource,
     ruler::{clock, milliseconds},
     theme::*,
 };
@@ -156,6 +157,7 @@ impl View {
                 continue;
             }
             let hint = self.key_hint(label, command.clone());
+            let rewind = command == Command::Step(-1);
             let primary = id == "toggle";
             let lit = primary && state.playing;
             let color = if lit {
@@ -191,7 +193,20 @@ impl View {
                     .when(!enabled, |b| b.cursor_default())
                     .when(enabled, |b| {
                         b.hover(move |s| s.bg(rgb(if lit { 0xb0e2a4 } else { 0x68696c })))
-                            .on_click(cx.listener(move |v, _, w, cx| {
+                            .when(rewind, |b| {
+                                b.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|v, _, w, cx| {
+                                        v.focus.focus(w, cx);
+                                        v.begin_rewind(RewindSource::Button);
+                                    }),
+                                )
+                            })
+                            .on_click(cx.listener(move |v, event, w, cx| {
+                                if rewind && matches!(event, gpui::ClickEvent::Mouse(_)) {
+                                    v.release_back_button();
+                                    return;
+                                }
                                 v.focus.focus(w, cx);
                                 v.player.command(command.clone())
                             }))

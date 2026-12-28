@@ -1,11 +1,16 @@
 //! Capture and playback use the same spelling for keys, buttons and wheels.
 use super::{Source, View, dock::Field, pick};
 use gpui::{
-    Context, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, NavigationDirection,
+    Context, KeyDownEvent, KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, NavigationDirection,
     ScrollEvent, Window, px,
 };
 use std::time::{Duration, Instant};
 use vcat_controls::{Command, Config, Device, Dock, InputAction, Review};
+
+pub(super) enum RewindSource {
+    Key(String),
+    Button,
+}
 
 pub(super) fn chord(key: &str, modifiers: Modifiers) -> String {
     let mut text = String::new();
@@ -119,12 +124,42 @@ impl View {
         shortcut(self.cfg(), device, &action.into())
     }
 
+    pub(super) fn begin_rewind(&mut self, source: RewindSource) {
+        self.end_rewind();
+        self.rewind = Some(source);
+        self.player.rewind(true);
+    }
+
+    pub(super) fn release_back_button(&mut self) {
+        if matches!(self.rewind, Some(RewindSource::Button)) {
+            self.end_rewind();
+        }
+    }
+
+    pub(super) fn end_rewind(&mut self) {
+        if self.rewind.take().is_some() {
+            self.player.rewind(false);
+        }
+    }
+
+    pub(super) fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        if matches!(&self.rewind, Some(RewindSource::Key(key)) if *key == event.keystroke.key) {
+            self.end_rewind();
+        }
+    }
+
     pub(super) fn key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !event.is_held {
+            self.end_rewind();
+        } else if matches!(&self.rewind, Some(RewindSource::Key(key)) if *key == event.keystroke.key)
+        {
+            return;
+        }
         let key = chord(&event.keystroke.key, event.keystroke.modifiers);
         self.last_motion = Instant::now();
         // Escape always provides a way back from transient UI. Its normal
@@ -144,7 +179,13 @@ impl View {
             return;
         }
         if let Some(binding) = self.cfg().input(Device::Keyboard, &key) {
-            self.perform(binding.action.clone(), event.is_held, window, cx);
+            if matches!(binding.action, InputAction::Command(Command::Step(-1))) {
+                if !event.is_held {
+                    self.begin_rewind(RewindSource::Key(event.keystroke.key.clone()));
+                }
+            } else {
+                self.perform(binding.action.clone(), event.is_held, window, cx);
+            }
         }
     }
 

@@ -35,6 +35,7 @@ struct View {
     focus: FocusHandle,
     rect: (i32, u32, u32),
     last_step: Option<Instant>,
+    rewind: Option<input::RewindSource>,
     scrub: Option<i64>,
     probe: Option<i64>,
     hover_clock: Option<(i64, Instant)>,
@@ -140,6 +141,14 @@ impl View {
         .detach();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        cx.on_blur(&focus, window, |view, _, _| view.end_rewind())
+            .detach();
+        cx.observe_window_activation(window, |view, window, _| {
+            if !window.is_window_active() {
+                view.end_rewind();
+            }
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -158,6 +167,7 @@ impl View {
             focus,
             rect: (0, 0, 0),
             last_step: None,
+            rewind: None,
             scrub: None,
             probe: None,
             hover_clock: None,
@@ -274,6 +284,7 @@ impl View {
         let old = (self.probe, self.scrub, self.volume_drag, self.hidden);
         self.hidden = false;
         if !event.dragging() {
+            self.release_back_button();
             self.scrub = None;
             self.volume_drag = None;
             self.drag_pan = None;
@@ -314,6 +325,7 @@ impl View {
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_back_button();
         self.drag_pan = None;
         if self.drag_split.is_some() {
             self.place_split(event.position.x.into(), window);
@@ -417,12 +429,15 @@ impl Render for View {
         surface()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            .on_key_up(cx.listener(Self::key_up))
+            .on_modifiers_changed(cx.listener(|view, _, _, _| view.end_rewind()))
             .on_scroll(cx.listener(Self::wheel))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|v, _, _, cx| {
+                    v.release_back_button();
                     v.volume_drag = None;
                     v.drag_pan = None;
                     v.drag_split = None;

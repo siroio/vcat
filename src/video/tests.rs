@@ -601,6 +601,158 @@ fn small_history_keeps_exact_neighbors_across_idle_scans_and_direction_changes()
 }
 
 #[test]
+#[ignore = "requires VCAT_REVERSE_PROBE with at least 350 frames"]
+fn measure_rewind_pixels() -> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let mut movie = Movie::open(&path, &Config::default(), display)?;
+    // Include successive pictures on both sides of common GOP boundaries.
+    let selected = [
+        11, 35, 57, 80, 115, 119, 120, 121, 122, 136, 159, 176, 179, 180, 181, 182, 187, 202, 221,
+        234, 239, 240, 241, 242, 255, 278, 291, 315, 337, 341, 349,
+    ];
+    let png = env::temp_dir().join(format!("vcat-reverse-pixels-{}.png", std::process::id()));
+    let capture = |p: &Presenter| -> Result<Vec<u8>, String> {
+        p.save_png(&png)?;
+        let data = fs::read(&png).unwrap();
+        fs::remove_file(&png).unwrap();
+        Ok(data)
+    };
+    let mut samples = Vec::new();
+    let mut stamps = vec![movie.current().unwrap().stamp()];
+    for n in 2..=350 {
+        movie.step(1, display)?;
+        stamps.push(movie.current().unwrap().stamp());
+        if selected.contains(&n) {
+            samples.push((n, capture(display)?));
+        }
+    }
+    let target = stamps[349];
+    for from_seek in [false, true] {
+        if from_seek {
+            drop(movie);
+            movie = Movie::open(&path, &Config::default(), display)?;
+            movie.seek_occurrence(target.us, target.repeat, None, display)?;
+        }
+        let mut previous = samples.iter().rev().peekable();
+        for n in (10..350).rev() {
+            movie.step(-1, display)?;
+            let current = movie.current().unwrap();
+            assert_eq!(current.stamp(), stamps[n - 1], "wrong PTS at {n}");
+            if !from_seek || current.number.is_some() {
+                assert_eq!(current.number, Some(n as u64));
+            }
+            if previous.peek().is_some_and(|(index, _)| *index == n) {
+                let (_, reference) = previous.next().unwrap();
+                assert!(
+                    capture(display)? == *reference,
+                    "pixel mismatch at frame {n}"
+                );
+            }
+            movie.prepare_rewind();
+            let mut turns = 0;
+            while movie.preroll_pending() {
+                movie.preroll(display);
+                turns += 1;
+                assert!(turns < 1000);
+            }
+        }
+        assert!(previous.next().is_none());
+        assert!(movie.preroll_hits > 0);
+        eprintln!(
+            "verified {} full-resolution images after seek={from_seek}, {} completed scans",
+            selected.len(),
+            movie.preroll_hits
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_fast_scan_keeps_the_full_next_window_while_current_slices_are_in_use() -> Result<(), String> {
+    let clip = Clip::generate("held-windows", &["-c:v", "libopenh264", "-g", "100"]);
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let movie = &mut Movie::open(&clip.0, &Config::default(), display)?;
+    let bytes = movie.current().unwrap().image.bytes();
+    movie.set_history_budget(bytes * 10);
+    movie.step(90, display)?;
+    movie.prepare_rewind();
+    let slots = movie.rewind_slots(display);
+    if slots < 2 {
+        return Ok(());
+    }
+    movie.step(-1, display)?;
+    movie.prepare_rewind();
+    movie.preroll(display);
+    movie.suspend_rewind();
+    assert!(
+        !movie.preroll_pending(),
+        "release must stop speculative decoding"
+    );
+    movie.step(1, display)?;
+    at(movie, 91, 90 * 40_000, 0);
+    let mut windows = 0;
+    for n in (26..=90).rev() {
+        movie.step(-1, display)?;
+        movie.prepare_rewind();
+        let before = movie.prerolls;
+        let mut turns = 0;
+        while movie.preroll_pending() {
+            movie.preroll(display);
+            turns += 1;
+            assert!(
+                turns < 150,
+                "idle work should stop when the next window is full"
+            );
+            assert!(movie.reverse.retained() <= slots);
+            assert!(movie.history.extra_bytes() <= 10 * bytes);
+        }
+        at(movie, n, (n - 1) as i64 * 40_000, 0);
+        if movie.prerolls > before {
+            assert_eq!(movie.history.before(), 10);
+            assert_eq!(
+                movie.reverse.retained(),
+                slots,
+                "short window before frame {n}"
+            );
+            windows += 1;
+        }
+    }
+    assert!(windows >= 2);
+    Ok(())
+}
+
+#[test]
+fn repeated_backsteps_share_the_held_window_even_without_idle_time() -> Result<(), String> {
+    let clip = Clip::generate("burst", &["-c:v", "libopenh264", "-g", "100"]);
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let movie = &mut Movie::open(&clip.0, &Config::default(), display)?;
+    let bytes = movie.current().unwrap().image.bytes();
+    movie.set_history_budget(10 * bytes);
+    movie.step(90, display)?;
+    movie.prepare_rewind();
+    let slots = movie.rewind_slots(display);
+    movie.suspend_rewind();
+    for n in (26..=90).rev() {
+        movie.step(-1, display)?;
+        at(movie, n, (n - 1) as i64 * 40_000, 0);
+        if n == 90 {
+            assert!(!movie.preroll_pending(), "a single tap must stay cheap");
+        } else if n == 89 {
+            assert_eq!(movie.rewind_slots(display), slots);
+        }
+        assert!(movie.history.extra_bytes() <= bytes * 10);
+        assert!(movie.reverse.retained() <= movie.decoder.rewind_slots());
+    }
+    movie.step(1, display)?;
+    at(movie, 27, 26 * 40_000, 0);
+    Ok(())
+}
+
+#[test]
 fn only_review_playback_retains_a_larger_window_and_never_exceeds_the_budget() -> Result<(), String>
 {
     let clip = Clip::generate("review-history", &["-c:v", "ffv1", "-g", "40"]);
@@ -633,6 +785,9 @@ fn measure_rewind() -> Result<(), String> {
     let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
     let parent = Hidden::new()?;
     let display = &mut parent.presenter()?;
+    if env::var_os("VCAT_REVERSE_UHD").is_some() {
+        display.resize(0, 0, 3840, 2160)?;
+    }
     eprintln!(
         "DXGI adapter {}",
         adapter_description(display).map_err(|e| e.to_string())?
@@ -695,6 +850,8 @@ fn measure_rewind() -> Result<(), String> {
     let mut latency = Vec::new();
     let mut worst_command = Duration::ZERO;
     let mut worst_idle = Duration::ZERO;
+    let trace = env::var_os("VCAT_REVERSE_TRACE").is_some();
+    let initial_count = display.present_count()?;
     let mut submitted = Vec::new();
     let mut pending: Option<Instant> = None;
     let start = Instant::now();
@@ -727,6 +884,9 @@ fn measure_rewind() -> Result<(), String> {
             }
             thread::sleep(due.saturating_duration_since(Instant::now()));
         }
+        if trace && pending.is_some() {
+            eprintln!("superseded step {}", i - 1);
+        }
         let before = Instant::now();
         movie.step(-1, display)?;
         let elapsed = before.elapsed();
@@ -739,7 +899,7 @@ fn measure_rewind() -> Result<(), String> {
             submitted.push(if rate == 0 { elapsed } else { due.elapsed() });
             None
         };
-        if ms > 20.0 || movie.refills > prev {
+        if trace || ms > 20.0 || movie.refills > prev {
             eprintln!(
                 "-{i}: {ms:.2}ms cmd={:.2?} available={} fills={} prepared={}",
                 before.elapsed(),
@@ -819,6 +979,14 @@ fn measure_rewind() -> Result<(), String> {
         movie.prerolls,
         movie.preroll_hits
     );
+    if matches!(rate, 24..=30) {
+        assert_eq!(display.present_count()?.wrapping_sub(initial_count), 150);
+        assert_eq!(
+            submitted.len(),
+            150,
+            "a reverse step was superseded before presentation"
+        );
+    }
     movie.step(150, display)?;
     let before = Instant::now();
     movie.step(-150, display)?;

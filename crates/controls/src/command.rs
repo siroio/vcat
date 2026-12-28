@@ -153,6 +153,8 @@ pub enum Command {
     Resume(bool),
     Hwdec(bool),
     CacheLimit(usize),
+    BackstepRate(u32),
+    Rewind(bool),
     SaveSettings,
     Settings(Option<usize>),
     Bind(Device, String, String),
@@ -316,6 +318,13 @@ fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
                 .filter(|n| *n <= usize::MAX / 1048576)
                 .ok_or("expected a valid MiB limit")?,
         ),
+        ("rewind", Some(n)) => Rewind(toggle(n)?),
+        ("backstep-rate", Some(n)) => BackstepRate(
+            n.parse()
+                .ok()
+                .filter(|n| (1..=1000).contains(n))
+                .ok_or("backstep-rate must be 1..1000")?,
+        ),
         ("save-settings", None) => SaveSettings,
         ("settings", None | Some("playback")) => Settings(Some(0)),
         ("settings", Some("video")) => Settings(Some(1)),
@@ -418,6 +427,8 @@ impl Command {
             AutoNext(v) => format!("auto-next {}", if *v { "on" } else { "off" }),
             Resume(v) => format!("resume {}", if *v { "on" } else { "off" }),
             CacheLimit(n) => format!("cache-limit {n}"),
+            BackstepRate(n) => format!("backstep-rate {n}"),
+            Rewind(v) => format!("rewind {}", if *v { "on" } else { "off" }),
             SaveSettings => "save-settings".into(),
             Settings(None) => "settings off".into(),
             Settings(Some(i)) => format!(
@@ -559,6 +570,10 @@ mod tests {
             "auto-next on",
             "hwdec no",
             "cache-limit 0",
+            "rewind on",
+            "rewind off",
+            "backstep-rate 24",
+            "backstep-rate 30",
             "tone-mapping auto",
             "native-hdr on",
             "save-settings",
@@ -590,6 +605,11 @@ mod tests {
             "native-hdr auto",
             "settings exit",
             "cache-limit -1",
+            "rewind",
+            "rewind backwards",
+            "backstep-rate 0",
+            "backstep-rate 1001",
+            "backstep-rate 29.97",
         ] {
             assert!(parse_command(input).is_err(), "{input}");
         }

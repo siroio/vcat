@@ -326,11 +326,18 @@ impl Movie {
         self.history.current()
     }
     pub fn show(&mut self, display: &mut Presenter) -> Result<(), String> {
+        self.draw(display, false)
+    }
+    fn draw(&mut self, display: &mut Presenter, ordered: bool) -> Result<(), String> {
         if self.companion.is_some() {
             self.sync_comparison(display)?;
         }
         if let Some(s) = self.current() {
-            display.show(&s.image)?;
+            if ordered {
+                display.show_ordered(&s.image)?;
+            } else {
+                display.show(&s.image)?;
+            }
         }
         Ok(())
     }
@@ -584,7 +591,7 @@ impl Movie {
             self.step_forward(count, display)?;
         }
         // A multi-frame command has exactly one visible destination.
-        self.show(display)
+        self.draw(display, delta == -1)
     }
 
     fn step_forward(&mut self, mut count: usize, display: &mut Presenter) -> Result<(), String> {

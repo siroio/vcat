@@ -2,6 +2,7 @@ mod preferences;
 mod preview;
 mod recovery;
 mod review;
+mod rewind;
 #[cfg(test)]
 mod tests;
 use crate::{
@@ -12,6 +13,7 @@ use preview::Preview;
 use recovery::Recovery;
 pub use review::ReviewInfo;
 use review::ReviewState;
+use rewind::Rewind;
 use std::{
     path::PathBuf,
     sync::{
@@ -28,6 +30,7 @@ use vcat_render::{MemoryBudget, Presenter};
 pub struct Snapshot {
     pub file: String,
     pub playing: bool,
+    pub rewinding: bool,
     pub position: i64,
     pub duration: i64,
     pub frame: Option<u64>,
@@ -127,6 +130,8 @@ impl Snapshot {
             "auto-next" => cfg.auto_next.to_string(),
             "autoplay" => cfg.autoplay.to_string(),
             "cache-limit" => cfg.frame_limit_mib.to_string(),
+            "backstep-rate" => cfg.backstep_rate.to_string(),
+            "rewinding" => self.rewinding.to_string(),
             "file" => self.file.clone(),
             "state" => if self.file.is_empty() {
                 "idle"
@@ -310,6 +315,8 @@ impl Snapshot {
             "auto-next",
             "autoplay",
             "cache-limit",
+            "backstep-rate",
+            "rewinding",
             "hwdec",
             "volume",
             "muted",
@@ -341,6 +348,8 @@ enum Action {
     #[cfg(test)]
     InvalidateAudio,
     Command(Command, Option<Sender<Answer>>),
+    #[cfg(test)]
+    ObserveRewind(Sender<tests::Presentation>),
     FrameNumbers(bool),
     Preview(Option<(i64, f32)>),
     Resize(i32, u32, u32),
@@ -368,6 +377,9 @@ impl Handle {
             let config = Arc::new(config);
             let mut player = Player {
                 movie: None,
+                rewind: None,
+                #[cfg(test)]
+                observer: None,
                 recovery: Recovery::default(),
                 skipped: 0,
                 dock: Dock::Off,
@@ -432,6 +444,9 @@ impl Handle {
         let tx = self.tx.clone();
         move || tx.send(Action::Command(Command::Quit, None)).is_err()
     }
+    pub fn rewind(&self, down: bool) {
+        self.command(Command::Rewind(down));
+    }
     pub fn command(&self, cmd: Command) {
         let _ = self.tx.send(Action::Command(cmd, None));
     }
@@ -471,6 +486,9 @@ impl Drop for Handle {
 }
 
 struct Player {
+    rewind: Option<Rewind>,
+    #[cfg(test)]
+    observer: Option<Sender<tests::Presentation>>,
     dock: Dock,
     frame_numbers: bool,
     review: ReviewState,
@@ -503,6 +521,7 @@ impl Player {
     fn snapshot(&self) -> Snapshot {
         let mut snapshot = Snapshot {
             error: self.last_error.clone(),
+            rewinding: self.rewind.is_some(),
             skipped: self.skipped,
             gpu: self.gpu,
             volume: self.config.volume,
@@ -967,6 +986,9 @@ impl Player {
             AutoNext(value) => Arc::make_mut(&mut self.config).auto_next = value,
             Autoplay(value) => Arc::make_mut(&mut self.config).autoplay = value,
             Hwdec(value) => Arc::make_mut(&mut self.config).hwdec = value,
+            BackstepRate(rate) => Arc::make_mut(&mut self.config).backstep_rate = rate,
+            Rewind(true) => return self.start_rewind(),
+            Rewind(false) => self.stop_rewind(),
             CacheLimit(mib) => {
                 if self
                     .review
@@ -1121,17 +1143,22 @@ impl Player {
         }
         let result = self.execute(cmd);
         if !query {
-            self.last_error = result.as_ref().err().cloned().unwrap_or_default();
-            if let Err(err) = &result {
-                eprintln!("{err}");
-            }
-            self.poll_subtitles();
-            self.update();
+            self.publish_result(&result);
         }
         if let Some(tx) = reply {
             let _ = tx.send(result);
         }
     }
+
+    fn publish_result(&mut self, result: &Answer) {
+        self.last_error = result.as_ref().err().cloned().unwrap_or_default();
+        if let Err(err) = result {
+            eprintln!("{err}");
+        }
+        self.poll_subtitles();
+        self.update();
+    }
+
     fn run(&mut self, rx: Receiver<Action>) {
         self.update();
         let mut checked = Instant::now();
@@ -1194,7 +1221,7 @@ impl Player {
                     }
                 }
             }
-            if self.movie.as_ref().is_some_and(Movie::preroll_pending) {
+            if self.rewind.is_some() || self.movie.as_ref().is_some_and(Movie::preroll_pending) {
                 delay = Duration::ZERO
             } else if self.review.map.target.is_some() || self.preview.active() {
                 delay = delay.min(Duration::from_millis(6))
@@ -1244,7 +1271,15 @@ impl Player {
                         self.update();
                     }
                 }
+                #[cfg(test)]
+                Ok(Action::ObserveRewind(tx)) => {
+                    tx.send(tests::Presentation::read(self)).unwrap();
+                    self.observer = Some(tx);
+                }
                 Ok(Action::Command(cmd, reply)) => {
+                    if !matches!(cmd, Command::Get(_) | Command::Status | Command::Rewind(_)) {
+                        self.stop_rewind();
+                    }
                     let quit = cmd == Command::Quit;
                     self.dispatch(cmd, reply);
                     if quit {
@@ -1257,7 +1292,9 @@ impl Player {
                     break;
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    if let Some(m) = &mut self.movie
+                    if self.rewind.is_some() {
+                        self.repeat_rewind();
+                    } else if let Some(m) = &mut self.movie
                         && m.preroll_pending()
                     {
                         m.preroll(self.display.as_mut().unwrap());
