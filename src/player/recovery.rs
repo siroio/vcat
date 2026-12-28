@@ -99,8 +99,31 @@ impl Player {
             cfg.hwdec = false;
         }
         let mut movie = Movie::open(path, &cfg, &mut output)?;
+        let mut retained = false;
+        if old.companion.is_none()
+            && let Some(pin) = info.reference
+        {
+            retained = movie
+                .seek_occurrence(pin.us, pin.occurrence, pin.number, &mut output)
+                .is_ok()
+                && output.pin_reference().is_ok();
+        }
         if let Some((us, k, n)) = stamp {
             movie.seek_occurrence(us, k, n, &mut output)?;
+        }
+        if let Some(b) = &old.companion {
+            retained = movie.compare_file(&b.path, &cfg, &mut output).is_ok()
+                && (b.offset == 0 || movie.compare_offset(b.offset, &mut output).is_ok());
+        }
+        if retained && let Some(pin) = info.reference {
+            movie.comparison_visible(pin.visible, &mut output)?;
+            output.comparison_mode(
+                pin.visible.then_some(pin.split as f32 / 100.),
+                pin.difference,
+            )?;
+        } else {
+            movie.companion = None;
+            output.clear_reference()?;
         }
         movie.ended = old.ended;
         movie.retry_output = old.retry_output;
@@ -108,7 +131,9 @@ impl Player {
             output.resize(0, top, w, h)?;
         }
         self.preview = Preview::default();
-        Arc::make_mut(&mut self.review.info).reference = None;
+        if !retained {
+            Arc::make_mut(&mut self.review.info).reference = None;
+        }
         movie.audio = self.movie.as_mut().and_then(|old| old.audio.take());
         self.movie = Some(movie);
         self.display = Some(output);

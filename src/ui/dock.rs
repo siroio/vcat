@@ -708,73 +708,126 @@ impl View {
 
     fn compare_controls(&self, cx: &Context<Self>) -> Div {
         let state = &self.state;
-        let info = &state.review;
-
+        let reference = state.review.reference;
         let mut compare = group().child(
             row()
-                .gap(px(6.))
-                .child(label("基準コマ").flex_1())
-                .when_some(info.reference, |r, pin| {
-                    r.child(
-                        number(12.).text_color(rgb(SIGNAL)).child(
-                            pin.number
-                                .map_or_else(|| time_text(Some(pin.us)), |n| format!("#{n:06}")),
-                        ),
-                    )
-                })
+                .gap(px(4.))
                 .child(
-                    review_button(cx, "pin", "現在のコマを基準にする  R", Review::Pin).child(
-                        if info.reference.is_some() {
-                            "再固定"
-                        } else {
-                            "固定"
-                        },
-                    ),
+                    review_button(cx, "pin", "現在のコマを基準にする", Review::Pin)
+                        .flex_1()
+                        .child("コマを固定"),
                 )
-                .when(info.reference.is_some(), |r| {
+                .child(
+                    key("compare-open", "比較用の動画を選択")
+                        .flex_1()
+                        .child("動画を開く")
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            super::pick(cx.entity(), super::Source::Comparison, cx)
+                        })),
+                )
+                .when(reference.is_some(), |r| {
                     r.child(
-                        icon_button("unpin", "基準コマを解除", Icon::Close)
+                        icon_button("unpin", "比較を解除", Icon::Close)
                             .on_click(cx.listener(|v, _, _, _| v.review(Review::ClearReference))),
                     )
                 }),
         );
-        if let Some(pin) = info.reference {
-            let mut modes = row().gap(px(4.));
-            for (n, title) in [(0, "現在"), (50, "左右"), (100, "基準")] {
-                let active = match n {
-                    0 => !pin.visible || pin.split == 0,
-                    100 => pin.visible && pin.split == 100,
-                    _ => pin.visible && pin.split > 0 && pin.split < 100,
-                };
-                let cmd = if n == 0 {
-                    Review::HideComparison
-                } else {
-                    Review::Compare(n)
-                };
-                modes = modes.child(
-                    review_button(cx, title, title, cmd)
-                        .flex_1()
-                        .when(active, |b| {
-                            b.bg(rgb(SELECTED))
-                                .text_color(rgb(ACCENT))
-                                .border_color(rgb(OUTLINE))
-                        })
-                        .child(title),
-                );
-            }
-            let hint = if state.native_hdr_active {
-                "HDR10 出力中は比較を休止します".into()
-            } else if pin.visible && pin.split > 0 && pin.split < 100 {
-                format!("基準 {}%　Shift + ドラッグで移動", pin.split)
-            } else {
-                "C で比較の表示を切り替え".into()
-            };
+        let Some(pin) = reference else { return compare };
+        if let Some(file) = &state.compare_file {
+            let name = file
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let n = state.compare_offset;
             compare = compare
-                .child(modes)
-                .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(hint));
+                .child(
+                    row()
+                        .gap(px(5.))
+                        .child(div().flex_1().min_w_0().truncate().child(name))
+                        .child(
+                            number(12.)
+                                .text_color(rgb(SUBTLE))
+                                .child(time_text(Some(pin.us))),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(label("コマ補正").flex_1())
+                        .child(
+                            review_button(
+                                cx,
+                                "compare-earlier",
+                                "参照動画を1コマ戻す",
+                                Review::CompareOffset((n - 1).max(-1000)),
+                            )
+                            .child("−"),
+                        )
+                        .child(
+                            review_button(
+                                cx,
+                                "compare-zero",
+                                "補正を解除",
+                                Review::CompareOffset(0),
+                            )
+                            .w(px(56.))
+                            .child(format!("{n:+}")),
+                        )
+                        .child(
+                            review_button(
+                                cx,
+                                "compare-later",
+                                "参照動画を1コマ進める",
+                                Review::CompareOffset((n + 1).min(1000)),
+                            )
+                            .child("+"),
+                        ),
+                );
+        } else {
+            let frame = pin
+                .number
+                .map_or_else(|| time_text(Some(pin.us)), |n| format!("#{n:06}"));
+            compare = compare.child(
+                row()
+                    .child(label("基準コマ").flex_1())
+                    .child(number(12.).text_color(rgb(SIGNAL)).child(frame)),
+            );
         }
-
-        compare
+        let visible = pin.visible && !state.native_hdr_active;
+        let mut modes = row().gap(px(4.));
+        for (title, cmd, active) in [
+            (
+                "現在",
+                Review::HideComparison,
+                !visible || (!pin.difference && pin.split == 0),
+            ),
+            (
+                "左右",
+                Review::Compare(50),
+                visible && !pin.difference && (1..100).contains(&pin.split),
+            ),
+            (
+                "基準",
+                Review::Compare(100),
+                visible && !pin.difference && pin.split == 100,
+            ),
+            ("差分", Review::Difference, visible && pin.difference),
+        ] {
+            modes = modes.child(
+                review_button(cx, title, title, cmd)
+                    .flex_1()
+                    .when(active, |b| {
+                        b.bg(rgb(SELECTED))
+                            .text_color(rgb(ACCENT))
+                            .border_color(rgb(OUTLINE))
+                    })
+                    .child(title),
+            );
+        }
+        compare.child(modes).when(state.native_hdr_active, |d| {
+            d.child(label("HDR10 出力中は比較を休止します"))
+        })
     }
     fn marker_controls(&self, panel: &Panel, cx: &Context<Self>) -> Div {
         let info = &self.state.review;

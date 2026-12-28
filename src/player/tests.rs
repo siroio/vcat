@@ -300,6 +300,66 @@ fn exercise(dir: &Path) {
     p.run("cache-limit 2");
     p.run("compare pin");
 
+    p.run("frame-seek 1");
+    p.frame(1, 0);
+    p.run(&format!("compare open {}", second.display()));
+    assert_eq!(p.run("get compare-file"), second.to_string_lossy());
+    assert_eq!(p.run("get reference-frame"), "1");
+    assert!(
+        p.send(&format!(
+            "compare open {}",
+            dir.join("missing.mp4").display()
+        ))
+        .is_err()
+    );
+    assert_eq!(p.run("get compare-file"), second.to_string_lossy());
+    p.run("compare diff");
+    assert_eq!(p.run("get compare-mode"), "diff");
+    p.run("frame-step 1");
+    assert_eq!(p.run("get reference-frame"), "2");
+    p.run("compare offset +1");
+    assert_eq!(p.run("get reference-frame"), "3");
+    assert_eq!(p.run("get reference"), "0.080000");
+    let notices = p.handle.snapshot().notice.0;
+    p.handle.tx.send(Action::RecreateVideo).unwrap();
+    p.until(|s| s.notice.0 != notices);
+    assert_eq!(p.run("get compare-mode"), "diff");
+    assert_eq!(p.run("get compare-offset"), "1");
+    assert_eq!(p.run("get reference"), "0.080000");
+    p.run("compare offset -1");
+    assert_eq!(p.run("get reference"), "0.000000");
+    p.run("compare off");
+    p.run("seek 4.40");
+    assert_eq!(p.run("get reference"), "0.000000");
+    p.run("compare toggle");
+    assert_eq!(p.run("get reference"), "4.320000");
+    assert_eq!(p.run("get compare-mode"), "diff");
+    p.run("compare 40");
+    assert_eq!(p.run("get compare-mode"), "wipe");
+    p.run("compare offset 0");
+    p.run("seek 7.96");
+    assert_eq!(p.run("get reference"), "7.920000");
+    p.run("compare offset 1000");
+    assert_eq!(p.run("get reference"), "7.920000");
+    p.run("compare offset -1000");
+    assert_eq!(p.run("get reference"), "0.000000");
+    p.run("compare offset 0");
+    p.run("seek 0");
+    p.run("play");
+    p.until(|s| s.playing && s.position > 200_000);
+    p.run("pause");
+    let snap = p.handle.snapshot();
+    assert_eq!(
+        snap.review.reference.unwrap().us,
+        snap.position / 80_000 * 80_000
+    );
+    assert!(snap.cache <= 2 * 1024 * 1024);
+    p.run("compare clear");
+    assert_eq!(p.run("get compare-file"), "");
+    assert_eq!(p.run("get reference-bytes"), "0");
+    assert!(p.send("compare offset 1").is_err());
+    p.run("compare pin");
+    p.run("compare diff");
     p.run("playlist-move 1 2");
     assert_eq!(p.run("get index"), "2");
     p.run("playlist-reverse");

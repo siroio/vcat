@@ -36,6 +36,9 @@ pub enum Review {
     SaveFrame(Option<PathBuf>),
     CopyFrame,
     Pin,
+    CompareFile(PathBuf),
+    CompareOffset(i16),
+    Difference,
     Compare(u8),
     HideComparison,
     ToggleComparison,
@@ -102,6 +105,19 @@ impl Review {
             ("snapshot", Some(p)) if !p.is_empty() => SaveFrame(Some(p.into())),
             ("copy-frame", None) => CopyFrame,
             ("compare", Some("pin")) => Pin,
+            ("compare", Some("diff")) => Difference,
+            ("compare", Some("wipe")) => Compare(50),
+            ("compare", Some(arg)) if arg.starts_with("open ") => {
+                let path = arg[5..].trim_start();
+                if path.is_empty() || path.chars().any(char::is_control) {
+                    return Err("compare open expects a video file path".into());
+                }
+                CompareFile(path.into())
+            }
+            ("compare", Some(arg)) if arg.starts_with("offset ") => CompareOffset(
+                arg[7..].trim().parse().ok().filter(|n| (-1000..=1000).contains(n))
+                    .ok_or("comparison offset must be -1000..1000 frames")?
+            ),
             ("compare", Some("off")) => HideComparison,
             ("compare", Some("toggle")) => ToggleComparison,
             ("compare", Some("clear")) => ClearReference,
@@ -109,7 +125,7 @@ impl Review {
                 n.parse::<u8>()
                     .ok()
                     .filter(|n| *n <= 100)
-                    .ok_or("compare expects pin, toggle, off, clear or 0..100 percent")?,
+                    .ok_or("compare expects open PATH, offset N, pin, toggle, off, clear, wipe, diff or 0..100")?,
             ),
             ("zoom", Some("in")) => ZoomIn,
             ("zoom", Some("out")) => ZoomOut,
@@ -181,6 +197,15 @@ impl Review {
             }
             CopyFrame => "copy-frame".into(),
             Pin => "compare pin".into(),
+            CompareFile(p) => {
+                let path = std::path::absolute(p).map_err(|e| e.to_string())?;
+                format!(
+                    "compare open {}",
+                    path.to_str().ok_or("invalid Unicode path")?
+                )
+            }
+            CompareOffset(n) => format!("compare offset {n}"),
+            Difference => "compare diff".into(),
             Compare(n) => format!("compare {n}"),
             HideComparison => "compare off".into(),
             ToggleComparison => "compare toggle".into(),
@@ -229,6 +254,10 @@ mod tests {
             "copy-frame",
             "zoom in",
             "compare pin",
+            "compare diff",
+            "compare wipe",
+            "compare offset -12",
+            r"compare open C:\比較\別の テイク.mkv",
             "compare off",
             "compare toggle",
             "compare clear",
@@ -257,6 +286,8 @@ mod tests {
         }
         for args in [
             ["loop", "0.500", "1.250"],
+            ["compare", "open", r"C:\比較\別の テイク.mkv"],
+            ["compare", "offset", "+3"],
             ["pan", "-20", "40"],
             ["playlist-move", "2", "3"],
         ] {
@@ -269,6 +300,9 @@ mod tests {
         for s in [
             "frame-seek 0",
             "compare -1",
+            "compare open ",
+            "compare offset -1001",
+            "compare offset 1001",
             "compare 101",
             "compare",
             "frame-seek -1",

@@ -38,6 +38,8 @@ pub struct Snapshot {
     pub playlist: Option<Playlist>,
     pub dock: Dock,
     pub review: Arc<ReviewInfo>,
+    pub compare_file: Option<Arc<std::path::Path>>,
+    pub compare_offset: i16,
     pub indexing: bool,
     pub indexed: u64,
     pub pending_frame: Option<u64>,
@@ -151,6 +153,18 @@ impl Snapshot {
             "loop-b" => self.review.span.b.map(seconds).unwrap_or_default(),
             "loop" => self.review.span.active.to_string(),
             "zoom" => self.review.zoom.to_string(),
+            "compare-file" => self
+                .compare_file
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            "compare-offset" => self.compare_offset.to_string(),
+            "compare-mode" => self
+                .review
+                .reference
+                .filter(|r| r.visible && !self.native_hdr_active)
+                .map_or("off", |r| if r.difference { "diff" } else { "wipe" })
+                .into(),
             "reference" => self
                 .review
                 .reference
@@ -167,7 +181,16 @@ impl Snapshot {
                 .review
                 .reference
                 .filter(|r| r.visible && !self.native_hdr_active)
-                .map_or_else(|| "off".to_owned(), |r| r.split.to_string()),
+                .map_or_else(
+                    || "off".to_owned(),
+                    |r| {
+                        if r.difference {
+                            "diff".into()
+                        } else {
+                            r.split.to_string()
+                        }
+                    },
+                ),
             "pan" => format!("{} {}", self.review.x, self.review.y),
             "markers" => self
                 .review
@@ -231,6 +254,9 @@ impl Snapshot {
             "reference-frame",
             "reference-bytes",
             "compare",
+            "compare-file",
+            "compare-offset",
+            "compare-mode",
             "pan",
             "resolution",
             "decoder",
@@ -474,6 +500,10 @@ impl Player {
             snapshot.file = list.current().to_string_lossy().into_owned();
         }
         if let Some(movie) = &self.movie {
+            if let Some(other) = &movie.companion {
+                snapshot.compare_file = Some(other.path.clone());
+                snapshot.compare_offset = other.offset;
+            }
             snapshot.playing = movie.playing();
             snapshot.duration = movie.decoder.duration_us().unwrap_or(0);
             snapshot.hardware = movie.decoder.hardware();
@@ -508,12 +538,16 @@ impl Player {
         }
         snapshot
     }
-    fn update(&self) {
+    fn update(&mut self) {
+        self.refresh_reference();
         *self.view.lock().unwrap() = self.snapshot();
     }
     fn refresh_memory(&mut self) {
         self.gpu = self.display.as_ref().and_then(Presenter::memory_budget);
         if let Some(movie) = &mut self.movie {
+            if let Some(other) = &mut movie.companion {
+                other.set_limit(self.config.frame_limit_mib.saturating_mul(1024 * 1024));
+            }
             // Reserve one full frame even when the pinned surface still shares
             // storage with the current frame or an entry in the history.
             let limit = self
@@ -534,6 +568,7 @@ impl Player {
     }
     fn notify(&mut self, name: &str) {
         if !self.config.plugins.is_empty() {
+            self.refresh_reference();
             self.plugins.notify(name, &self.snapshot());
         }
     }
@@ -872,7 +907,10 @@ impl Player {
                 }
                 Arc::make_mut(&mut self.config).native_hdr = enabled;
             }
-            Resume(value) => Arc::make_mut(&mut self.config).resume = value,
+            Resume(value) => {
+                self.review.map.set_persistent(value);
+                Arc::make_mut(&mut self.config).resume = value;
+            }
             AutoNext(value) => Arc::make_mut(&mut self.config).auto_next = value,
             Autoplay(value) => Arc::make_mut(&mut self.config).autoplay = value,
             Hwdec(value) => Arc::make_mut(&mut self.config).hwdec = value,

@@ -12,6 +12,7 @@ use crate::{
     history::History,
 };
 
+mod companion;
 mod reverse;
 #[cfg(test)]
 mod tests;
@@ -54,6 +55,8 @@ impl Sample {
 }
 
 pub struct Movie {
+    pub companion: Option<Box<companion::Companion>>,
+    pub comparison_error: Option<String>,
     pub decoder: Decoder,
     pub history: History<Sample>,
     pending: Option<Frame>,
@@ -112,6 +115,8 @@ impl Movie {
     ) -> Result<Self, String> {
         let audio_tracks = decoder.audio_tracks().into();
         let mut movie = Self {
+            companion: None,
+            comparison_error: None,
             audio_tracks,
             speed: f64::from(config.speed) / 100.,
             audio_offset: i64::from(config.audio_delay) * 1000,
@@ -311,7 +316,10 @@ impl Movie {
     pub fn current(&self) -> Option<&Sample> {
         self.history.current()
     }
-    pub fn show(&self, display: &mut Presenter) -> Result<(), String> {
+    pub fn show(&mut self, display: &mut Presenter) -> Result<(), String> {
+        if self.companion.is_some() {
+            self.sync_comparison(display)?;
+        }
         if let Some(s) = self.current() {
             display.show(&s.image)?;
         }

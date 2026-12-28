@@ -31,6 +31,8 @@ vcat ctl mark [NAME] | mark-go N | mark-remove N | mark-prev | mark-next
 vcat ctl chapter N | chapter-prev | chapter-next
 vcat ctl snapshot [FILE.png] | copy-frame
 vcat ctl compare pin|toggle|off|clear|0..100   percent shown on the left
+vcat ctl compare open FILE | compare offset N  signed reference frames
+vcat ctl compare diff|wipe
 vcat ctl zoom 100..800|in|out|fit | pan X Y    percentages
 vcat ctl playlist-select N | playlist-move FROM TO | playlist-remove N
 vcat ctl playlist-sort | playlist-reverse | panel list|review|off
@@ -46,6 +48,7 @@ vcat ctl get NAME            file state position duration frame resolution
                              auto-next autoplay resume hwdec cache-limit
                              playlist markers chapters loop-a loop-b loop zoom pan
                              reference reference-frame reference-bytes compare
+                             compare-file compare-offset compare-mode
                              indexing indexed-frames pending-frame prerolls preroll-hits";
 
 /// The local pipe has a single listener. Keep it available to other clients

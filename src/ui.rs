@@ -66,6 +66,7 @@ enum Source {
     File,
     Folder,
     Subtitle,
+    Comparison,
 }
 
 fn pick(view: Entity<View>, source: Source, cx: &mut App) {
@@ -81,10 +82,10 @@ fn pick(view: Entity<View>, source: Source, cx: &mut App) {
             && let Some(path) = paths.into_iter().next()
         {
             view.update(cx, |v, _| {
-                v.player.command(if matches!(source, Source::Subtitle) {
-                    Command::SubtitleAdd(path)
-                } else {
-                    Command::Open(path)
+                v.player.command(match source {
+                    Source::Subtitle => Command::SubtitleAdd(path),
+                    Source::Comparison => Command::Review(Review::CompareFile(path)),
+                    _ => Command::Open(path),
                 })
             });
         }

@@ -192,8 +192,10 @@ pub fn parse_cli(mut args: impl Iterator<Item = OsString>) -> Result<Cli, String
         Some("ctl") => {
             let name = args.next().ok_or("expected a command after ctl")?;
             let mut arg = args.next();
-            if matches!(name.to_str(), Some("playlist-move" | "pan" | "loop"))
-                && let Some(extra) = args.next()
+            if matches!(
+                name.to_str(),
+                Some("playlist-move" | "pan" | "loop" | "compare")
+            ) && let Some(extra) = args.next()
             {
                 let a = arg.as_mut().ok_or("missing first argument")?;
                 a.push(" ");

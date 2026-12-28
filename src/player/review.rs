@@ -64,11 +64,13 @@ impl Span {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reference {
+    pub occurrence: usize,
     pub us: i64,
     pub number: Option<u64>,
     pub bytes: usize,
     pub split: u8,
     pub visible: bool,
+    pub difference: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -304,7 +306,38 @@ impl Player {
         (info.zoom, info.x, info.y) = (zoom, x, y);
         Ok(())
     }
+    pub(super) fn refresh_reference(&mut self) {
+        let Some(movie) = &mut self.movie else { return };
+        if let Some(e) = movie.comparison_error.take() {
+            Arc::make_mut(&mut self.review.info).reference = None;
+            self.note(format!("比較を解除しました。{e}"));
+            self.refresh_memory();
+            return;
+        }
+        let Some(other) = &movie.companion else {
+            return;
+        };
+        let sample = other.current();
+        if let Some(pin) = self.review.info.reference {
+            let updated = Reference {
+                occurrence: sample.occurrence(),
+                us: sample.us,
+                number: sample.number,
+                bytes: sample.image.bytes(),
+                ..pin
+            };
+            if updated != pin {
+                Arc::make_mut(&mut self.review.info).reference = Some(updated);
+                if updated.bytes != pin.bytes {
+                    self.refresh_memory();
+                }
+            }
+        }
+    }
     pub(super) fn clear_reference(&mut self) -> Result<(), String> {
+        if let Some(movie) = &mut self.movie {
+            movie.companion = None;
+        }
         if self.review.info.reference.is_some() {
             self.display
                 .as_mut()
@@ -373,6 +406,36 @@ impl Player {
         let (time, occurrence) = (current.us, current.occurrence());
         let info = &self.review.info;
         match action {
+            CompareFile(path) => {
+                let display = self.display.as_mut().ok_or("no display")?;
+                if display.native_hdr_active() {
+                    return Err("比較には映像設定で HDR10 出力をオフにしてください".into());
+                }
+                if self.config.frame_limit_mib == 0 {
+                    return Err("比較には 1 コマ以上の履歴容量が必要です".into());
+                }
+                let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+                let movie = self.movie.as_mut().unwrap();
+                movie.compare_file(&path, &self.config, display)?;
+                let b = movie.companion.as_ref().unwrap().current();
+                Arc::make_mut(&mut self.review.info).reference = Some(Reference {
+                    occurrence: b.occurrence(),
+                    us: b.us,
+                    number: b.number,
+                    bytes: b.image.bytes(),
+                    split: 50,
+                    visible: true,
+                    difference: false,
+                });
+                self.refresh_memory();
+                self.notify("compare");
+            }
+            CompareOffset(n) => {
+                let display = self.display.as_mut().ok_or("no display")?;
+                self.movie.as_mut().unwrap().compare_offset(n, display)?;
+                self.refresh_reference();
+                self.notify("compare");
+            }
             Pin => {
                 let display = self.display.as_mut().ok_or("no display")?;
                 if display.native_hdr_active() {
@@ -382,20 +445,31 @@ impl Player {
                     return Err("比較には 1 コマ以上の履歴容量が必要です".into());
                 }
                 let reference = Reference {
+                    occurrence,
                     us: time,
                     number: current.number,
                     bytes: display.pin_reference()?,
                     split: 50,
                     visible: true,
+                    difference: false,
                 };
+                self.movie.as_mut().unwrap().companion = None;
                 Arc::make_mut(&mut self.review.info).reference = Some(reference);
                 self.refresh_memory();
-                self.note("左に基準コマを固定しました   C で切替");
+                self.notify("compare");
+                self.note("左に基準コマを固定しました");
             }
-            Compare(_) | HideComparison | ToggleComparison => {
-                let mut reference = info.reference.ok_or("R で基準コマを固定してください")?;
+            Compare(_) | Difference | HideComparison | ToggleComparison => {
+                let mut reference = info
+                    .reference
+                    .ok_or("基準コマを固定するか、比較用の動画を開いてください")?;
                 match action {
+                    Difference => {
+                        reference.difference = true;
+                        reference.visible = true;
+                    }
                     Compare(split) => {
+                        reference.difference = false;
                         reference.split = split;
                         reference.visible = true;
                     }
@@ -406,13 +480,19 @@ impl Player {
                 if reference.visible && display.native_hdr_active() {
                     return Err("比較には映像設定で HDR10 出力をオフにしてください".into());
                 }
-                display
-                    .set_comparison(reference.visible.then_some(reference.split as f32 / 100.))?;
+                let movie = self.movie.as_mut().unwrap();
+                movie.comparison_visible(reference.visible, display)?;
+                display.comparison_mode(
+                    reference.visible.then_some(reference.split as f32 / 100.),
+                    reference.difference,
+                )?;
                 Arc::make_mut(&mut self.review.info).reference = Some(reference);
+                self.notify("compare");
             }
             ClearReference => {
                 self.clear_reference()?;
                 self.refresh_memory();
+                self.notify("compare");
             }
             Loop(change) => {
                 let span = info.span.edit(change, time, movie.decoder.duration_us())?;
