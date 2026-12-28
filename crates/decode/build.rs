@@ -20,6 +20,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/bridge.c");
     println!("cargo:rerun-if-changed=src/tempo.c");
     println!("cargo:rerun-if-changed=src/subtitles.c");
+    println!("cargo:rerun-if-changed=src/subtitles/ass.c");
     let sdk = ffmpeg_dir();
     println!(
         "cargo:rustc-env=VCAT_TEST_FFMPEG={}",
@@ -31,6 +32,7 @@ fn main() {
         .file("src/bridge.c")
         .file("src/tempo.c")
         .file("src/subtitles.c")
+        .file("src/subtitles/ass.c")
         .include(sdk.join("include"))
         .compile("vcat_ffmpeg");
 

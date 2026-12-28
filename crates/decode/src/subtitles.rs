@@ -1,9 +1,15 @@
-//! Text subtitles decoded by libavcodec, on the same microsecond timeline as video.
+//! Text and image subtitles on the same microsecond timeline as video.
+mod ass;
+#[cfg(test)]
+mod render_tests;
+pub use ass::{AssHeader, AssRenderer, AssScript};
+
 use super::check;
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     path::Path,
     ptr,
+    sync::Arc,
 };
 
 unsafe extern "C" {
@@ -16,6 +22,7 @@ unsafe extern "C" {
         title: *mut *const c_char,
         codec: *mut *const c_char,
         preferred: *mut c_int,
+        kind: *mut c_int,
     ) -> c_int;
     fn vcat_sub_select(input: *mut c_void, stream: u32) -> c_int;
     fn vcat_sub_seek(input: *mut c_void, position_us: i64) -> c_int;
@@ -25,6 +32,29 @@ unsafe extern "C" {
         end: *mut i64,
         text: *mut *const c_char,
     ) -> c_int;
+    fn vcat_sub_bitmap(
+        input: *mut c_void,
+        geometry: *mut u32,
+        pixels: *mut u8,
+        len: usize,
+    ) -> c_int;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Text,
+    Ass,
+    Bitmap,
+}
+
+impl Kind {
+    fn from_code(code: c_int) -> Self {
+        match code {
+            2 => Self::Ass,
+            3 => Self::Bitmap,
+            _ => Self::Text,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -32,6 +62,7 @@ pub struct Track {
     pub stream: u32,
     pub label: String,
     pub preferred: bool,
+    pub kind: Kind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +70,25 @@ pub struct Cue {
     pub start_us: i64,
     pub end_us: i64,
     pub text: String,
+    /// Original Matroska-style event. Includes style, layer, overrides and drawings.
+    pub ass: Option<Arc<str>>,
+}
+
+#[derive(Debug)]
+pub struct Image {
+    /// Top-down, premultiplied BGRA8 in a cropped rectangle on the original canvas.
+    pub pixels: Vec<u8>,
+    pub origin: (u32, u32),
+    pub size: (u32, u32),
+    pub canvas: (u32, u32),
+}
+
+#[derive(Debug, Clone)]
+pub struct Bitmap {
+    pub start_us: i64,
+    pub end_us: i64,
+    /// An empty PGS display set clears the previous image immediately.
+    pub image: Option<Arc<Image>>,
 }
 
 #[derive(Debug)]
@@ -46,10 +96,14 @@ pub enum Event {
     /// Demux progress, including stretches with no subtitles.
     Position(i64),
     Cue(Cue),
+    Bitmap(Bitmap),
 }
 
 pub struct Input(*mut c_void);
-pub struct Reader(Input);
+pub struct Reader {
+    input: Input,
+    kind: Kind,
+}
 
 impl Drop for Input {
     fn drop(&mut self) {
@@ -64,6 +118,11 @@ impl Input {
     }
 
     pub fn sidecar(path: &Path) -> Result<Reader, String> {
+        Self::external(path)?.select(0)
+    }
+
+    /// VobSub index files can expose several language tracks in one .sub file.
+    pub fn external(path: &Path) -> Result<Self, String> {
         let format = match path
             .extension()
             .and_then(|s| s.to_str())
@@ -74,15 +133,24 @@ impl Input {
             "srt" => c"srt",
             "vtt" | "webvtt" => c"webvtt",
             "ass" | "ssa" => c"ass",
-            _ => return Err("expected an SRT, WebVTT or ASS subtitle file".into()),
+            "sup" => c"sup",
+            "idx" => c"vobsub",
+            _ => {
+                return Err(
+                    "SRT、WebVTT、ASS、SSA、SUP または VobSub の IDX を指定してください".into(),
+                );
+            }
         };
         let info = path
             .metadata()
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        if !info.is_file() || info.len() > 4 * 1024 * 1024 {
-            return Err("subtitles must be a regular file up to 4 MiB".into());
+        if !info.is_file() || info.len() == 0 {
+            return Err("空でない字幕ファイルを指定してください".into());
         }
-        Self::open(path, Some(format))?.select(0)
+        if format != c"sup" && info.len() > 4 * 1024 * 1024 {
+            return Err("テキスト字幕と IDX の上限は 4 MiB です".into());
+        }
+        Self::open(path, Some(format))
     }
 
     fn open(path: &Path, format: Option<&CStr>) -> Result<Self, String> {
@@ -108,6 +176,7 @@ impl Input {
         while result.len() < 64 {
             let (mut language, mut title, mut codec) = (ptr::null(), ptr::null(), ptr::null());
             let mut preferred = 0;
+            let mut kind = 0;
             let next = unsafe {
                 vcat_sub_track(
                     self.0,
@@ -116,6 +185,7 @@ impl Input {
                     &mut title,
                     &mut codec,
                     &mut preferred,
+                    &mut kind,
                 )
             };
             if next <= 0 {
@@ -139,24 +209,28 @@ impl Input {
                     .collect::<Vec<_>>()
                     .join(" · "),
                 preferred: preferred != 0,
+                kind: Kind::from_code(kind),
             });
         }
         result
     }
 
     pub fn select(self, stream: u32) -> Result<Reader, String> {
-        check(
+        let kind = check(
             unsafe { vcat_sub_select(self.0, stream) },
-            "Select text subtitles",
+            "Select subtitles",
         )?;
-        Ok(Reader(self))
+        Ok(Reader {
+            input: self,
+            kind: Kind::from_code(kind),
+        })
     }
 }
 
 impl Reader {
     pub fn seek(&mut self, position_us: i64) -> Result<(), String> {
         check(
-            unsafe { vcat_sub_seek(self.0.0, position_us.max(0)) },
+            unsafe { vcat_sub_seek(self.input.0, position_us.max(0)) },
             "Seek subtitles",
         )?;
         Ok(())
@@ -165,10 +239,17 @@ impl Reader {
     pub fn read(&mut self) -> Result<Option<Event>, String> {
         loop {
             let (mut start_us, mut end_us, mut text) = (0, 0, ptr::null());
-            let ret = unsafe { vcat_sub_next(self.0.0, &mut start_us, &mut end_us, &mut text) };
+            let ret = unsafe { vcat_sub_next(self.input.0, &mut start_us, &mut end_us, &mut text) };
             match check(ret, "Decode subtitles")? {
                 0 => return Ok(None),
                 1 => return Ok(Some(Event::Position(start_us))),
+                4 => {
+                    return Ok(Some(Event::Bitmap(Bitmap {
+                        start_us,
+                        end_us,
+                        image: self.bitmap()?.map(Arc::new),
+                    })));
+                }
                 kind => {
                     // The decoded rectangle is valid up to the next read/seek.
                     let raw = unsafe { CStr::from_ptr(text) };
@@ -181,16 +262,52 @@ impl Reader {
                     } else {
                         value.trim().into()
                     };
-                    if !text.is_empty() && end_us > start_us {
+                    let ass =
+                        (self.kind == Kind::Ass && kind == 3).then(|| Arc::from(value.as_ref()));
+                    if (!text.is_empty() || ass.is_some()) && end_us > start_us {
                         return Ok(Some(Event::Cue(Cue {
                             start_us,
                             end_us,
                             text,
+                            ass,
                         })));
                     }
                 }
             }
         }
+    }
+
+    fn bitmap(&self) -> Result<Option<Image>, String> {
+        let mut rect = [0; 6];
+        // The first call checks every palette, stride and rectangle, and
+        // limits the allocation to one 4096x2160 display set. No read or
+        // seek can change the AVSubtitle between the two calls.
+        let present = check(
+            unsafe { vcat_sub_bitmap(self.input.0, rect.as_mut_ptr(), ptr::null_mut(), 0) },
+            "Subtitle dimensions",
+        )?;
+        if present == 0 {
+            return Ok(None);
+        }
+        let [x, y, w, h, cw, ch] = rect;
+        let mut pixels = vec![0; (w * h * 4) as usize];
+        check(
+            unsafe {
+                vcat_sub_bitmap(
+                    self.input.0,
+                    rect.as_mut_ptr(),
+                    pixels.as_mut_ptr(),
+                    pixels.len(),
+                )
+            },
+            "Subtitle bitmap",
+        )?;
+        Ok(Some(Image {
+            pixels,
+            origin: (x, y),
+            size: (w, h),
+            canvas: (cw, ch),
+        }))
     }
 }
 
@@ -350,7 +467,8 @@ mod tests {
                 Cue {
                     start_us: 250_000,
                     end_us: 1_250_000,
-                    text: "前半".into()
+                    text: "前半".into(),
+                    ass: None,
                 },
                 "{filename}"
             );

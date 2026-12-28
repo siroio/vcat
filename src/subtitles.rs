@@ -1,21 +1,27 @@
 //! Discovery, selection and time-based lookup. All automatic disk access runs
 //! off the playback thread. Dropping a selection disconnects its private worker.
+mod overlay;
+use overlay::Overlay;
 use std::{
     fs,
     path::{self, Path, PathBuf},
-    sync::mpsc::{self, Receiver, Sender, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender, TryRecvError},
+    },
     thread,
 };
-use vcat_decode::subtitles::{Cue, Event, Input};
+use vcat_decode::subtitles::{AssHeader, AssScript, Bitmap, Cue, Event, Input, Kind};
 
 const SECOND: i64 = 1_000_000;
 const MAX_TRACKS: usize = 128;
 const MAX_CUES: usize = 65_536;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+const IMAGE_BUDGET: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]
 enum Source {
-    Sidecar(PathBuf),
+    Sidecar(PathBuf, u32),
     Embedded(u32),
 }
 
@@ -23,20 +29,45 @@ struct Track {
     label: String,
     source: Source,
     preferred: bool,
+    kind: Kind,
 }
 
-impl Track {
-    fn external(path: PathBuf) -> Self {
-        Self {
-            label: path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            source: Source::Sidecar(path),
-            preferred: true,
+fn external(path: PathBuf) -> Result<Vec<Track>, String> {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let ext = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if ext == "idx" {
+        let tracks = Input::external(&path)?.tracks();
+        if tracks.is_empty() {
+            return Err("VobSub の字幕トラックがありません".into());
         }
+        return Ok(tracks
+            .into_iter()
+            .map(|t| Track {
+                label: format!("{name} · {}", t.label),
+                source: Source::Sidecar(path.clone(), t.stream),
+                preferred: true,
+                kind: t.kind,
+            })
+            .collect());
     }
+    Ok(vec![Track {
+        label: name,
+        source: Source::Sidecar(path, 0),
+        preferred: true,
+        kind: match ext.as_str() {
+            "sup" => Kind::Bitmap,
+            "ass" | "ssa" => Kind::Ass,
+            _ => Kind::Text,
+        },
+    }])
 }
 
 fn discover(video: &Path) -> Vec<Track> {
@@ -56,7 +87,10 @@ fn discover(video: &Path) -> Vec<Track> {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_ascii_lowercase();
-            if !matches!(extension.as_str(), "srt" | "vtt" | "webvtt" | "ass" | "ssa") {
+            if !matches!(
+                extension.as_str(),
+                "srt" | "vtt" | "webvtt" | "ass" | "ssa" | "idx" | "sup"
+            ) {
                 continue;
             }
             let base = path
@@ -79,13 +113,16 @@ fn discover(video: &Path) -> Vec<Track> {
     matches.sort_unstable();
     let mut tracks: Vec<_> = matches
         .into_iter()
-        .map(|(_, p)| Track::external(p))
+        .filter_map(|(_, p)| external(p).ok())
+        .flatten()
+        .take(MAX_TRACKS)
         .collect();
     if let Ok(input) = Input::embedded(video) {
         tracks.extend(input.tracks().into_iter().map(|t| Track {
             label: format!("内蔵 {}", t.label),
             source: Source::Embedded(t.stream),
             preferred: t.preferred,
+            kind: t.kind,
         }));
     }
     tracks
@@ -95,14 +132,29 @@ fn discover(video: &Path) -> Vec<Track> {
 struct Window {
     start: i64,
     end: i64,
+    refresh_at: i64,
     cues: Vec<Cue>,
     latest_end: Vec<i64>,
     valid: std::ops::Range<i64>,
     text: String,
+    script: Option<Result<Arc<AssScript>, String>>,
+    active: bool,
+    animated: bool,
+    images: Vec<Bitmap>,
 }
 
 impl Window {
-    fn new(start: i64, end: i64, mut cues: Vec<Cue>) -> Self {
+    fn new(
+        start: i64,
+        end: i64,
+        mut cues: Vec<Cue>,
+        header: &Result<Option<AssHeader>, String>,
+    ) -> Self {
+        let script = match header {
+            Ok(Some(h)) if !cues.is_empty() => Some(h.script(&cues).map(Arc::new)),
+            Err(e) => Some(Err(e.clone())),
+            _ => None,
+        };
         cues.sort_by_key(|c| c.start_us);
         // An early long caption can outlive several short overlapping ones.
         let mut latest = i64::MIN;
@@ -116,45 +168,64 @@ impl Window {
         Self {
             start,
             end,
+            refresh_at: end.saturating_sub(2 * SECOND),
             cues,
             latest_end,
+            script,
             ..Self::default()
         }
     }
 
     fn text_at(&mut self, us: i64) -> &str {
-        // Polling at audio-clock frequency and pausing mid-cue should not
-        // rebuild the same text. A backward seek invalidates the interval.
+        // Cache the whole interval, so forward and reverse steps within
+        // the same cue never re-render an unchanged subtitle.
         if self.valid.contains(&us) {
             return &self.text;
         }
         let first = self.latest_end.partition_point(|&end| end <= us);
         let past = self.cues.partition_point(|c| c.start_us <= us);
+        let mut previous = self
+            .cues
+            .get(past.wrapping_sub(1))
+            .map_or(i64::MIN, |c| c.start_us);
+        if first > 0 {
+            previous = previous.max(self.latest_end[first - 1]);
+        }
         let mut next = self.cues.get(past).map_or(i64::MAX, |c| c.start_us);
         let mut lines = Vec::new();
         let mut bytes = 0;
+        self.active = false;
+        self.animated = false;
         for c in &self.cues[first..past] {
             if c.end_us <= us {
+                previous = previous.max(c.end_us);
                 continue;
             }
             next = next.min(c.end_us);
-            if lines.contains(&c.text.as_str()) {
+            // A vector drawing has no plain text, but still needs libass.
+            self.active = true;
+            self.animated |= c.animated();
+            if c.text.is_empty() || lines.contains(&c.text.as_str()) {
                 continue;
             }
             bytes += c.text.len();
             if bytes > 64 * 1024 || lines.len() >= 64 {
-                break;
+                continue;
             }
             lines.push(c.text.as_str());
         }
-        self.valid = us..next;
+        self.valid = previous..next;
         self.text = lines.join("\n");
         &self.text
     }
 }
 
+fn cue_bytes(c: &Cue) -> usize {
+    c.text.len() + c.ass.as_ref().map_or(0, |s| s.len())
+}
+
 fn push(cues: &mut Vec<Cue>, bytes: &mut usize, cue: Cue) -> Result<(), String> {
-    *bytes += cue.text.len();
+    *bytes += cue_bytes(&cue);
     if *bytes > MAX_BYTES || cues.len() >= MAX_CUES {
         return Err("subtitle track exceeds the cue or memory limit".into());
     }
@@ -164,6 +235,7 @@ fn push(cues: &mut Vec<Cue>, bytes: &mut usize, cue: Cue) -> Result<(), String> 
 
 fn sidecar(path: &Path) -> Result<Window, String> {
     let mut reader = Input::sidecar(path)?;
+    let header = reader.ass_header();
     let mut cues = Vec::new();
     let mut bytes = 0;
     while let Some(Event::Cue(cue)) = reader.read()? {
@@ -172,30 +244,47 @@ fn sidecar(path: &Path) -> Result<Window, String> {
     if cues.is_empty() {
         return Err(format!("no text cues in {}", path.display()));
     }
-    Ok(Window::new(0, i64::MAX, cues))
+    Ok(Window::new(0, i64::MAX, cues, &header))
 }
 
 // Keep at most one short lookahead and the recent history. Reuse the open
 // demuxer during continuous playback instead of re-reading the whole video.
-fn embedded(
+fn stream(
     video: &Path,
-    stream: u32,
+    source: &Source,
     requests: Receiver<i64>,
     updates: &Sender<Result<Window, String>>,
 ) -> Result<(), String> {
-    let mut reader = Input::embedded(video)?.select(stream)?;
+    let open = || match source {
+        Source::Embedded(stream) => Input::embedded(video)?.select(*stream),
+        Source::Sidecar(path, stream) => Input::external(path)?.select(*stream),
+    };
+    let mut reader = open()?;
+    let header = reader.ass_header();
     let mut cues: Vec<Cue> = Vec::new();
+    let mut images: Vec<Bitmap> = Vec::new();
     let (mut start, mut end) = (0_i64, 0_i64);
     while let Ok(us) = requests.recv() {
         let past = us.saturating_sub(30 * SECOND).max(0);
-        if us < start || us > end.saturating_add(10 * SECOND) {
-            reader.seek(past)?;
+        let embedded = matches!(source, Source::Embedded(_));
+        if us < start || (embedded && us > end.saturating_add(10 * SECOND)) {
+            if embedded {
+                reader.seek(past)?;
+            } else {
+                // Raw SUP has no random-access index. Restart the independent
+                // subtitle reader only when going back outside its history.
+                reader = open()?;
+            }
             cues.clear();
+            images.clear();
             start = past;
         }
         start = start.max(past);
         cues.retain(|c| c.end_us > start);
-        let mut bytes = cues.iter().map(|c| c.text.len()).sum();
+        images.retain(|b| b.end_us > start);
+        let mut bytes = cues.iter().map(cue_bytes).sum();
+        let image_bytes = |b: &Bitmap| b.image.as_ref().map_or(0, |i| i.pixels.len());
+        let mut used = images.iter().map(image_bytes).sum::<usize>();
         end = us.saturating_add(10 * SECOND);
         loop {
             // No new position is queued while a request is in flight.
@@ -204,6 +293,30 @@ fn embedded(
             }
             match reader.read()? {
                 Some(Event::Cue(cue)) => push(&mut cues, &mut bytes, cue)?,
+                Some(Event::Bitmap(b)) => {
+                    // A new composition replaces the entire preceding display
+                    // set, even if its duration was unspecified (common in PGS).
+                    let pts = b.start_us;
+                    if let Some(prev) = images.last_mut() {
+                        prev.end_us = prev.end_us.min(pts);
+                    }
+                    used += image_bytes(&b);
+                    images.push(b);
+                    // Trim expired history first, then shorten the lookahead.
+                    // An active image and the next set are never dropped.
+                    while images.len() > 1
+                        && images[0].end_us <= us
+                        && (images[0].end_us <= start || used > IMAGE_BUDGET || images.len() > 512)
+                    {
+                        let old = images.remove(0);
+                        used -= image_bytes(&old);
+                        start = start.max(old.end_us);
+                    }
+                    if pts >= end || (pts > us && (used >= IMAGE_BUDGET || images.len() >= 512)) {
+                        end = pts;
+                        break;
+                    }
+                }
                 Some(Event::Position(pts)) if pts >= end => break,
                 Some(Event::Position(_)) => {}
                 None => {
@@ -213,7 +326,7 @@ fn embedded(
             }
         }
         let done = start == 0 && end == i64::MAX;
-        let window = Window::new(
+        let mut window = Window::new(
             start,
             end,
             if done {
@@ -221,7 +334,16 @@ fn embedded(
             } else {
                 cues.clone()
             },
+            &header,
         );
+        window.images = if done {
+            std::mem::take(&mut images)
+        } else {
+            images.clone()
+        };
+        if window.refresh_at <= us {
+            window.refresh_at = end;
+        }
         if updates.send(Ok(window)).is_err() || done {
             break;
         }
@@ -236,18 +358,16 @@ struct Loader {
 }
 
 impl Loader {
-    fn start(source: Source, video: PathBuf) -> Self {
+    fn start(track: &Track, video: PathBuf) -> Self {
         let (requests, rx) = mpsc::channel();
         let (tx, updates) = mpsc::channel();
-        let busy = matches!(source, Source::Sidecar(_));
-        thread::spawn(move || match source {
-            Source::Sidecar(path) => {
-                let _ = tx.send(sidecar(&path));
-            }
-            Source::Embedded(stream) => {
-                if let Err(error) = embedded(&video, stream, rx, &tx) {
-                    let _ = tx.send(Err(error));
-                }
+        let source = track.source.clone();
+        let busy = matches!(source, Source::Sidecar(..)) && track.kind != Kind::Bitmap;
+        thread::spawn(move || {
+            if busy && let Source::Sidecar(path, _) = &source {
+                let _ = tx.send(sidecar(path));
+            } else if let Err(error) = stream(&video, &source, rx, &tx) {
+                let _ = tx.send(Err(error));
             }
         });
         Self {
@@ -267,6 +387,7 @@ pub struct Subtitles {
     index: usize,
     loader: Option<Loader>,
     window: Window,
+    overlay: Overlay,
     error: Option<String>,
 }
 
@@ -331,33 +452,57 @@ impl Subtitles {
                 .map_or(1, |i| i + 1)
         });
         let index = if index > self.count() { 0 } else { index };
-        if index == self.index {
+        if index == self.index && !self.overlay.failed {
             return;
         }
         self.index = index;
         self.window = Window::default();
+        self.overlay.reset();
         self.loader = index
             .checked_sub(1)
-            .map(|i| Loader::start(self.tracks[i].source.clone(), self.video.clone()));
+            .map(|i| Loader::start(&self.tracks[i], self.video.clone()));
     }
 
     /// An explicit load is transactional: a broken file keeps the previous selection.
     pub fn add(&mut self, path: &Path) -> Result<(), String> {
-        let path = path::absolute(path).map_err(|e| e.to_string())?;
-        let track = Track::external(path.clone());
-        let window = sidecar(&path)?;
-        let index = match self.tracks.iter().position(|t| t.source == track.source) {
-            Some(i) => i + 1,
-            None if self.count() < MAX_TRACKS => {
-                self.tracks.push(track);
-                self.count()
+        let mut path = path::absolute(path).map_err(|e| e.to_string())?;
+        if path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("sub"))
+        {
+            path.set_extension("idx");
+        }
+        let tracks = external(path.clone())?;
+        let window = if tracks[0].kind == Kind::Bitmap {
+            let mut reader = Input::sidecar(&path)?;
+            if !matches!(reader.read()?, Some(Event::Bitmap(_))) {
+                return Err("画像字幕を読み込めません".into());
             }
-            None => return Err("too many subtitle tracks".into()),
+            None
+        } else {
+            Some(sidecar(&path)?)
         };
+        let index = self
+            .tracks
+            .iter()
+            .position(|t| t.source == tracks[0].source)
+            .unwrap_or(self.count())
+            + 1;
+        let new: Vec<_> = tracks
+            .into_iter()
+            .filter(|t| !self.tracks.iter().any(|known| known.source == t.source))
+            .collect();
+        if self.count() + new.len() > MAX_TRACKS {
+            return Err("too many subtitle tracks".into());
+        }
+        self.tracks.extend(new);
         self.requested = Some(index);
         self.index = index;
-        self.window = window;
-        self.loader = None;
+        self.overlay.reset();
+        self.loader = window
+            .is_none()
+            .then(|| Loader::start(&self.tracks[index - 1], self.video.clone()));
+        self.window = window.unwrap_or_default();
         self.error = None;
         Ok(())
     }
@@ -400,6 +545,7 @@ impl Subtitles {
                 self.loader = None;
                 self.window = Window::default();
                 self.index = 0;
+                self.overlay.reset();
                 return true;
             }
             Err(_) => {}
@@ -407,8 +553,7 @@ impl Subtitles {
         let us = position_us.max(0);
         if !loader.busy
             && (us < self.window.start
-                || (self.window.end != i64::MAX
-                    && us.saturating_add(2 * SECOND) >= self.window.end))
+                || (self.window.end != i64::MAX && us >= self.window.refresh_at))
         {
             loader.busy = loader.requests.send(us).is_ok();
         }
