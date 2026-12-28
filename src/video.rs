@@ -9,6 +9,24 @@ use vcat_render::{Picture, Presenter};
 
 use crate::{audio::Audio, history::History};
 
+mod reverse;
+#[cfg(test)]
+mod tests;
+use reverse::Reverse;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Stamp {
+    us: i64,
+    repeat: usize,
+}
+
+impl Stamp {
+    fn next(previous: Option<Self>, us: i64) -> Self {
+        let repeat = previous.filter(|p| p.us == us).map_or(0, |p| p.repeat + 1);
+        Self { us, repeat }
+    }
+}
+
 pub struct Sample {
     pub image: Picture,
     pub us: i64,
@@ -16,6 +34,20 @@ pub struct Sample {
     pub number: Option<u64>,
     pub transfer: i32,
     repeat: usize,
+}
+
+impl Sample {
+    /// Zero-based occurrence within consecutive pictures sharing the same PTS.
+    pub fn occurrence(&self) -> usize {
+        self.repeat
+    }
+
+    fn stamp(&self) -> Stamp {
+        Stamp {
+            us: self.us,
+            repeat: self.occurrence(),
+        }
+    }
 }
 
 pub struct Movie {
@@ -31,8 +63,11 @@ pub struct Movie {
     // Exact timestamps of the known prefix. No fps-based frame estimates.
     prefix: Vec<i64>,
     next_number: Option<u64>,
+    reverse: Reverse,
     pub cache_hits: usize,
     pub refills: usize,
+    pub prerolls: usize,
+    pub preroll_hits: usize,
     pub ended: bool,
 }
 
@@ -70,8 +105,11 @@ impl Movie {
             audio: None,
             prefix: Vec::new(),
             next_number: Some(1),
+            reverse: Reverse::default(),
             cache_hits: 0,
             refills: 0,
+            prerolls: 0,
+            preroll_hits: 0,
             ended: false,
         };
         movie.append(first, display)?;
@@ -127,27 +165,69 @@ impl Movie {
         Ok(())
     }
 
+    pub fn known_time(&self, number: u64) -> Option<i64> {
+        let idx = usize::try_from(number.checked_sub(1)?).ok()?;
+        self.prefix.get(idx).copied()
+    }
+
+    fn known_stamp(&self, number: u64) -> Option<Stamp> {
+        let us = self.known_time(number)?;
+        let first = self.prefix.partition_point(|&t| t < us);
+        let repeat = (number as usize - 1).checked_sub(first)?;
+        Some(Stamp { us, repeat })
+    }
+
+    fn known_number(&self, stamp: Stamp) -> Option<u64> {
+        let first = self.prefix.partition_point(|&t| t < stamp.us);
+        let idx = first.checked_add(stamp.repeat)?;
+        (self.prefix.get(idx) == Some(&stamp.us)).then(|| idx as u64 + 1)
+    }
+
+    /// An external index can identify a window even when the earlier part of
+    /// the file hasn't been decoded here. Never fill that gap with estimates.
+    fn seed_tail(&mut self, number: u64) {
+        for (s, n) in self.history.newest_first().zip((1..=number).rev()) {
+            s.number = Some(n);
+        }
+        self.next_number = number.checked_add(1);
+    }
+
+    /// Apply a verified index lookup to the whole contiguous window. A stale
+    /// result must not overwrite an identified frame or contradict the prefix.
+    pub fn identify_current(&mut self, number: u64) {
+        let Some(current) = self.current().filter(|s| s.number.is_none()) else {
+            return;
+        };
+        if number <= self.history.before() as u64
+            || number <= current.repeat as u64
+            || self
+                .known_stamp(number)
+                .is_some_and(|s| s != current.stamp())
+        {
+            return;
+        }
+        if let Some(tail) = number.checked_add(self.history.after() as u64) {
+            self.seed_tail(tail);
+        }
+    }
+
     fn number(&mut self, us: i64) -> Option<u64> {
         let n = self.next_number?;
         let idx = (n - 1) as usize;
         if idx == self.prefix.len() {
             self.prefix.push(us);
-        } else if self.prefix.get(idx) != Some(&us) {
+        } else if idx < self.prefix.len() && self.prefix[idx] != us {
             self.next_number = None;
             return None;
         }
-        self.next_number = Some(n + 1);
+        self.next_number = n.checked_add(1);
         Some(n)
     }
 
     fn append(&mut self, frame: Frame, display: &mut Presenter) -> Result<(), String> {
         let number = self.number(frame.pts_us);
-        let repeat = self
-            .history
-            .current()
-            .filter(|s| s.us == frame.pts_us)
-            .map_or(0, |s| s.repeat + 1);
-        self.cache(frame, number, repeat, display)
+        let stamp = Stamp::next(self.current().map(Sample::stamp), frame.pts_us);
+        self.cache(frame, number, stamp.repeat, display)
     }
 
     fn cache(
@@ -157,6 +237,19 @@ impl Movie {
         repeat: usize,
         display: &mut Presenter,
     ) -> Result<(), String> {
+        self.size = (frame.width, frame.height);
+        let sample = Self::upload(frame, number, repeat, display)?;
+        let bytes = sample.image.bytes();
+        self.history.append(sample, bytes);
+        Ok(())
+    }
+
+    fn upload(
+        frame: Frame,
+        number: Option<u64>,
+        repeat: usize,
+        display: &mut Presenter,
+    ) -> Result<Sample, String> {
         let mut image = if let Some((texture, index)) = frame.d3d11() {
             // SAFETY: This frame holds the decoder slice until the copy is submitted
             // to the same D3D11 device. The history owns only the independent copy.
@@ -177,21 +270,14 @@ impl Movie {
             frame.sar_den,
         );
         image.set_hdr_info(frame.color_trc, frame.color_primaries, frame.peak_nits);
-        self.size = (frame.width, frame.height);
-        let bytes = image.bytes();
-        let us = frame.pts_us;
-        self.history.append(
-            Sample {
-                transfer: frame.color_trc,
-                image,
-                us,
-                duration: frame.duration_us,
-                number,
-                repeat,
-            },
-            bytes,
-        );
-        Ok(())
+        Ok(Sample {
+            transfer: frame.color_trc,
+            image,
+            us: frame.pts_us,
+            duration: frame.duration_us,
+            number,
+            repeat,
+        })
     }
 
     pub fn current(&self) -> Option<&Sample> {
@@ -224,6 +310,7 @@ impl Movie {
         if self.playing() {
             return;
         }
+        self.stop_reversing();
         let Some(sample) = self.current() else {
             return;
         };
@@ -256,59 +343,71 @@ impl Movie {
         us.saturating_add((at.elapsed().as_secs_f64() * 1e6 * self.speed) as i64)
     }
 
-    /// Refill from a random access point, decoding in presentation order.
-    /// For reverse, stop *before* the current (PTS, occurrence) and save that
-    /// frame as the next one. Forward playback can then reuse this decoder.
+    /// Only the transfer cutoff may use a nominal rate. The target is always
+    /// matched against presentation timestamps and the order of equal PTS.
+    fn keep_from(&self, target: Stamp, number: Option<u64>, count: usize) -> i64 {
+        if count == 0 {
+            return target.us;
+        }
+        if let Some(time) =
+            number.and_then(|n| self.known_time(n.saturating_sub(count as u64).max(1)))
+        {
+            return time;
+        }
+        let window = (count as f64 * 1e6 / self.decoder.fps()).ceil() as i64;
+        target.us.saturating_sub(window)
+    }
+
+    /// Reverse stops before the anchor, keeping its frame for forward playback.
+    /// A normal seek lands on or immediately after the requested timestamp.
     fn refill(
         &mut self,
-        target: i64,
-        before: Option<usize>,
+        target: Stamp,
+        before: bool,
+        number: Option<u64>,
         display: &mut Presenter,
     ) -> Result<(), String> {
         self.refills += 1;
-        let keep_previous = self.history.can_keep_previous();
-        let mut start = if before.is_some() {
-            target.saturating_sub(1).max(0)
+        self.reverse = Reverse::default();
+        let capacity = self.history.capacity();
+        let keep_from = self.keep_from(target, number, capacity + usize::from(before));
+        // An index can point to a later keyframe with the same PTS. Start
+        // before that group to count occurrences from its first picture.
+        let mut start = if before || target.repeat > 0 || number.is_some() {
+            target.us.saturating_sub(1).max(0)
         } else {
-            target
+            target.us
         };
         loop {
             self.pending = None;
             self.decoder.seek(start)?;
             self.history.clear();
-            let mut repeat = 0;
             let mut previous = None;
             let mut distant = None;
             while let Some(frame) = self.decoder.next_frame()? {
-                let us = frame.pts_us;
+                let stamp = Stamp::next(previous, frame.pts_us);
                 if previous.is_none() {
-                    let idx = self.prefix.partition_point(|&t| t < us);
-                    self.next_number =
-                        (self.prefix.get(idx) == Some(&us)).then_some(idx as u64 + 1);
+                    self.next_number = self.known_number(stamp);
                 }
-                repeat = if previous == Some(us) { repeat + 1 } else { 0 };
-                previous = Some(us);
-                if before.is_some_and(|n| us > target || (us == target && repeat >= n)) {
+                previous = Some(stamp);
+                if before && stamp >= target {
                     self.pending = Some(frame);
                     break;
                 }
-                // Skip transfers during the distant part of the preroll. Keep
-                // at least the direct predecessor even for sparse VFR streams.
-                let number = self.number(us);
-                if us < target.saturating_sub(500_000)
-                    || (!keep_previous && (before.is_some() || us < target))
-                {
-                    distant = Some((frame, number, repeat));
+                let n = self.number(stamp.us);
+                if stamp < target && (capacity == 0 || stamp.us < keep_from) {
+                    // Keep the nearest predecessor even for sparse VFR files.
+                    distant = Some((frame, n, stamp.repeat));
                     continue;
                 }
                 distant = None;
-                self.cache(frame, number, repeat, display)?;
-                if before.is_none() && us >= target {
+                self.cache(frame, n, stamp.repeat, display)?;
+                if stamp >= target {
                     break;
                 }
             }
-            if let Some((frame, number, repeat)) = distant {
-                self.cache(frame, number, repeat, display)?;
+            if let Some((frame, n, repeat)) = distant {
+                self.cache(frame, n, repeat, display)?;
             }
             if self.current().is_some() {
                 break;
@@ -316,25 +415,62 @@ impl Movie {
             if start == 0 {
                 if let Some(frame) = self.pending.take() {
                     self.append(frame, display)?;
-                    break;
+                    return Ok(());
                 }
                 return Err("No video frames at seek position".into());
             }
             start = 0;
         }
-        self.show(display)
+        if before {
+            if let Some(n) = number.filter(|n| *n > 1) {
+                self.seed_tail(n - 1);
+            }
+        } else if number.is_some() || target.repeat != 0 {
+            if self.current().map(Sample::stamp) != Some(target) {
+                return Err("Requested frame not found at this timestamp".into());
+            }
+            if let Some(n) = number {
+                self.seed_tail(n);
+            }
+        }
+        Ok(())
     }
 
     pub fn seek(&mut self, us: i64, display: &mut Presenter) -> Result<(), String> {
+        self.seek_occurrence(us, 0, None, display)
+    }
+
+    pub fn seek_occurrence(
+        &mut self,
+        us: i64,
+        repeat: usize,
+        number: Option<u64>,
+        display: &mut Presenter,
+    ) -> Result<(), String> {
+        if number.is_some_and(|n| n == 0 || n <= repeat as u64) {
+            return Err("Invalid one-based frame number".into());
+        }
+        let us = if number.is_none() && repeat == 0 {
+            us.max(0).min(
+                self.decoder
+                    .duration_us()
+                    .map_or(i64::MAX, |d| (d - 1).max(0)),
+            )
+        } else {
+            us
+        };
+        let target = Stamp { us, repeat };
+        if number
+            .and_then(|n| self.known_stamp(n))
+            .is_some_and(|stamp| stamp != target)
+        {
+            return Err("Frame number does not match this timestamp".into());
+        }
         let playing = self.playing();
         self.ended = false;
         self.pause();
-        let target = us.max(0).min(
-            self.decoder
-                .duration_us()
-                .map_or(i64::MAX, |d| (d - 1).max(0)),
-        );
-        self.refill(target, None, display)?;
+        self.refill(target, false, number, display)?;
+        self.show(display)?;
         if playing {
             self.play();
         }
@@ -344,40 +480,64 @@ impl Movie {
     pub fn step(&mut self, delta: i32, display: &mut Presenter) -> Result<(), String> {
         self.pause();
         self.ended = false;
-        let back = delta < 0;
-        for _ in 0..delta.unsigned_abs() {
-            if self.history.advance(back) {
-                self.cache_hits += 1;
-            } else if back {
-                let Some(s) = self.current() else { break };
-                if s.number == Some(1) {
-                    break;
-                }
-                self.refill(s.us, Some(s.repeat), display)?;
-                continue;
-            } else if let Some(frame) = self.take_next()? {
-                self.append(frame, display)?;
-            } else {
+        let count = delta.unsigned_abs() as usize;
+        if delta < 0 {
+            self.step_back(count, display)?;
+        } else {
+            self.stop_reversing();
+            self.step_forward(count, display)?;
+        }
+        // A multi-frame command has exactly one visible destination.
+        self.show(display)
+    }
+
+    fn step_forward(&mut self, mut count: usize, display: &mut Presenter) -> Result<(), String> {
+        while count > 0 && self.history.advance(false) {
+            self.cache_hits += 1;
+            count -= 1;
+        }
+        let capacity = self.history.capacity();
+        let mut previous = self.current().map(Sample::stamp);
+        let mut skipped = None;
+        while count > 0 {
+            let Some(frame) = self.take_next()? else {
                 break;
+            };
+            let stamp = Stamp::next(previous, frame.pts_us);
+            previous = Some(stamp);
+            let number = self.number(stamp.us);
+            count -= 1;
+            // Decode dependencies, but don't upload pictures that would be
+            // evicted by the same command. Retain the last one in case of EOF.
+            if count > capacity {
+                skipped = Some((frame, number, stamp.repeat));
+            } else {
+                if skipped.take().is_some() {
+                    self.history.clear();
+                }
+                self.cache(frame, number, stamp.repeat, display)?;
             }
-            self.show(display)?;
+        }
+        if let Some((frame, number, repeat)) = skipped {
+            self.history.clear();
+            self.cache(frame, number, repeat, display)?;
         }
         Ok(())
     }
 
     fn take_next(&mut self) -> Result<Option<Frame>, String> {
         if self.pending.is_some() {
-            Ok(self.pending.take())
-        } else {
-            self.decoder.next_frame()
+            return Ok(self.pending.take());
         }
+        self.align_decoder()?;
+        self.decoder.next_frame()
     }
 
     /// Returns the time until the next video update, or None at end of stream.
     pub fn tick(&mut self, display: &mut Presenter) -> Result<Option<Duration>, String> {
         let now = self.position();
         if self.history.at_end() && self.pending.is_none() {
-            self.pending = self.decoder.next_frame()?;
+            self.pending = self.take_next()?;
         }
         let next_pts = if self.history.at_end() {
             self.pending.as_ref().map(|f| f.pts_us)
