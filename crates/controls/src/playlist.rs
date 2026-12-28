@@ -10,13 +10,31 @@ pub struct Playlist {
     index: usize,
 }
 
+fn path_with_metadata(path: &Path) -> Result<(PathBuf, fs::Metadata), String> {
+    let path = path::absolute(path).map_err(|e| e.to_string())?;
+    let metadata = path
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((path, metadata))
+}
+
 impl Playlist {
+    /// Start a single file without enumerating its directory or filtering its extension.
+    /// Call [`Playlist::open`] on the current path in a worker to add siblings later.
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        let (path, metadata) = path_with_metadata(path)?;
+        if !metadata.is_file() {
+            return Err(format!("expected a file: {}", path.display()));
+        }
+        Ok(Self {
+            files: vec![path],
+            index: 0,
+        })
+    }
+
     /// A direct file selection stays playable even if its directory cannot be listed.
     pub fn open(path: &Path) -> Result<Self, String> {
-        let path = path::absolute(path).map_err(|e| e.to_string())?;
-        let metadata = path
-            .metadata()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let (path, metadata) = path_with_metadata(path)?;
         let dir = if metadata.is_dir() {
             path.as_path()
         } else if metadata.is_file() {
@@ -137,6 +155,38 @@ mod tests {
             natural(b"9", b"123456789012345678901234567890"),
             Ordering::Less
         );
+    }
+
+    #[test]
+    fn single_file_selection_defers_siblings_and_preserves_the_current_path() {
+        let dir = std::env::temp_dir().join(format!("vcat-single-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let selected = dir.join("第2話.data");
+        assert!(Playlist::from_file(&dir).is_err());
+        assert!(Playlist::from_file(&selected).is_err());
+        for name in ["第1話.mov", "第2話.data", "第3話.data", "第10話.mp4"] {
+            fs::write(dir.join(name), []).unwrap();
+        }
+        let movie = Playlist::from_file(&dir.join("第10話.mp4")).unwrap();
+        assert_eq!((movie.len(), movie.index()), (1, 0));
+        assert!(movie.current().ends_with("第10話.mp4"));
+
+        // A direct file selection is independent of the extension filter for siblings.
+        let mut single = Playlist::from_file(&selected).unwrap();
+        assert_eq!((single.len(), single.index()), (1, 0));
+        assert_eq!(single.current(), path::absolute(&selected).unwrap());
+        assert!(single.next_file().is_none());
+        assert!(single.prev_file().is_none());
+
+        let mut expanded = Playlist::open(single.current()).unwrap();
+        assert_eq!(expanded.current(), single.current());
+        assert_eq!((expanded.len(), expanded.index()), (3, 1));
+        assert!(expanded.prev_file().unwrap().ends_with("第1話.mov"));
+        assert_eq!(expanded.next_file(), Some(single.current()));
+        assert!(expanded.next_file().unwrap().ends_with("第10話.mp4"));
+        assert!(expanded.next_file().is_none());
+        assert!(expanded.current().ends_with("第10話.mp4"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
