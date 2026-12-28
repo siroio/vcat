@@ -18,6 +18,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn vcat_close(decoder: *mut c_void);
     fn vcat_seek(decoder: *mut c_void, time_us: i64) -> c_int;
+    fn vcat_has_audio(decoder: *mut c_void) -> c_int;
     fn vcat_hardware(decoder: *mut c_void) -> c_int;
     fn vcat_video(decoder: *mut c_void, frame: *mut Frame) -> c_int;
     fn vcat_audio(decoder: *mut c_void, pts_us: *mut i64, samples: *mut *const f32) -> c_int;
@@ -127,6 +128,11 @@ impl Decoder {
 
     pub fn duration_us(&self) -> Option<i64> {
         (self.input.duration_us > 0).then_some(self.input.duration_us)
+    }
+
+    /// Whether the open file has an audio stream with an available decoder.
+    pub fn has_audio(&self) -> bool {
+        unsafe { vcat_has_audio(self.input.raw) != 0 }
     }
 
     /// Nominal rate for timing estimates. Frame identity comes from decode order and PTS.
