@@ -365,23 +365,38 @@ type VideoRect = (i32, u32, u32);
 
 pub struct PendingHandle {
     handle: Handle,
-    window: Sender<(isize, Option<VideoRect>)>,
+    window: Sender<WindowStage>,
+}
+
+enum WindowStage {
+    GraphicsReady,
+    Created(isize, Option<VideoRect>),
 }
 
 enum Parent {
-    Waiting(Receiver<(isize, Option<VideoRect>)>),
+    Waiting(Receiver<WindowStage>),
     Attached(isize),
 }
 
 impl Parent {
+    // A slow probe may finish after both messages are queued. Consume the
+    // initial rectangle only once, when the HWND itself arrives.
+    fn receive(&mut self, rect: &mut Option<VideoRect>) -> Result<(), String> {
+        if let Self::Waiting(rx) = self
+            && let WindowStage::Created(hwnd, initial) =
+                rx.recv().map_err(|_| "window creation cancelled")?
+        {
+            *rect = initial;
+            *self = Self::Attached(hwnd);
+        }
+        Ok(())
+    }
+
     fn wait(&mut self, rect: &mut Option<VideoRect>) -> Result<isize, String> {
-        match self {
-            Self::Attached(hwnd) => Ok(*hwnd),
-            Self::Waiting(rx) => {
-                let (hwnd, initial) = rx.recv().map_err(|_| "window creation cancelled")?;
-                *rect = initial;
-                *self = Self::Attached(hwnd);
-                Ok(hwnd)
+        loop {
+            match self {
+                Self::Attached(hwnd) => return Ok(*hwnd),
+                Self::Waiting(_) => self.receive(rect)?,
             }
         }
     }
@@ -514,9 +529,15 @@ impl Handle {
 }
 
 impl PendingHandle {
+    /// GPUI has initialized its D3D device. Overlap the video device and
+    /// first decode with window creation, without racing the two devices.
+    pub fn graphics_ready(&self) {
+        let _ = self.window.send(WindowStage::GraphicsReady);
+    }
+
     pub fn attach(self, hwnd: isize, rect: Option<VideoRect>) -> Handle {
         // A failed GPUI open drops the sender instead and releases the worker.
-        if self.window.send((hwnd, rect)).is_ok() {
+        if self.window.send(WindowStage::Created(hwnd, rect)).is_ok() {
             // Register the endpoint even if opening a file is slow. Only the
             // pipe thread waits for clients and playback responses.
             self.handle.listen();
@@ -754,16 +775,20 @@ impl Player {
         // startup path. The GPUI thread owns hwnd and keeps pumping messages.
         let mut initial = None;
         if self.display.is_none() {
-            let prepared = Presenter::prepare()?;
-            if matches!(self.parent, Parent::Waiting(_)) {
-                // Only the child HWND and swap chain need to wait for GPUI.
-                // Keep errors for the same playlist skip policy as later opens.
+            let probe = if matches!(self.parent, Parent::Waiting(_)) {
                 let path = self.playlist.as_ref().ok_or("no playlist")?.current();
-                initial = Some(Movie::read_first(
-                    path,
-                    self.config.hwdec,
-                    prepared.decoder_device(),
-                ));
+                let source = vcat_decode::Source::probe(path);
+                self.parent.receive(&mut self.video_rect)?;
+                Some(source)
+            } else {
+                None
+            };
+            let prepared = Presenter::prepare()?;
+            // Preserve the normal playlist skip policy for probe and decode errors.
+            if let Some(source) = probe {
+                initial = Some(source.and_then(|source| {
+                    Movie::decode_first(source, self.config.hwdec, prepared.decoder_device())
+                }));
             }
             let hwnd = self.parent.wait(&mut self.video_rect)?;
             let size = self.video_rect.map(|(_, w, h)| (w, h));

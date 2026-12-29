@@ -3,7 +3,7 @@ use std::{
     process::Command,
     ptr,
 };
-use vcat_decode::{AudioDecoder, Decoder};
+use vcat_decode::{AudioDecoder, Decoder, Source};
 
 // ffmpeg.exe is only a fixture generator. The application uses the DLLs directly.
 struct Clip(PathBuf);
@@ -40,6 +40,34 @@ impl Drop for Clip {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+#[test]
+fn probing_can_be_cancelled_before_choosing_a_video_device() {
+    let clip = Clip::generate(
+        "probe.mp4",
+        &[
+            "-i",
+            "testsrc2=s=128x72:r=25:d=0.4",
+            "-c:v",
+            "mpeg4",
+            "-bf",
+            "2",
+        ],
+    );
+    drop(Source::probe(&clip.0).unwrap());
+    let source = Source::probe(&clip.0).unwrap();
+    assert_eq!(source.path(), clip.0);
+    let expected = clip.timestamps();
+    let mut decoder = unsafe { source.video(ptr::null_mut()) }.unwrap();
+    let mut actual = Vec::new();
+    while let Some(frame) = decoder.next_frame().unwrap() {
+        assert!(frame.bgra().is_some());
+        actual.push(frame.pts_us);
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(actual.len(), 10);
+    assert_eq!(actual[0], 0);
 }
 
 #[test]

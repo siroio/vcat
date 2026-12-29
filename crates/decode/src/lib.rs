@@ -22,9 +22,9 @@ enum DecoderMode {
 }
 
 unsafe extern "C" {
-    fn vcat_open(
-        decoder: *mut *mut c_void,
-        path: *const c_char,
+    fn vcat_probe(decoder: *mut *mut c_void, path: *const c_char) -> c_int;
+    fn vcat_start(
+        decoder: *mut c_void,
         device: *mut c_void,
         audio_rate: c_int,
         track: *mut c_int,
@@ -96,27 +96,45 @@ struct Input {
     fps: f64,
 }
 
-impl Input {
-    unsafe fn open(
-        path: &Path,
-        device: *mut c_void,
-        rate: c_int,
-        track: c_int,
-        mode: DecoderMode,
-    ) -> Result<Self, String> {
-        let path = path.to_str().ok_or("Invalid Unicode in file path")?;
-        let name = CString::new(path).map_err(|_| "NUL in file path")?;
-        let mut input = Self {
+/// A local file with stream metadata and any packets buffered during probing.
+/// The decoder and its device are chosen later on the same thread.
+pub struct Source<'a> {
+    path: &'a Path,
+    input: Input,
+}
+
+impl<'a> Source<'a> {
+    pub fn probe(path: &'a Path) -> Result<Self, String> {
+        let name = CString::new(path.to_str().ok_or("Invalid Unicode in file path")?)
+            .map_err(|_| "NUL in file path")?;
+        let mut input = Input {
             raw: ptr::null_mut(),
-            track,
+            track: 0,
             duration_us: 0,
             fps: 0.,
         };
         // Once allocated, even a partially initialized context belongs to input.
+        let status = unsafe { vcat_probe(&mut input.raw, name.as_ptr()) };
+        check(status, "Open media").map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Self { path, input })
+    }
+
+    pub fn path(&self) -> &'a Path {
+        self.path
+    }
+
+    unsafe fn start(
+        self,
+        device: *mut c_void,
+        rate: c_int,
+        track: c_int,
+        mode: DecoderMode,
+    ) -> Result<Input, String> {
+        let mut input = self.input;
+        input.track = track;
         let status = unsafe {
-            vcat_open(
-                &mut input.raw,
-                name.as_ptr(),
+            vcat_start(
+                input.raw,
                 device,
                 rate,
                 &mut input.track,
@@ -125,10 +143,32 @@ impl Input {
                 &mut input.fps,
             )
         };
-        check(status, "Open media").map_err(|e| format!("{path}: {e}"))?;
+        check(status, "Open media").map_err(|e| format!("{}: {e}", self.path.display()))?;
         Ok(input)
     }
 
+    /// Open the best video stream without repeating the probe.
+    ///
+    /// # Safety
+    /// Same device requirements as [`Decoder::open`].
+    pub unsafe fn video(self, device: *mut c_void) -> Result<Decoder, String> {
+        unsafe { self.video_with_mode(device, DecoderMode::Normal) }
+    }
+
+    unsafe fn video_with_mode(
+        self,
+        device: *mut c_void,
+        mode: DecoderMode,
+    ) -> Result<Decoder, String> {
+        let input = unsafe { self.start(device, 0, 0, mode) }?;
+        Ok(Decoder {
+            input,
+            seek_target: None,
+        })
+    }
+}
+
+impl Input {
     fn seek(&mut self, time_us: i64) -> Result<(), String> {
         check(unsafe { vcat_seek(self.raw, time_us.max(0)) }, "Seek")?;
         Ok(())
@@ -152,7 +192,8 @@ pub struct TimestampDecoder(Decoder);
 
 impl TimestampDecoder {
     pub fn open(path: &Path) -> Result<Self, String> {
-        unsafe { Decoder::open_with_mode(path, ptr::null_mut(), DecoderMode::Index) }.map(Self)
+        unsafe { Source::probe(path)?.video_with_mode(ptr::null_mut(), DecoderMode::Index) }
+            .map(Self)
     }
 
     pub fn seek(&mut self, time_us: i64) -> Result<(), String> {
@@ -186,25 +227,13 @@ impl Decoder {
     /// this call. The decoder enables multithread protection on its immediate
     /// context and retains its own COM reference when using D3D11VA.
     pub unsafe fn open(path: &Path, device: *mut c_void) -> Result<Self, String> {
-        unsafe { Self::open_with_mode(path, device, DecoderMode::Normal) }
+        unsafe { Source::probe(path)?.video(device) }
     }
 
     /// Open a CPU decoder for on-demand previews. Request
     /// two threads to balance decoding speed and memory for queued frames.
     pub fn open_worker(path: &Path) -> Result<Self, String> {
-        unsafe { Self::open_with_mode(path, ptr::null_mut(), DecoderMode::Worker) }
-    }
-
-    unsafe fn open_with_mode(
-        path: &Path,
-        device: *mut c_void,
-        mode: DecoderMode,
-    ) -> Result<Self, String> {
-        let input = unsafe { Input::open(path, device, 0, 0, mode) }?;
-        Ok(Self {
-            input,
-            seek_target: None,
-        })
+        unsafe { Source::probe(path)?.video_with_mode(ptr::null_mut(), DecoderMode::Worker) }
     }
 
     /// Decode one frame in presentation order, including delayed frames at EOF.
@@ -514,8 +543,9 @@ impl AudioDecoder {
             .ok()
             .filter(|&r| r > 0)
             .ok_or("Invalid output sample rate")?;
-        let input =
-            unsafe { Input::open(path, ptr::null_mut(), rate, track, DecoderMode::Normal) }?;
+        let input = unsafe {
+            Source::probe(path)?.start(ptr::null_mut(), rate, track, DecoderMode::Normal)
+        }?;
         Ok(Self {
             input,
             mask,

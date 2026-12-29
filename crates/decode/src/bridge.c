@@ -301,8 +301,7 @@ static int find_stream_info(AVFormatContext *file) {
     return ret;
 }
 
-int vcat_open(Input **out, const char *path, ID3D11Device *device, int rate,
-              int *track, enum DecoderMode mode, int64_t *duration_us, double *fps) {
+int vcat_probe(Input **out, const char *path) {
     Input *d = *out = av_mallocz(sizeof(*d));
     if (!d)
         return AVERROR(ENOMEM);
@@ -312,9 +311,11 @@ int vcat_open(Input **out, const char *path, ID3D11Device *device, int rate,
     av_dict_free(&options);
     if (ret < 0)
         return ret;
-    ret = find_stream_info(d->file);
-    if (ret < 0)
-        return ret;
+    return find_stream_info(d->file);
+}
+
+int vcat_start(Input *d, ID3D11Device *device, int rate, int *track,
+               enum DecoderMode mode, int64_t *duration_us, double *fps) {
     const AVCodec *codec = NULL;
     int video = av_find_best_stream(d->file, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
     int index = rate ? select_audio(d->file, video, track, &codec) : video;
@@ -346,7 +347,7 @@ int vcat_open(Input **out, const char *path, ID3D11Device *device, int rate,
     d->packet = av_packet_alloc();
     if (!d->frame || !d->packet)
         return AVERROR(ENOMEM);
-    ret = open_codec(d, codec, device, mode);
+    int ret = open_codec(d, codec, device, mode);
     if (ret < 0 && d->hardware) {
         avcodec_free_context(&d->codec);
         ret = open_codec(d, codec, NULL, mode);

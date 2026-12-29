@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 use vcat_controls::{Config, Track};
-use vcat_decode::{Decoder, Frame};
+use vcat_decode::{Decoder, Frame, Source};
 use vcat_render::{Delivery, Picture, Presenter};
 use windows::{Win32::Graphics::Direct3D11::ID3D11Device, core::Interface};
 
@@ -93,10 +93,19 @@ impl Movie {
         hwdec: bool,
         device: &ID3D11Device,
     ) -> Result<(Decoder, Frame), String> {
-        let open = |device| -> Result<_, String> {
+        Self::decode_first(Source::probe(path)?, hwdec, device)
+    }
+
+    pub fn decode_first(
+        source: Source<'_>,
+        hwdec: bool,
+        device: &ID3D11Device,
+    ) -> Result<(Decoder, Frame), String> {
+        let path = source.path();
+        let open = |source: Source<'_>, device| -> Result<_, String> {
             // SAFETY: The device is borrowed throughout open. FFmpeg retains
             // its own reference before returning a hardware decoder.
-            let mut decoder = unsafe { Decoder::open(path, device)? };
+            let mut decoder = unsafe { source.video(device)? };
             let first = decoder
                 .next_frame()
                 .map_err(|e| format!("{}: {e}", path.display()))?
@@ -104,12 +113,12 @@ impl Movie {
             Ok((decoder, first))
         };
         if hwdec {
-            open(device.as_raw()).or_else(|err| {
+            open(source, device.as_raw()).or_else(|err| {
                 eprintln!("Hardware decode unavailable ({err}), retrying on CPU");
-                open(std::ptr::null_mut())
+                open(Source::probe(path)?, std::ptr::null_mut())
             })
         } else {
-            open(std::ptr::null_mut())
+            open(source, std::ptr::null_mut())
         }
     }
 

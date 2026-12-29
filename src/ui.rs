@@ -549,6 +549,7 @@ pub fn run(initial: Option<PathBuf>, config: Config) {
     gpui_platform::application()
         .with_assets(icons::Icons)
         .run(move |cx: &mut App| {
+            pending.graphics_ready();
             let chrome = HEADER + TRANSPORT;
             let preferred = if opening_media { 1120. } else { 800. };
             let width = cx.primary_display().map_or(preferred, |display| {

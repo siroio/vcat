@@ -1,5 +1,5 @@
 //! Exercise real dispatch, worker polling and presentation in a private process.
-use super::{Action, Answer, Handle, Parent, Snapshot};
+use super::{Action, Answer, Handle, Parent, Snapshot, WindowStage};
 use std::{
     env, fs,
     os::windows::process::CommandExt,
@@ -35,11 +35,26 @@ fn cancelled_window_creation_releases_the_idle_worker() {
 }
 
 #[test]
+fn cancelled_after_ui_initialization_does_not_wait_for_a_window() {
+    let (tx, rx) = mpsc::channel();
+    let mut parent = Parent::Waiting(rx);
+    tx.send(WindowStage::GraphicsReady).unwrap();
+    drop(tx);
+    let mut rect = None;
+    parent.receive(&mut rect).unwrap();
+    assert!(matches!(parent, Parent::Waiting(_)));
+    assert!(parent.wait(&mut rect).is_err());
+    assert!(rect.is_none());
+}
+
+#[test]
 fn reusing_the_parent_does_not_overwrite_a_later_resize() {
     let (tx, rx) = mpsc::channel();
     let mut parent = Parent::Waiting(rx);
     let mut rect = None;
-    tx.send((42, Some((30, 800, 450)))).unwrap();
+    tx.send(WindowStage::GraphicsReady).unwrap();
+    tx.send(WindowStage::Created(42, Some((30, 800, 450))))
+        .unwrap();
     drop(tx);
     assert_eq!(parent.wait(&mut rect).unwrap(), 42);
     assert_eq!(rect, Some((30, 800, 450)));
@@ -158,6 +173,7 @@ impl Session {
 
     fn with_size(cfg: Config, initial: Option<PathBuf>, width: u32, height: u32) -> Self {
         let pending = Handle::start(cfg, initial);
+        pending.graphics_ready();
         // No WS_VISIBLE or activation. Keep pumping until the worker has
         // destroyed the child window, including during synchronous requests.
         let parent = unsafe {
