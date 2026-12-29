@@ -46,7 +46,7 @@ fn hold_limit(capacity: usize, bytes: usize, slots: usize, available: usize) -> 
 }
 
 // Only use existing surfaces. A full UHD history can overlap a long
-// dependency scan with up to 13 already allocated decoder slices. Reserve
+// dependency scan with up to 14 already allocated decoder slices. Reserve
 // the history first and account for drivers charging LOCAL per active slice.
 fn paced_limit(capacity: usize, bytes: usize, slots: usize, available: usize) -> usize {
     if !(5..=BORROW_WINDOW).contains(&capacity) || bytes == 0 || slots <= 1 {
@@ -55,8 +55,9 @@ fn paced_limit(capacity: usize, bytes: usize, slots: usize, available: usize) ->
     const MIB: usize = 1024 * 1024;
     let full = capacity >= 128 * MIB / bytes;
     let max_slots = if full {
-        // UHD P010 has half as many history copies as NV12.
-        if bytes > 16 * MIB { 13 } else { 12 }
+        // Cap the combined window at the horizon used by the scan clock.
+        let limit = if bytes > 16 * MIB { 13 } else { 14 };
+        limit.min(LOOKAHEAD - capacity)
     } else {
         capacity.min(7)
     };
@@ -801,7 +802,15 @@ fn held_rewind_only_borrows_spare_slices_with_headroom() {
     assert_eq!(paced_limit(5, 2 * frame, 13, 432 * MIB - 1), 12);
     assert_eq!(paced_limit(5, 2 * frame, 13, 432 * MIB), 13);
     assert_eq!(paced_limit(5, 2 * frame, 12, 264 * MIB), 6);
-    assert_eq!(paced_limit(10, frame, 16, usize::MAX), 12);
+    // A 10-picture NV12 history can cover one 24-picture interval on
+    // low-delay H.264. Extra history, pressure and smaller decoder pools
+    // must each reduce the number of borrowed slices.
+    assert_eq!(paced_limit(10, frame, 16, usize::MAX), 14);
+    assert_eq!(paced_limit(10, frame, 14, 288 * MIB), 14);
+    assert_eq!(paced_limit(10, frame, 14, 288 * MIB - 1), 13);
+    assert_eq!(paced_limit(10, frame, 13, usize::MAX), 13);
+    assert_eq!(paced_limit(11, frame, 14, usize::MAX), 13);
+    assert_eq!(paced_limit(12, frame, 14, usize::MAX), 12);
     for capacity in 2..(128 * MIB / frame) {
         // A smaller user-selected window must also limit retained slices.
         assert!(paced_limit(capacity, frame, 12, usize::MAX) <= capacity);

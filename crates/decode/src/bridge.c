@@ -542,14 +542,17 @@ static int read_video(Input *d, VideoFrame *out, int64_t before_us) {
         // output arrives. Count both in addition to the reference set.
         int room = pool->initial_pool_size - 2;
         if (c->codec_id == AV_CODEC_ID_H264 && c->refs > 0 && c->refs <= 16 && reorder <= 16) {
-            // Allow two extra surfaces for H.264 reference changes.
-            int reserved = FFMAX(4, c->refs + reorder) + 2;
-            d->rewind_slots = av_clip(room - reserved, 0, 12);
+            // Without reordering, leave at least two reference surfaces.
+            // Always leave another two free for changes in the reference set.
+            int min_refs = reorder == 0 ? 2 : 4;
+            int reserved = FFMAX(min_refs, c->refs + reorder) + 2;
+            d->rewind_slots = av_clip(room - reserved, 0, reorder == 0 ? 14 : 12);
         } else if (c->codec_id == AV_CODEC_ID_HEVC &&
                    ((c->profile == AV_PROFILE_HEVC_MAIN_10 && pool->sw_format == AV_PIX_FMT_P010) ||
                     (c->profile == AV_PROFILE_HEVC_MAIN && pool->sw_format == AV_PIX_FMT_NV12))) {
             int compact_dpb = small_hevc_dpb(c->level, src->width, src->height) && reorder <= 6;
-            d->rewind_slots = av_clip(room - (compact_dpb ? 6 : 16), 0, 13);
+            int limit = c->profile == AV_PROFILE_HEVC_MAIN_10 ? 13 : 12;
+            d->rewind_slots = av_clip(room - (compact_dpb ? 6 : 16), 0, limit);
         } else if (c->codec_id == AV_CODEC_ID_VP9) {
             // Several VP9 reference slots can point at the same picture.
             // Only a restartable scan may try to use that space. Once
