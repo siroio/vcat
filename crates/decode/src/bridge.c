@@ -23,6 +23,7 @@ typedef struct Input {
 
     int hardware;
     int rewind_slots;
+    int vp9_limited;
     int may_discard;
     int pruned;
     AVRational frame_period;
@@ -127,6 +128,13 @@ static enum AVPixelFormat choose_format(AVCodecContext *codec, const enum AVPixe
     return sw;
 }
 
+// H.265 A.4.2 caps the DPB at six pictures above 3/4 MaxLumaPs
+// at levels 5 to 5.2. Use the actual frame size again after decode.
+static int small_hevc_dpb(int level, int width, int height) {
+    return (level == 150 || level == 153 || level == 156) &&
+           (int64_t)width * height > 8912896 * 3 / 4;
+}
+
 enum DecoderMode { DECODE_NORMAL, DECODE_WORKER, DECODE_INDEX };
 
 static int open_codec(Input *d, const AVCodec *codec, ID3D11Device *device, enum DecoderMode mode) {
@@ -153,12 +161,19 @@ static int open_codec(Input *d, const AVCodec *codec, ID3D11Device *device, enum
         ctx->get_format = choose_format;
         ctx->thread_count = 1;
         // FFmpeg already reserves 16 reference and four working surfaces
-        // for H.264 and HEVC. Keep the original two extras for level 6
-        // Main 10, which may use all 16 with only five UHD history copies.
-        int large_dpb = ctx->profile == AV_PROFILE_HEVC_MAIN_10 && ctx->level >= 180;
-        if (ctx->codec_id != AV_CODEC_ID_H264 &&
-            (ctx->codec_id != AV_CODEC_ID_HEVC || large_dpb))
+        // for H.264 and HEVC. P010 leaves room for only five UHD history
+        // copies. Keep one of the original two extras for level 5 UHD
+        // Main 10 and both for level 6, which can use all 16 references.
+        if (ctx->codec_id == AV_CODEC_ID_HEVC) {
+            if (ctx->profile == AV_PROFILE_HEVC_MAIN_10) {
+                if (ctx->level >= 180)
+                    ctx->extra_hw_frames = 2;
+                else if (small_hevc_dpb(ctx->level, ctx->width, ctx->height))
+                    ctx->extra_hw_frames = 1;
+            }
+        } else if (ctx->codec_id != AV_CODEC_ID_H264) {
             ctx->extra_hw_frames = 2;
+        }
     }
     return avcodec_open2(ctx, codec, NULL);
 }
@@ -285,8 +300,19 @@ int vcat_hardware(const Input *d) {
     return d->hardware;
 }
 
-int vcat_rewind_slots(const Input *d) {
-    return d->rewind_slots;
+int vcat_rewind_slots(const Input *d, int sustained) {
+    if (sustained)
+        return d->rewind_slots;
+    // A single jump does not run the speculative scan's pressure check.
+    int limit = 6;
+    if (d->codec->codec_id == AV_CODEC_ID_VP9)
+        limit = 4;
+    else if (d->codec->codec_id == AV_CODEC_ID_H264 &&
+             (d->codec->has_b_frames || d->stream->codecpar->video_delay))
+        limit = 2;
+    else if (d->codec->codec_id == AV_CODEC_ID_HEVC && d->codec->profile != AV_PROFILE_HEVC_MAIN_10)
+        limit = 1;
+    return FFMIN(limit, d->rewind_slots);
 }
 
 int vcat_seek(Input *d, int64_t time_us) {
@@ -518,37 +544,50 @@ static int read_video(Input *d, VideoFrame *out, int64_t before_us) {
         if (c->codec_id == AV_CODEC_ID_H264 && c->refs > 0 && c->refs <= 16 && reorder <= 16) {
             // Allow two extra surfaces for H.264 reference changes.
             int reserved = FFMAX(4, c->refs + reorder) + 2;
-            // A chain of reference P pictures must be decoded in full.
-            // With reordering we can skip non-reference prefixes instead.
-            // Keep the resident set close to the old single-step path,
-            // even on drivers that charge only the slices in use.
-            d->rewind_slots = av_clip(room - reserved, 0, reorder ? 2 : 7);
+            d->rewind_slots = av_clip(room - reserved, 0, 12);
         } else if (c->codec_id == AV_CODEC_ID_HEVC &&
-                   c->profile == AV_PROFILE_HEVC_MAIN_10 && pool->sw_format == AV_PIX_FMT_P010) {
-            // P010 leaves room for only five UHD history copies. Reserve
-            // the entire HEVC DPB unless H.265 A.4.2 guarantees a smaller
-            // one (levels 5 to 5.2, above 3/4 MaxLumaPs).
-            int dpb = 16;
-            if ((c->level == 150 || c->level == 153 || c->level == 156) &&
-                (int64_t)src->width * src->height > 8912896 * 3 / 4 && reorder <= 6)
-                dpb = 6;
-            d->rewind_slots = av_clip(room - dpb, 0, 6);
+                   ((c->profile == AV_PROFILE_HEVC_MAIN_10 && pool->sw_format == AV_PIX_FMT_P010) ||
+                    (c->profile == AV_PROFILE_HEVC_MAIN && pool->sw_format == AV_PIX_FMT_NV12))) {
+            int compact_dpb = small_hevc_dpb(c->level, src->width, src->height) && reorder <= 6;
+            d->rewind_slots = av_clip(room - (compact_dpb ? 6 : 16), 0, 13);
         } else if (c->codec_id == AV_CODEC_ID_VP9) {
-            // VP9 keeps eight reference slots, including hidden pictures.
-            d->rewind_slots = av_clip(room - 8, 0, 4);
+            // Several VP9 reference slots can point at the same picture.
+            // Only a restartable scan may try to use that space. Once
+            // constrained, reserve all eight slots for the rest of the file.
+            d->rewind_slots = d->vp9_limited ? av_clip(room - 8, 0, 4)
+                                             : av_clip(room - 4, 0, 8);
         }
     }
     return 1;
 }
 
-enum VideoOutput { TIMESTAMP_ONLY, DISPLAY_FRAME, THUMBNAIL_START };
+enum VideoOutput { TIMESTAMP_ONLY, DISPLAY_FRAME, THUMBNAIL_START, DEPENDENCY_FRAME };
 
 int vcat_video(Input *d, VideoFrame *out, enum VideoOutput output, int64_t before_us) {
+    int expanded = output == DEPENDENCY_FRAME && d->hardware &&
+                   d->codec->codec_id == AV_CODEC_ID_VP9 && !d->vp9_limited;
+    if (expanded && d->codec->hw_frames_ctx) {
+        // Each live HW frame references the frames context. Cloned
+        // references can overcount. Abandon speculation before the next
+        // decode in that case, without affecting ordinary forward reads.
+        AVBufferRef *ref = d->codec->hw_frames_ctx;
+        const AVHWFramesContext *pool = (const AVHWFramesContext *)ref->data;
+        if (av_buffer_get_ref_count(ref) > pool->initial_pool_size) {
+            d->vp9_limited = 1;
+            d->rewind_slots = 0;
+            return AVERROR(ENOMEM);
+        }
+    }
     int ret = read_video(d, out, before_us);
+    if (ret < 0 && expanded) {
+        // A packet may also produce hidden reference pictures.
+        d->vp9_limited = 1;
+        d->rewind_slots = 0;
+    }
     if (ret <= 0)
         return ret;
     AVFrame *src = d->frame;
-    if (output != DISPLAY_FRAME) {
+    if (output != DISPLAY_FRAME && output != DEPENDENCY_FRAME) {
         if (output == TIMESTAMP_ONLY)
             av_frame_unref(src);
         return 1;

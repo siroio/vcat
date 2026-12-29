@@ -229,6 +229,7 @@ pub(super) struct Presentation {
     position: (i64, usize),
     history: usize,
     local: u64,
+    hardware: bool,
 }
 
 impl Presentation {
@@ -243,6 +244,7 @@ impl Presentation {
             position: (sample.us, sample.occurrence()),
             history: movie.history.extra_bytes(),
             local: display.memory_budget().map_or(0, |m| m.usage_bytes),
+            hardware: movie.decoder.hardware(),
         }
     }
 }
@@ -405,9 +407,9 @@ fn measure_rewind_hold() {
         assert!(sample.history <= limit);
         if env::var_os("VCAT_REVERSE_TRACE").is_some() {
             eprintln!(
-                "n={n} frame={} time={:.2?} gpu={} cache={}",
+                "n={n} frame={} time={:.3}ms gpu={} cache={}",
                 sample.count,
-                sample.at - key,
+                (sample.at - key).as_secs_f64() * 1000.0,
                 sample.local,
                 sample.history
             );
@@ -440,7 +442,7 @@ fn measure_rewind_hold() {
     let minimum = Duration::from_secs_f64(1.0 / f64::from(rate)) * 3 / 4;
     assert!(gaps[0] >= minimum, "back-to-back catch-up frames");
     eprintln!(
-        "held={rate}-{from} start={start} accepted={}/{} fps={actual:.3} elapsed={duration:.3?} tap={first:.2?} delay={initial:.2?} intervals={:.2?}/{:.2?}/{:.2?} min={:.2?} history={} local={}",
+        "held={rate}-{from} start={start} accepted={}/{} fps={actual:.3} elapsed={duration:.3?} tap={first:.2?} delay={initial:.2?} intervals={:.2?}/{:.2?}/{:.2?} min={:.2?} history={} local={} d3d11va={}",
         points.len(),
         steps,
         pct(50),
@@ -448,7 +450,8 @@ fn measure_rewind_hold() {
         pct(100),
         pct(0),
         points.iter().map(|p| p.history).max().unwrap(),
-        points.iter().map(|p| p.local).max().unwrap()
+        points.iter().map(|p| p.local).max().unwrap(),
+        points.iter().filter(|p| p.hardware).count()
     );
     assert!(actual >= 0.985 * f64::from(rate), "held cadence too slow");
 }

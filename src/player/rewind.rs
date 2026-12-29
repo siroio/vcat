@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 // of the keyboard repeat rate, and never accumulates a queue of stale steps.
 pub(super) struct Rewind {
     next: Instant,
+    pub(super) not_before: Option<Instant>,
     cadence: Instant,
     interval: Duration,
     decode_at: Instant,
@@ -19,6 +20,7 @@ impl Rewind {
         Self {
             next,
             cadence: next,
+            not_before: None,
             // A quick tap should not launch a speculative keyframe seek.
             decode_at: pressed + Duration::from_millis(55),
             flush_at: Some(pressed + Duration::from_millis(115)),
@@ -44,6 +46,18 @@ impl Rewind {
             self.next
         };
         if now >= deadline {
+            // Spend a small, bounded part of the next period on an overdue
+            // scan. Check input again after each picture instead of finishing
+            // the whole prefix synchronously at the last cached frame.
+            if !self.first
+                && pending
+                && now - deadline < (self.interval / 2).min(Duration::from_millis(13))
+                && movie.preroll_behind()
+            {
+                movie.preroll(display);
+                self.decode_at = now;
+                return false;
+            }
             if self.first {
                 self.cadence = now;
             }
@@ -76,10 +90,15 @@ impl Rewind {
         self.first = false;
         // Spread the cost of a heavy window over the rest of the GOP.
         // Only carry time debt, never queued input or pictures.
-        let debt = (self.interval * 12).min(Duration::from_millis(400));
+        let debt = (self.interval * 24).min(Duration::from_millis(800));
         self.cadence = (self.cadence + self.interval).max(now - debt);
-        let gap = work.clamp(self.interval * 3 / 4, self.interval);
+        // Overlap preparation with the last few milliseconds of the
+        // previous flip only while late. The presenter enforces the floor.
+        let floor = self.interval * 3 / 4;
+        let prepare = (self.interval / 8).min(Duration::from_millis(4));
+        let gap = work.clamp(floor - prepare, self.interval);
         self.next = self.cadence.max(now + gap);
+        self.not_before = (self.next < now + floor).then_some(now + floor);
     }
 }
 
@@ -175,8 +194,9 @@ fn reverse_clock_keeps_order_and_bounds_late_repeats() {
         let planned = hold.next;
         hold.advance(planned + frame * 3 / 4, Duration::ZERO);
         assert!(hold.next > planned + frame);
-        hold.advance(hold.next, Duration::ZERO);
-        hold.advance(hold.next, Duration::ZERO);
+        for _ in 0..2 {
+            hold.advance(hold.not_before.unwrap_or(hold.next), Duration::ZERO);
+        }
         assert_eq!(hold.next, planned + frame * 3);
         // A slow seek must not build a queue of input to replay on release.
         let late = hold.next + frame * 10;
@@ -200,12 +220,12 @@ fn a_heavy_window_can_recover_without_changing_the_next_idle_cadence() {
     }
     for _ in 40..100 {
         hold.advance(now, Duration::ZERO);
-        now = hold.next;
+        now = hold.not_before.unwrap_or(hold.next);
     }
     assert_eq!(now, start + period * 100);
     let late = now + Duration::from_secs(3);
     hold.advance(late, Duration::ZERO);
-    assert!(hold.cadence >= late - Duration::from_millis(400));
+    assert!(hold.cadence >= late - Duration::from_millis(800));
 }
 
 #[test]
@@ -220,15 +240,31 @@ fn busy_gpu_gets_a_full_period_before_the_clock_recovers() {
         at = hold.next;
     }
     hold.advance(at, Duration::ZERO);
-    assert_eq!(hold.next, at + period * 3 / 4);
+    assert_eq!(hold.not_before, Some(at + period * 3 / 4));
     for _ in 0..30 {
-        let before = hold.next;
+        let before = hold.not_before.unwrap_or(hold.next);
         hold.advance(before, Duration::ZERO);
-        assert!(hold.next >= before + period * 3 / 4);
+        assert!(hold.not_before.unwrap_or(hold.next) >= before + period * 3 / 4);
     }
     let before = hold.next;
     hold.advance(before, Duration::ZERO);
     assert_eq!(hold.next, before + period);
+}
+
+#[test]
+fn a_late_flip_can_start_drawing_during_the_minimum_display_interval() {
+    let mut hold = Rewind::new(Instant::now(), 30);
+    let period = hold.interval;
+    let late = hold.next + period * 18;
+    hold.advance(late, Duration::ZERO);
+    let floor = late + period * 3 / 4;
+    assert!(
+        hold.next < floor,
+        "reserve time for drawing before the flip"
+    );
+    assert!(floor - hold.next <= Duration::from_millis(4));
+    assert_eq!(hold.not_before, Some(floor));
+    assert_eq!(hold.cadence, late - period * 17);
 }
 
 #[test]

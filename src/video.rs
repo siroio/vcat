@@ -5,7 +5,7 @@ use std::{
 };
 use vcat_controls::{Config, Track};
 use vcat_decode::{Decoder, Frame};
-use vcat_render::{Picture, Presenter};
+use vcat_render::{Delivery, Picture, Presenter};
 
 use crate::{
     audio::{Audio, AudioError},
@@ -326,18 +326,14 @@ impl Movie {
         self.history.current()
     }
     pub fn show(&mut self, display: &mut Presenter) -> Result<(), String> {
-        self.draw(display, false)
+        self.draw(display, Delivery::Latest)
     }
-    fn draw(&mut self, display: &mut Presenter, ordered: bool) -> Result<(), String> {
+    fn draw(&mut self, display: &mut Presenter, delivery: Delivery) -> Result<(), String> {
         if self.companion.is_some() {
             self.sync_comparison(display)?;
         }
         if let Some(s) = self.current() {
-            if ordered {
-                display.show_ordered(&s.image)?;
-            } else {
-                display.show(&s.image)?;
-            }
+            display.show_with(&s.image, delivery)?;
         }
         Ok(())
     }
@@ -592,7 +588,12 @@ impl Movie {
         Ok(())
     }
 
-    pub fn step(&mut self, delta: i32, display: &mut Presenter) -> Result<(), String> {
+    pub fn step_at(
+        &mut self,
+        delta: i32,
+        display: &mut Presenter,
+        not_before: Option<Instant>,
+    ) -> Result<(), String> {
         self.pause();
         self.ended = false;
         let count = delta.unsigned_abs() as usize;
@@ -603,7 +604,12 @@ impl Movie {
             self.step_forward(count, display)?;
         }
         // A multi-frame command has exactly one visible destination.
-        self.draw(display, delta == -1)
+        let delivery = if delta == -1 {
+            Delivery::Ordered { not_before }
+        } else {
+            Delivery::Latest
+        };
+        self.draw(display, delivery)
     }
 
     fn step_forward(&mut self, mut count: usize, display: &mut Presenter) -> Result<(), String> {

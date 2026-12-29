@@ -45,20 +45,26 @@ fn hold_limit(capacity: usize, bytes: usize, slots: usize, available: usize) -> 
     slots.min(1 + (capacity / 2).min(spare / per_slice))
 }
 
-// During a hold or a burst the next seek may cover a whole GOP. Retain
-// references to the decoder's existing array, never allocate extra slices.
-// Reserve the full history first. Do not enlarge a reduced cache or borrow
-// more than 7 UHD NV12 (6 P010) pictures' worth of spare residency.
+// Only use existing surfaces. A full UHD history can overlap a long
+// dependency scan with up to 13 already allocated decoder slices. Reserve
+// the history first and account for drivers charging LOCAL per active slice.
 fn paced_limit(capacity: usize, bytes: usize, slots: usize, available: usize) -> usize {
     if !(5..=BORROW_WINDOW).contains(&capacity) || bytes == 0 || slots <= 1 {
         return hold_limit(capacity, bytes, slots, available);
     }
     const MIB: usize = 1024 * 1024;
+    let full = capacity >= 128 * MIB / bytes;
+    let max_slots = if full {
+        // UHD P010 has half as many history copies as NV12.
+        if bytes > 16 * MIB { 13 } else { 12 }
+    } else {
+        capacity.min(7)
+    };
     let spare = available
         .saturating_sub(capacity.saturating_mul(bytes))
-        .min(144 * MIB);
+        .min(if full { 13 * 24 * MIB } else { 144 * MIB });
     let per_slice = bytes.div_ceil(MIB).saturating_mul(MIB);
-    slots.min(capacity + 1).min(7).min(spare / per_slice)
+    slots.min(max_slots).min(spare / per_slice)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -133,7 +139,18 @@ fn scan_delay(budget: Duration, left: u64, stride: u32) -> Duration {
     share.saturating_mul(stride).min(Duration::from_millis(8))
 }
 
+// Distribute a slow prefix over the remaining flips. Time estimates only
+// schedule work. Frame selection always uses the full stamp.
+fn behind_quota(horizon: usize, ready: usize, advanced: i64, total: i64) -> bool {
+    if !(4..=LOOKAHEAD).contains(&horizon) || ready > horizon || total <= 0 {
+        return false;
+    }
+    let turns = horizon + 1;
+    i128::from(advanced) * (turns as i128) < i128::from(total) * ((turns - ready) as i128)
+}
+
 struct Scan {
+    horizon: usize,
     anchor: Stamp,
     keep_from: Stamp,
     borrow_from: Stamp,
@@ -153,6 +170,7 @@ impl Scan {
         Self {
             anchor,
             keep_from,
+            horizon: 0,
             borrow_from: keep_from,
             discard_before: 0,
             expected: None,
@@ -193,7 +211,10 @@ impl Scan {
                 return Err("Decoder output pool changed during rewind".into());
             }
             let stamp = Stamp::next(self.last, frame.pts_us);
-            self.first.get_or_insert(stamp.us);
+            if self.first.is_none() {
+                self.first = Some(stamp.us);
+                self.horizon = movie.history.before() + movie.reverse.lead.len();
+            }
             self.stride = match self.last {
                 Some(prev) if frame.pruned_prefix() && stamp.us < self.discard_before => {
                     let span = stamp.us.saturating_sub(prev.us);
@@ -297,7 +318,12 @@ impl Scan {
 
 impl Movie {
     pub(super) fn rewind_slots(&self, display: &Presenter) -> usize {
-        let slots = self.decoder.rewind_slots();
+        let sustained = self.reverse.input == Input::Continuous;
+        let slots = if sustained {
+            self.decoder.rewind_slots()
+        } else {
+            self.decoder.step_slots()
+        };
         let capacity = self.history.capacity();
         if slots == 0 || !(2..=BORROW_WINDOW).contains(&capacity) {
             return 0;
@@ -311,10 +337,10 @@ impl Movie {
                 m.usage_bytes,
             )
         });
-        if self.reverse.input == Input::Continuous {
+        if sustained {
             paced_limit(capacity, bytes, slots, available)
         } else {
-            hold_limit(capacity, bytes, slots.min(6), available)
+            hold_limit(capacity, bytes, slots, available)
         }
     }
 
@@ -343,6 +369,24 @@ impl Movie {
         let stamp = lead.front().map_or_else(|| first.stamp(), |s| s.stamp);
         let number = first.number.and_then(|n| n.checked_sub(lead.len() as u64));
         Some((stamp, number))
+    }
+
+    pub fn preroll_behind(&self) -> bool {
+        let Some(scan) = &self.reverse.scan else {
+            return false;
+        };
+        let (Some(first), Some(last)) = (scan.first, scan.last) else {
+            return false;
+        };
+        !self.reverse.rejoin
+            && !scan.at_anchor
+            && scan.slots > 0
+            && behind_quota(
+                scan.horizon,
+                self.history.before() + self.reverse.lead.len(),
+                last.us.saturating_sub(first),
+                scan.anchor.us.saturating_sub(first),
+            )
     }
 
     // A long dependency scan can otherwise fill the driver's command queue
@@ -375,14 +419,15 @@ impl Movie {
         // Leave one interval of headroom for the window change.
         let ready = self.history.before() + self.reverse.lead.len();
         let budget = until_step + interval * ready.saturating_sub(1).min(LOOKAHEAD) as u32;
-        scan_delay(budget, count, scan.stride)
+        // Leave one eighth for the draw and the decoder's reorder delay.
+        scan_delay(budget - budget / 8, count, scan.stride)
     }
 
     // When a small hardware window has to decode a long prefix, racing
     // to make up time can put the next draw behind an entire decode batch.
     // Reserve a fraction of each interval proportional to the scan depth.
-    // 225 us per source picture is the measured pacing allowance for UHD.
-    // The clock clamps this estimate to 3/4..1 period. It never selects a frame.
+    // 150 us per source picture is the measured pacing allowance for UHD.
+    // The clock bounds this delay separately from the actual flip interval.
     pub fn rewind_spacing(&self) -> Duration {
         let Some(scan) = self.reverse.scan.as_ref().filter(|s| s.slots > 0) else {
             return Duration::ZERO;
@@ -392,7 +437,7 @@ impl Movie {
         };
         let span = scan.anchor.us.saturating_sub(first);
         let depth = (span as f64 * self.decoder.fps() / 1e6) as u32;
-        Duration::from_micros(225) * depth
+        Duration::from_micros(150) * depth
     }
 
     pub fn prepare_rewind(&mut self) {
@@ -691,6 +736,20 @@ fn an_unindexed_dependency_scan_rejects_gaps_and_repeated_timestamps() {
 }
 
 #[test]
+fn a_long_scan_shares_work_across_the_remaining_flips() {
+    // Ten turns, 200 source intervals. Before the third flip, 60 should
+    // have been covered, regardless of how many B frames were discarded.
+    assert!(behind_quota(9, 7, 59, 200));
+    assert!(!behind_quota(9, 7, 60, 200));
+    assert!(behind_quota(9, 0, 199, 200));
+    assert!(!behind_quota(9, 0, 200, 200));
+    assert!(!behind_quota(9, 12, 0, 200));
+    assert!(!behind_quota(2, 2, 0, 200));
+    assert!(!behind_quota(9, 0, 0, 0));
+    assert!(!behind_quota(24, 0, i64::MAX, i64::MAX));
+}
+
+#[test]
 fn skipped_dependencies_do_not_compress_the_preroll_schedule() {
     let ms = Duration::from_millis;
     // With 180 nominal frames left and 360 ms available, one frame costs
@@ -722,9 +781,19 @@ fn borrowed_slices_respect_decoder_limits_and_reserved_memory() {
 fn held_rewind_only_borrows_spare_slices_with_headroom() {
     const MIB: usize = 1024 * 1024;
     let frame = 12 * MIB;
-    assert_eq!(paced_limit(10, frame, 12, usize::MAX), 7);
+    assert_eq!(paced_limit(10, frame, 12, usize::MAX), 12);
     assert_eq!(paced_limit(10, frame, 1, usize::MAX), 1);
-    assert_eq!(paced_limit(5, 2 * frame, 12, usize::MAX), 6);
+    assert_eq!(paced_limit(5, 2 * frame, 12, usize::MAX), 12);
+    assert_eq!(paced_limit(5, 2 * frame, 14, usize::MAX), 13);
+    assert_eq!(paced_limit(5, 2 * frame, 13, 432 * MIB - 1), 12);
+    assert_eq!(paced_limit(5, 2 * frame, 13, 432 * MIB), 13);
+    assert_eq!(paced_limit(5, 2 * frame, 12, 264 * MIB), 6);
+    assert_eq!(paced_limit(10, frame, 16, usize::MAX), 12);
+    for capacity in 2..(128 * MIB / frame) {
+        // A smaller user-selected window must also limit retained slices.
+        assert!(paced_limit(capacity, frame, 12, usize::MAX) <= capacity);
+    }
+    assert_eq!(paced_limit(5, frame, 12, usize::MAX), 5);
     assert_eq!(paced_limit(10, frame, 3, usize::MAX), 3);
     assert_eq!(paced_limit(10, frame, 12, 144 * MIB), 2);
     assert_eq!(paced_limit(10, frame, 12, 120 * MIB), 0);

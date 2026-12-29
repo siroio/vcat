@@ -13,6 +13,7 @@ mod tests;
 
 use std::ffi::c_void;
 use std::rc::{Rc, Weak};
+use std::time::Instant;
 
 pub use gpu::Picture;
 use gpu::{Frame, Gpu, Reference, View};
@@ -49,9 +50,11 @@ impl MemoryBudget {
 }
 
 #[derive(Clone, Copy)]
-enum Delivery {
+pub enum Delivery {
+    /// Keep the newest picture when the flip queue is full.
     Latest,
-    Ordered,
+    /// Own one flip per picture, optionally after a minimum display time.
+    Ordered { not_before: Option<Instant> },
 }
 
 /// Keep the presenter, pictures and the child HWND on the playback thread.
@@ -441,15 +444,11 @@ impl Presenter {
 
     /// Present a cached frame. Keep it alive for repaint while paused.
     pub fn show(&mut self, image: &Picture) -> Result<(), String> {
-        self.draw(image, Delivery::Latest)
+        self.show_with(image, Delivery::Latest)
     }
 
-    /// A frame inspection must own a flip before a later image can replace it.
-    pub fn show_ordered(&mut self, image: &Picture) -> Result<(), String> {
-        self.draw(image, Delivery::Ordered)
-    }
-
-    fn draw(&mut self, image: &Picture, delivery: Delivery) -> Result<(), String> {
+    /// Keep this delivery policy for the current draw only, including HDR fallback.
+    pub fn show_with(&mut self, image: &Picture, delivery: Delivery) -> Result<(), String> {
         if !self.gpu.owns(image) {
             return Err("Picture belongs to a different D3D11 device".into());
         }
@@ -496,11 +495,18 @@ impl Presenter {
             self.gpu.draw(target, w, h, frame, hdr);
             match delivery {
                 Delivery::Latest => self.submit()?,
-                Delivery::Ordered => {
+                Delivery::Ordered { not_before } => {
                     // Protect each visible picture for one refresh. A hidden
                     // or minimized parent may have no usable refresh clock.
                     // Still submit every step, without queuing extra images.
                     self.gpu.finish_inspection()?;
+                    // When catching up, drawing may start up to 4 ms early.
+                    // Do not shorten the preceding picture's display time.
+                    if let Some(at) = not_before
+                        && let Some(wait) = at.checked_duration_since(Instant::now())
+                    {
+                        std::thread::sleep(wait);
+                    }
                     let sync = u32::from(self.window.visible() && self.window.display_on());
                     self.pending = false;
                     unsafe { self.swap.Present(sync, DXGI_PRESENT(0)).ok()? };

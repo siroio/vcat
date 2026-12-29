@@ -45,7 +45,7 @@ unsafe extern "C" {
         name: *mut *const c_char,
     ) -> c_int;
     fn vcat_hardware(decoder: *mut c_void) -> c_int;
-    fn vcat_rewind_slots(decoder: *mut c_void) -> c_int;
+    fn vcat_rewind_slots(decoder: *mut c_void, sustained: c_int) -> c_int;
     fn vcat_video(
         decoder: *mut c_void,
         frame: *mut Frame,
@@ -162,6 +162,7 @@ enum VideoOutput {
     TimestampOnly,
     DisplayFrame,
     ThumbnailStart,
+    DependencyFrame,
 }
 
 impl Decoder {
@@ -201,7 +202,7 @@ impl Decoder {
     /// Only for dependency scans that verify the retained sequence.
     /// Non-reference packets earlier than the cutoff may yield no picture.
     pub fn next_dependency(&mut self, before_us: i64) -> Result<Option<Frame>, String> {
-        self.next_video(VideoOutput::DisplayFrame, before_us)
+        self.next_video(VideoOutput::DependencyFrame, before_us)
     }
 
     /// Advance one frame in the same order as `next_frame`, returning only its
@@ -329,7 +330,12 @@ impl Decoder {
     /// How many earlier D3D11 output slices may be retained across decodes,
     /// in addition to one candidate. No extra surfaces are allocated.
     pub fn rewind_slots(&self) -> usize {
-        unsafe { vcat_rewind_slots(self.input.raw) as usize }
+        unsafe { vcat_rewind_slots(self.input.raw, 1) as usize }
+    }
+
+    /// Conservative limit outside a restartable dependency scan.
+    pub fn step_slots(&self) -> usize {
+        unsafe { vcat_rewind_slots(self.input.raw, 0) as usize }
     }
 }
 

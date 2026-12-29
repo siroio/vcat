@@ -13,6 +13,12 @@ use windows::{
     core::{Interface, w},
 };
 
+impl Movie {
+    fn step(&mut self, delta: i32, display: &mut Presenter) -> Result<(), String> {
+        self.step_at(delta, display, None)
+    }
+}
+
 fn adapter_description(display: &Presenter) -> windows::core::Result<String> {
     // SAFETY: The presenter's device is borrowed only while the presenter lives.
     let ptr = display.device();
@@ -365,7 +371,11 @@ fn reverse_after_time_seek_matches_forward_pixels_across_duplicate_keyframes() -
             assert_eq!(current.number, Some(i as u64 + 1));
         }
         assert!(movie.history.extra_bytes() <= slots * bytes);
-        assert!(movie.reverse.retained() <= slots.min(movie.decoder.rewind_slots()));
+        assert!(
+            movie.reverse.retained() <= slots.min(movie.decoder.rewind_slots()),
+            "frame {i}, {} borrowed slices for {slots} history slots",
+            movie.reverse.retained()
+        );
         if !(35..44).contains(&i) {
             idle(&mut movie, display);
         }

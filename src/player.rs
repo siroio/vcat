@@ -1107,7 +1107,8 @@ impl Player {
                             movie.pause();
                             movie.seek_occurrence(us, repeat, Some(dest), display)?;
                         } else {
-                            movie.step(n, display)?;
+                            let not_before = self.rewind.as_ref().and_then(|hold| hold.not_before);
+                            movie.step_at(n, display, not_before)?;
                         }
                     }
                     Step(_) => return Err("maximum frame-step count is 1000".into()),

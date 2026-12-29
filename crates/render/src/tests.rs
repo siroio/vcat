@@ -113,7 +113,9 @@ fn consecutive_inspection_frames_each_advance_the_dxgi_flip_count() -> Result<()
     let before = p.present_count()?;
     for step in 1..=48 {
         let picture = if step % 2 == 1 { &a } else { &b };
-        p.show_ordered(picture)?;
+        let not_before = (step == 2).then(|| Instant::now() + Duration::from_millis(4));
+        p.show_with(picture, Delivery::Ordered { not_before })?;
+        assert!(not_before.is_none_or(|at| Instant::now() >= at));
         assert_eq!(
             p.present_count()?,
             before + step,
