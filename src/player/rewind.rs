@@ -1,6 +1,13 @@
 //! Continuous single-frame inspection runs on the existing playback thread.
 use super::{Answer, Command, Movie, Player, Presenter};
 use std::time::{Duration, Instant};
+use windows::Win32::{
+    Foundation::HANDLE,
+    System::Threading::{
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        THREAD_PRIORITY_NORMAL,
+    },
+};
 
 // The first step is immediate. The player owns repeat timing independently
 // of the keyboard repeat rate, and never accumulates a queue of stale steps.
@@ -12,6 +19,7 @@ pub(super) struct Rewind {
     decode_at: Instant,
     flush_at: Option<Instant>,
     first: bool,
+    restore: Option<HANDLE>,
 }
 
 impl Rewind {
@@ -25,6 +33,7 @@ impl Rewind {
             decode_at: pressed + Duration::from_millis(55),
             flush_at: Some(pressed + Duration::from_millis(115)),
             first: true,
+            restore: None,
             interval: Duration::from_secs_f64(1.0 / f64::from(fps.max(1))),
         }
     }
@@ -96,6 +105,23 @@ impl Rewind {
             || (!self.first && behind && late < (self.interval / 2).min(Duration::from_millis(13)))
     }
 
+    // Prioritize a sustained hold over competing normal work. Leave taps
+    // and threads with a non-default priority alone.
+    fn begin_repeat(&mut self) {
+        if self.first {
+            // SAFETY: Rewind is !Send, so the pseudo-handle refers to the
+            // same playback thread here and on drop.
+            unsafe {
+                let thread = GetCurrentThread();
+                if GetThreadPriority(thread) == THREAD_PRIORITY_NORMAL.0
+                    && SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL).is_ok()
+                {
+                    self.restore = Some(thread);
+                }
+            }
+        }
+    }
+
     fn advance(&mut self, now: Instant, work: Duration) {
         self.first = false;
         // Spread the cost of a heavy window over the rest of the GOP.
@@ -109,6 +135,19 @@ impl Rewind {
         let gap = work.clamp(floor - prepare, self.interval);
         self.next = self.cadence.max(now + gap);
         self.not_before = (self.next < now + floor).then_some(now + floor);
+    }
+}
+
+impl Drop for Rewind {
+    fn drop(&mut self) {
+        if let Some(thread) = self.restore {
+            // SAFETY: this guard cannot move off the playback thread.
+            unsafe {
+                if GetThreadPriority(thread) == THREAD_PRIORITY_ABOVE_NORMAL.0 {
+                    let _ = SetThreadPriority(thread, THREAD_PRIORITY_NORMAL);
+                }
+            }
+        }
     }
 }
 
@@ -137,6 +176,7 @@ impl Player {
             return;
         };
         if hold.due(movie, display) {
+            hold.begin_repeat();
             let result = self.rewind_one();
             self.publish_result(&result);
             if let Some(hold) = &mut self.rewind {
@@ -184,6 +224,29 @@ impl Player {
         }
         result
     }
+}
+
+#[test]
+fn held_rewind_restores_the_playback_thread_priority() {
+    // SAFETY: This pseudo-handle refers to the current test thread.
+    let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+    let original = priority();
+    {
+        let mut hold = Rewind::new(Instant::now(), 30);
+        assert_eq!(priority(), original);
+        hold.begin_repeat();
+        let expected = if original == THREAD_PRIORITY_NORMAL.0 {
+            THREAD_PRIORITY_ABOVE_NORMAL.0
+        } else {
+            original
+        };
+        assert_eq!(priority(), expected);
+        let mut nested = Rewind::new(Instant::now(), 24);
+        nested.begin_repeat();
+        drop(nested);
+        assert_eq!(priority(), expected);
+    }
+    assert_eq!(priority(), original);
 }
 
 #[test]
