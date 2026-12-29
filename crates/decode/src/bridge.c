@@ -315,6 +315,28 @@ int vcat_rewind_slots(const Input *d, int sustained) {
     return FFMIN(limit, d->rewind_slots);
 }
 
+// The container index can start at zero even when an edit list shifts
+// the stream. Only estimate memory use from an index with a known origin.
+// Copy the timestamp before consulting the stream again.
+int64_t vcat_keyframe_before(const Input *d, int64_t time_us) {
+    if (time_us <= 0)
+        return 0;
+    const AVIndexEntry *first = avformat_index_get_entry(d->stream, 0);
+    if (!first || !(first->flags & AVINDEX_KEYFRAME))
+        return -1;
+    int64_t base = first->timestamp;
+    if (base == AV_NOPTS_VALUE || (base != 0 && base != d->stream->start_time))
+        return -1;
+    AVRational scale = d->stream->time_base;
+    int64_t target = av_sat_add64(base, av_rescale_q_rnd(time_us, AV_TIME_BASE_Q,
+                                                        scale, AV_ROUND_DOWN));
+    const AVIndexEntry *key = avformat_index_get_entry_from_timestamp(
+        d->stream, target, AVSEEK_FLAG_BACKWARD);
+    if (!key || key->timestamp < base || key->timestamp > target)
+        return -1;
+    return av_rescale_q(av_sat_sub64(key->timestamp, base), scale, AV_TIME_BASE_Q);
+}
+
 int vcat_seek(Input *d, int64_t time_us) {
     int64_t target = av_rescale_q_rnd(av_sat_add64(time_us, d->origin_us),
                                       AV_TIME_BASE_Q, d->stream->time_base, AV_ROUND_DOWN);

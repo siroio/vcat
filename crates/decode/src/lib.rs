@@ -29,6 +29,7 @@ unsafe extern "C" {
         fps: *mut f64,
     ) -> c_int;
     fn vcat_close(decoder: *mut c_void);
+    fn vcat_keyframe_before(decoder: *mut c_void, time_us: i64) -> i64;
     fn vcat_seek(decoder: *mut c_void, time_us: i64) -> c_int;
     fn vcat_has_audio(decoder: *mut c_void) -> c_int;
     fn vcat_chapter(
@@ -332,6 +333,13 @@ impl Decoder {
     /// in addition to one candidate. No extra surfaces are allocated.
     pub fn rewind_slots(&self) -> usize {
         unsafe { vcat_rewind_slots(self.input.raw, 1) as usize }
+    }
+
+    /// Approximate start of the dependency chain in video-relative microseconds.
+    /// Only consult the container index. Zero is the start of the video.
+    pub fn keyframe_hint(&self, time_us: i64) -> Option<i64> {
+        let time = unsafe { vcat_keyframe_before(self.input.raw, time_us) };
+        (time >= 0).then_some(time)
     }
 
     /// Whether another speculative decode first needs a free output slice.

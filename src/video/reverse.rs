@@ -68,6 +68,19 @@ fn paced_limit(capacity: usize, bytes: usize, slots: usize, available: usize) ->
     slots.min(max_slots).min(spare / per_slice)
 }
 
+// Use the small window when two successive scans can fit comfortably.
+// A preceding GOP of 120 pictures leaves room for both windows (up to
+// 48 pictures) and reordering in the measured 180-picture allowance.
+// Estimates only affect residency, never the requested frame or its order.
+fn short_scan(anchor: i64, from: i64, fps: f64, keyframe: impl Fn(i64) -> Option<i64>) -> bool {
+    let Some(first) = keyframe(from) else {
+        return false;
+    };
+    let depth = |end: i64, start| (end.saturating_sub(start) as f64 * fps / 1e6).round();
+    depth(anchor, first) <= 180.0
+        && (first == 0 || keyframe(first - 1).is_some_and(|prev| depth(first, prev) <= 120.0))
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Input {
     #[default]
@@ -522,6 +535,31 @@ impl Movie {
         }
     }
 
+    // A large NV12 pool can cost a full 4K picture for every active slice.
+    // Keep the wider allowance across an expensive boundary. Never retire
+    // a slice that still belongs to the preceding scan.
+    fn scan_slots(&self, anchor: Stamp, number: Option<u64>, slots: usize) -> usize {
+        let capacity = self.history.capacity();
+        if capacity < 10 || slots <= 8 {
+            return slots;
+        }
+        let small = self.decoder.step_slots();
+        if small == 0 || self.reverse.lead.len() > small {
+            return slots;
+        }
+        let start = self.keep_from(anchor, number, 2 * (capacity + slots));
+        if short_scan(
+            anchor.us,
+            start.us.saturating_sub(1),
+            self.decoder.fps(),
+            |us| self.decoder.keyframe_hint(us),
+        ) {
+            small
+        } else {
+            slots
+        }
+    }
+
     fn scan_one(&mut self, display: &mut Presenter) -> Result<bool, String> {
         // The decoder will seek below. Only now may we retire the far
         // end of the cached future to make room for the preceding picture.
@@ -564,6 +602,11 @@ impl Movie {
             }
             let (anchor, number) = self.rewind_anchor().ok_or("No reverse history")?;
             let capacity = self.history.capacity();
+            let slots = if accelerate {
+                self.scan_slots(anchor, number, slots)
+            } else {
+                slots
+            };
             let keep_from = self.keep_from(anchor, number, capacity);
             self.pending = None;
             let start = if accelerate {
@@ -747,6 +790,24 @@ fn an_unindexed_dependency_scan_rejects_gaps_and_repeated_timestamps() {
             repeat: 1
         }
     ));
+}
+
+#[test]
+fn short_scans_require_a_bounded_prefix_and_a_short_preceding_gop() {
+    let frame = 40_000;
+    let fits = |anchor: i64, keys: &[i64]| {
+        short_scan(anchor * frame, (anchor - 48) * frame - 1, 25.0, |at| {
+            keys.iter().rev().map(|t| t * frame).find(|&us| us <= at)
+        })
+    };
+    assert!(fits(180, &[0]));
+    assert!(!fits(181, &[0]));
+    assert!(fits(284, &[0, 120, 240]));
+    assert!(fits(350, &[0, 120, 240]));
+    assert!(!fits(350, &[0, 180]));
+    assert!(!fits(350, &[0, 240]));
+    assert!(!fits(350, &[240]));
+    assert!(!fits(350, &[]));
 }
 
 #[test]

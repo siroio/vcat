@@ -117,6 +117,30 @@ fn reordered_video_seek_drain_and_frame_lifetime() {
 }
 
 #[test]
+fn rewind_index_hints_use_the_video_origin_without_moving_the_reader() {
+    let clip = Clip::generate(
+        "keyframes.mp4",
+        &[
+            "-i",
+            "color=s=160x96:r=25:d=3",
+            "-c:v",
+            "libopenh264",
+            "-g",
+            "25",
+            "-output_ts_offset",
+            "5",
+        ],
+    );
+    let mut d = Decoder::open_worker(&clip.0).unwrap();
+    assert_eq!(d.next_timestamp().unwrap(), Some(0));
+    assert_eq!(d.keyframe_hint(0), Some(0));
+    assert_eq!(d.keyframe_hint(999_999), Some(0));
+    assert_eq!(d.keyframe_hint(1_000_000), Some(1_000_000));
+    assert_eq!(d.keyframe_hint(2_500_000), Some(2_000_000));
+    assert_eq!(d.next_timestamp().unwrap(), Some(40_000));
+}
+
+#[test]
 fn thumbnails_fit_the_display_aspect_and_use_tightly_packed_bgra() {
     for (name, source, expected) in [
         ("anamorphic.mkv", "320x240,setsar=4/3", (224, 126)),
