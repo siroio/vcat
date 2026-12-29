@@ -125,6 +125,14 @@ fn consecutive_after_cutoff(last: Option<Stamp>, stamp: Stamp, cutoff: i64, dura
     }
 }
 
+// A pruned B-frame prefix can return one picture for several source
+// intervals. Pace by the time it covered so the GPU queue doesn't fill
+// ahead of the next draw. Frame selection never uses this estimate.
+fn scan_delay(budget: Duration, left: u64, stride: u32) -> Duration {
+    let share = budget / left.clamp(1, u32::MAX as u64) as u32;
+    share.saturating_mul(stride).min(Duration::from_millis(8))
+}
+
 struct Scan {
     anchor: Stamp,
     keep_from: Stamp,
@@ -134,6 +142,7 @@ struct Scan {
     slots: usize,
     last: Option<Stamp>,
     first: Option<i64>,
+    stride: u32,
     candidate: Option<Frame>,
     at_anchor: bool,
     lead: VecDeque<Deferred>,
@@ -150,6 +159,7 @@ impl Scan {
             slots,
             last: None,
             first: None,
+            stride: 1,
             candidate: None,
             at_anchor: false,
             lead: VecDeque::new(),
@@ -184,6 +194,13 @@ impl Scan {
             }
             let stamp = Stamp::next(self.last, frame.pts_us);
             self.first.get_or_insert(stamp.us);
+            self.stride = match self.last {
+                Some(prev) if frame.pruned_prefix() && stamp.us < self.discard_before => {
+                    let span = stamp.us.saturating_sub(prev.us);
+                    ((span as f64 * movie.decoder.fps() / 1e6).round() as u32).max(1)
+                }
+                _ => 1,
+            };
             if frame.pruned_prefix()
                 && self.expected.is_none()
                 && !consecutive_after_cutoff(
@@ -358,7 +375,7 @@ impl Movie {
         // Leave one interval of headroom for the window change.
         let ready = self.history.before() + self.reverse.lead.len();
         let budget = until_step + interval * ready.saturating_sub(1).min(LOOKAHEAD) as u32;
-        (budget / count.clamp(1, u32::MAX as u64) as u32).min(Duration::from_millis(8))
+        scan_delay(budget, count, scan.stride)
     }
 
     // When a small hardware window has to decode a long prefix, racing
@@ -671,6 +688,18 @@ fn an_unindexed_dependency_scan_rejects_gaps_and_repeated_timestamps() {
             repeat: 1
         }
     ));
+}
+
+#[test]
+fn skipped_dependencies_do_not_compress_the_preroll_schedule() {
+    let ms = Duration::from_millis;
+    // With 180 nominal frames left and 360 ms available, one frame costs
+    // 2 ms. A decode that advances by three frames consumes three shares.
+    assert_eq!(scan_delay(ms(360), 180, 1), ms(2));
+    assert_eq!(scan_delay(ms(360), 180, 3), ms(6));
+    assert_eq!(scan_delay(ms(360), 180, u32::MAX), ms(8));
+    assert_eq!(scan_delay(ms(4), 0, 1), ms(4));
+    assert_eq!(scan_delay(Duration::ZERO, 180, 2), Duration::ZERO);
 }
 
 #[test]
