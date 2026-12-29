@@ -143,6 +143,10 @@ impl View {
         focus.focus(window, cx);
         cx.on_blur(&focus, window, |view, _, _| view.end_rewind())
             .detach();
+        // An inactive window can lose its entire focus path without
+        // sending a blur event for the previously focused element.
+        cx.on_focus_lost(window, |view, _, _| view.end_rewind())
+            .detach();
         cx.observe_window_activation(window, |view, window, _| {
             if !window.is_window_active() {
                 view.end_rewind();

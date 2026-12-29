@@ -49,10 +49,12 @@ impl Rewind {
             // Spend a small, bounded part of the next period on an overdue
             // scan. Check input again after each picture instead of finishing
             // the whole prefix synchronously at the last cached frame.
-            if !self.first
-                && pending
-                && now - deadline < (self.interval / 2).min(Duration::from_millis(13))
-                && movie.preroll_behind()
+            if pending
+                && self.wait_for_scan(
+                    now - deadline,
+                    movie.history.before(),
+                    movie.preroll_behind(),
+                )
             {
                 movie.preroll(display);
                 self.decode_at = now;
@@ -84,6 +86,14 @@ impl Rewind {
             std::thread::sleep((wake - now).min(Duration::from_millis(4)));
         }
         false
+    }
+
+    // At the front of the history a synchronous step would decode the
+    // whole remaining prefix. Keep polling the release command between
+    // pictures even after the presentation deadline has passed.
+    fn wait_for_scan(&self, late: Duration, cached: usize, behind: bool) -> bool {
+        cached == 0
+            || (!self.first && behind && late < (self.interval / 2).min(Duration::from_millis(13)))
     }
 
     fn advance(&mut self, now: Instant, work: Duration) {
@@ -249,6 +259,21 @@ fn busy_gpu_gets_a_full_period_before_the_clock_recovers() {
     let before = hold.next;
     hold.advance(before, Duration::ZERO);
     assert_eq!(hold.next, before + period);
+}
+
+#[test]
+fn an_empty_window_stays_interruptible_past_the_deadline() {
+    let mut hold = Rewind::new(Instant::now(), 30);
+    let late = Duration::from_secs(1);
+    assert!(hold.wait_for_scan(late, 0, false));
+    assert!(!hold.wait_for_scan(Duration::ZERO, 1, true));
+    hold.advance(hold.next, Duration::ZERO);
+    assert!(hold.wait_for_scan(late, 0, true));
+    assert!(hold.wait_for_scan(late, 0, false));
+    assert!(!hold.wait_for_scan(late, 1, true));
+    assert!(hold.wait_for_scan(Duration::from_millis(10), 1, true));
+    assert!(!hold.wait_for_scan(Duration::from_millis(13), 1, true));
+    assert!(!hold.wait_for_scan(Duration::ZERO, 1, false));
 }
 
 #[test]
