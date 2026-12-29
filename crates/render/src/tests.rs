@@ -294,7 +294,10 @@ fn dedicated_thread_presents_and_resizes_under_hidden_parent() -> Result<(), Str
     let parent = hidden_parent()?;
     let raw = parent.hwnd.0 as isize;
     let worker = thread::spawn(move || -> Result<(), String> {
-        let mut presenter = unsafe { Presenter::new(raw)? };
+        let prepared = Presenter::prepare()?;
+        let device = prepared.decoder_device().as_raw();
+        let mut presenter = unsafe { prepared.attach(raw)? };
+        assert_eq!(presenter.device(), device);
         let hwnd = presenter.window.hwnd;
         let style = || WINDOW_STYLE(unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32);
         assert!(style().contains(WS_CHILD | WS_DISABLED));

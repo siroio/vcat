@@ -8,7 +8,7 @@ mod settings;
 mod theme;
 mod transport;
 
-use crate::player::{Handle, Snapshot};
+use crate::player::{Handle, PendingHandle, Snapshot};
 use gpui::{
     App, Bounds, Context, DisplayId, Entity, ExternalPaths, FocusHandle, FontWeight, MouseButton,
     MouseMoveEvent, MouseUpEvent, PathPromptOptions, TitlebarOptions, Window, WindowBounds,
@@ -100,7 +100,8 @@ impl View {
         window: &mut Window,
         cx: &mut Context<Self>,
         config: Config,
-        initial: Option<PathBuf>,
+        pending: PendingHandle,
+        opening_media: bool,
     ) -> Self {
         let RawWindowHandle::Win32(raw) = HasWindowHandle::window_handle(window)
             .expect("GPUI HWND")
@@ -108,14 +109,13 @@ impl View {
         else {
             unreachable!("Windows renderer")
         };
-        let opening_media = initial.is_some();
         let initial_rect = opening_media.then(|| {
             let size = window.viewport_size();
             let width = f32::from(size.width);
             let height = (f32::from(size.height) - HEADER - TRANSPORT).max(0.);
             video_rect(HEADER, width, height, window.scale_factor())
         });
-        let player = Handle::start(raw.hwnd.get(), config.clone(), initial, initial_rect);
+        let player = pending.attach(raw.hwnd.get(), initial_rect);
         let close = player.on_close();
         window.on_window_should_close(cx, move |_, _| close());
         let main_id = Window::window_handle(window).window_id();
@@ -544,11 +544,13 @@ fn title_options(title: &'static str) -> Option<TitlebarOptions> {
 }
 
 pub fn run(initial: Option<PathBuf>, config: Config) {
+    let opening_media = initial.is_some();
+    let pending = Handle::start(config.clone(), initial);
     gpui_platform::application()
         .with_assets(icons::Icons)
         .run(move |cx: &mut App| {
             let chrome = HEADER + TRANSPORT;
-            let preferred = if initial.is_some() { 1120. } else { 800. };
+            let preferred = if opening_media { 1120. } else { 800. };
             let width = cx.primary_display().map_or(preferred, |display| {
                 let screen = display.visible_bounds().size;
                 (f32::from(screen.width) - 56.)
@@ -568,7 +570,9 @@ pub fn run(initial: Option<PathBuf>, config: Config) {
                     titlebar: title_options("vcat"),
                     ..Default::default()
                 },
-                move |window, cx| cx.new(|cx| View::new(window, cx, config, initial)),
+                move |window, cx| {
+                    cx.new(|cx| View::new(window, cx, config, pending, opening_media))
+                },
             );
             cx.spawn(async move |cx| {
                 cx.update(move |cx| cx.activate(true));

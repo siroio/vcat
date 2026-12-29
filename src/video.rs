@@ -6,6 +6,7 @@ use std::{
 use vcat_controls::{Config, Track};
 use vcat_decode::{Decoder, Frame};
 use vcat_render::{Delivery, Picture, Presenter};
+use windows::{Win32::Graphics::Direct3D11::ID3D11Device, core::Interface};
 
 use crate::{
     audio::{Audio, AudioError},
@@ -81,7 +82,7 @@ pub struct Movie {
 
 impl Movie {
     pub fn open(path: &Path, config: &Config, display: &mut Presenter) -> Result<Self, String> {
-        let (decoder, first) = Self::read_first(path, config.hwdec, display)?;
+        let (decoder, first) = Self::read_first(path, config.hwdec, display.decoder_device())?;
         Self::from_first(decoder, first, config, display)
     }
 
@@ -90,10 +91,11 @@ impl Movie {
     pub fn read_first(
         path: &Path,
         hwdec: bool,
-        display: &Presenter,
+        device: &ID3D11Device,
     ) -> Result<(Decoder, Frame), String> {
         let open = |device| -> Result<_, String> {
-            // SAFETY: The presenter outlives the decoder; both run on this thread.
+            // SAFETY: The device is borrowed throughout open. FFmpeg retains
+            // its own reference before returning a hardware decoder.
             let mut decoder = unsafe { Decoder::open(path, device)? };
             let first = decoder
                 .next_frame()
@@ -102,7 +104,7 @@ impl Movie {
             Ok((decoder, first))
         };
         if hwdec {
-            open(display.device()).or_else(|err| {
+            open(device.as_raw()).or_else(|err| {
                 eprintln!("Hardware decode unavailable ({err}), retrying on CPU");
                 open(std::ptr::null_mut())
             })

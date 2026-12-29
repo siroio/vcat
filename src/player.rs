@@ -360,17 +360,41 @@ pub struct Handle {
     view: Arc<Mutex<Snapshot>>,
     last_step: Option<Receiver<Answer>>,
 }
+
+type VideoRect = (i32, u32, u32);
+
+pub struct PendingHandle {
+    handle: Handle,
+    window: Sender<(isize, Option<VideoRect>)>,
+}
+
+enum Parent {
+    Waiting(Receiver<(isize, Option<VideoRect>)>),
+    Attached(isize),
+}
+
+impl Parent {
+    fn wait(&mut self, rect: &mut Option<VideoRect>) -> Result<isize, String> {
+        match self {
+            Self::Attached(hwnd) => Ok(*hwnd),
+            Self::Waiting(rx) => {
+                let (hwnd, initial) = rx.recv().map_err(|_| "window creation cancelled")?;
+                *rect = initial;
+                *self = Self::Attached(hwnd);
+                Ok(hwnd)
+            }
+        }
+    }
+}
+
 impl Handle {
-    pub fn start(
-        hwnd: isize,
-        config: Config,
-        initial: Option<PathBuf>,
-        initial_rect: Option<(i32, u32, u32)>,
-    ) -> Self {
+    /// Start the playback thread before GPUI creates the main window. The
+    /// worker owns the GPU and decoder throughout, including during startup.
+    pub fn start(config: Config, initial: Option<PathBuf>) -> PendingHandle {
+        let (window, parent) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
         let view = Arc::new(Mutex::new(Snapshot::default()));
         let shared = view.clone();
-        let commands = tx.clone();
         thread::spawn(move || {
             let apartment = ComApartment::open();
             let plugins = Plugins::load(&config);
@@ -388,9 +412,9 @@ impl Handle {
                 preview: Preview::default(),
                 notice: Default::default(),
                 playlist: None,
-                hwnd,
+                parent: Parent::Waiting(parent),
                 display: None,
-                video_rect: initial_rect,
+                video_rect: None,
                 baseline: config.clone(),
                 config,
                 positions: Positions::new(),
@@ -406,35 +430,45 @@ impl Handle {
                 last_error: String::new(),
                 scanning: None,
             };
-            if let Err(e) = vcat_controls::serve(move |cmd| {
-                // Keep endpoint discovery off the playback thread.
-                if matches!(&cmd,Command::Get(key) if key=="audio-devices") {
-                    return crate::audio::output_devices().map(|devices| {
-                        devices
-                            .iter()
-                            .map(|(id, name)| format!("{id}\t{name}"))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    });
-                }
-                let (reply, recv) = mpsc::channel();
-                commands
-                    .send(Action::Command(cmd, Some(reply)))
-                    .map_err(|_| "closed")?;
-                recv.recv_timeout(Duration::from_secs(10))
-                    .map_err(|_| "no playback response")?
-            }) {
-                eprintln!("Local control: {e}");
-            }
             if let Some(path) = initial {
                 player.dispatch(Command::Open(path), None);
             }
-            player.run(rx);
+            // Idle and failed opens may not have needed the window yet.
+            if player.parent.wait(&mut player.video_rect).is_ok() {
+                player.run(rx);
+            }
         });
-        Self {
-            tx,
-            view,
-            last_step: None,
+        PendingHandle {
+            window,
+            handle: Self {
+                tx,
+                view,
+                last_step: None,
+            },
+        }
+    }
+
+    fn listen(&self) {
+        let commands = self.tx.clone();
+        if let Err(e) = vcat_controls::serve(move |cmd| {
+            // Keep endpoint discovery off the playback thread.
+            if matches!(&cmd, Command::Get(key) if key == "audio-devices") {
+                return crate::audio::output_devices().map(|devices| {
+                    devices
+                        .iter()
+                        .map(|(id, name)| format!("{id}\t{name}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+            }
+            let (reply, recv) = mpsc::channel();
+            commands
+                .send(Action::Command(cmd, Some(reply)))
+                .map_err(|_| "closed")?;
+            recv.recv_timeout(Duration::from_secs(10))
+                .map_err(|_| "no playback response")?
+        }) {
+            eprintln!("Local control: {e}");
         }
     }
     pub fn request_quit(&self) -> bool {
@@ -479,6 +513,18 @@ impl Handle {
     }
 }
 
+impl PendingHandle {
+    pub fn attach(self, hwnd: isize, rect: Option<VideoRect>) -> Handle {
+        // A failed GPUI open drops the sender instead and releases the worker.
+        if self.window.send((hwnd, rect)).is_ok() {
+            // Register the endpoint even if opening a file is slow. Only the
+            // pipe thread waits for clients and playback responses.
+            self.handle.listen();
+        }
+        self.handle
+    }
+}
+
 impl Drop for Handle {
     fn drop(&mut self) {
         self.command(Command::Quit);
@@ -497,9 +543,9 @@ struct Player {
     movie: Option<Movie>,
     playlist: Option<Playlist>,
     scanning: Option<Receiver<Result<Playlist, String>>>,
-    hwnd: isize,
+    parent: Parent,
     display: Option<Presenter>,
-    video_rect: Option<(i32, u32, u32)>,
+    video_rect: Option<VideoRect>,
     recovery: Recovery,
     skipped: usize,
     plugins: Plugins,
@@ -706,9 +752,22 @@ impl Player {
         self.caption.clear();
         // Keep the second D3D device, video child and swap chain off the idle
         // startup path. The GPUI thread owns hwnd and keeps pumping messages.
+        let mut initial = None;
         if self.display.is_none() {
+            let prepared = Presenter::prepare()?;
+            if matches!(self.parent, Parent::Waiting(_)) {
+                // Only the child HWND and swap chain need to wait for GPUI.
+                // Keep errors for the same playlist skip policy as later opens.
+                let path = self.playlist.as_ref().ok_or("no playlist")?.current();
+                initial = Some(Movie::read_first(
+                    path,
+                    self.config.hwdec,
+                    prepared.decoder_device(),
+                ));
+            }
+            let hwnd = self.parent.wait(&mut self.video_rect)?;
             // SAFETY: Handle is owned by the live GPUI window for this worker.
-            self.display = Some(unsafe { Presenter::new(self.hwnd)? });
+            self.display = Some(unsafe { prepared.attach(hwnd)? });
         }
         let display = self.display.as_mut().unwrap();
         if was_zoomed {
@@ -720,7 +779,9 @@ impl Player {
         let wrap = auto && self.config.repeat == vcat_controls::Repeat::All;
         let (decoder, first) = loop {
             let path = list.current();
-            match Movie::read_first(path, self.config.hwdec, display) {
+            match initial.take().unwrap_or_else(|| {
+                Movie::read_first(path, self.config.hwdec, display.decoder_device())
+            }) {
                 Ok(source) => break source,
                 Err(reason) => {
                     if !skip_failed || display.device_lost() {

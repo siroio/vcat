@@ -18,6 +18,7 @@ raw-window-handle = "0.6"
 mlua = { version = "0.11", features = ["lua54", "vendored"] }
 windows = { version = "0.62", features = [
     "Win32_Devices_FunctionDiscovery",
+    "Win32_Graphics_Direct3D11",
     "Win32_Media_Audio",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",

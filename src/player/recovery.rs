@@ -90,8 +90,9 @@ impl Player {
         // presented successfully. Time alone is ambiguous for repeated PTS.
         let stamp = old.current().map(|s| (s.us, s.occurrence(), s.number));
         let info = &self.review.info;
+        let hwnd = self.parent.wait(&mut self.video_rect)?;
         // SAFETY: same live parent and playback thread as load_current.
-        let mut output = unsafe { Presenter::new(self.hwnd)? };
+        let mut output = unsafe { Presenter::new(hwnd)? };
         output.set_tone_mapping(self.config.tone_mapping)?;
         output.set_native_hdr(self.config.native_hdr)?;
         output.set_view(

@@ -1,5 +1,5 @@
 //! Exercise real dispatch, worker polling and presentation in a private process.
-use super::{Action, Answer, Handle, Snapshot};
+use super::{Action, Answer, Handle, Parent, Snapshot};
 use std::{
     env, fs,
     os::windows::process::CommandExt,
@@ -17,6 +17,36 @@ use windows::{
 
 const LIMIT: Duration = Duration::from_secs(10);
 const CHILD: &str = "VCAT_REVIEW_TEST_DIR";
+
+#[test]
+fn cancelled_window_creation_releases_the_idle_worker() {
+    // No window or control pipe is registered until attachment.
+    let pending = Handle::start(Config::default(), None);
+    let view = std::sync::Arc::downgrade(&pending.handle.view);
+    drop(pending);
+    let deadline = Instant::now() + LIMIT;
+    while view.strong_count() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "player still waiting for a parent"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn reusing_the_parent_does_not_overwrite_a_later_resize() {
+    let (tx, rx) = mpsc::channel();
+    let mut parent = Parent::Waiting(rx);
+    let mut rect = None;
+    tx.send((42, Some((30, 800, 450)))).unwrap();
+    drop(tx);
+    assert_eq!(parent.wait(&mut rect).unwrap(), 42);
+    assert_eq!(rect, Some((30, 800, 450)));
+    rect = Some((0, 1920, 1080));
+    assert_eq!(parent.wait(&mut rect).unwrap(), 42);
+    assert_eq!(rect, Some((0, 1920, 1080)));
+}
 
 #[test]
 fn hidden_review_controls() {
@@ -116,21 +146,18 @@ struct Session {
 }
 
 impl Session {
-    fn start() -> Self {
+    fn start(initial: PathBuf) -> Self {
         let mut cfg = Config::default();
         cfg.autoplay = false;
         cfg.resume = false;
         cfg.audio_track = Track::Off;
         cfg.frame_limit_mib = 2;
         cfg.plugins = vec!["compare".into()];
-        Self::with_config(cfg)
+        Self::with_size(cfg, Some(initial), 400, 300)
     }
 
-    fn with_config(cfg: Config) -> Self {
-        Self::with_size(cfg, 400, 300)
-    }
-
-    fn with_size(cfg: Config, width: u32, height: u32) -> Self {
+    fn with_size(cfg: Config, initial: Option<PathBuf>, width: u32, height: u32) -> Self {
+        let pending = Handle::start(cfg, initial);
         // No WS_VISIBLE or activation. Keep pumping until the worker has
         // destroyed the child window, including during synchronous requests.
         let parent = unsafe {
@@ -150,7 +177,7 @@ impl Session {
             )
             .unwrap()
         };
-        let handle = Handle::start(parent.0 as isize, cfg, None, Some((0, width, height)));
+        let handle = pending.attach(parent.0 as isize, Some((0, width, height)));
         Self { parent, handle }
     }
 
@@ -331,7 +358,7 @@ fn measure_rewind_hold() {
     cfg.backstep_rate = rate;
     let limit = cfg.frame_limit_mib * 1024 * 1024;
     // Exercise the shader and swap chain at full UHD resolution too.
-    let p = Session::with_size(cfg, 3840, 2160);
+    let p = Session::with_size(cfg, None, 3840, 2160);
     p.run(&format!("open {}", clip.display()));
     p.frame(1, 0);
     match from.as_str() {
@@ -465,9 +492,11 @@ fn exercise(dir: &Path) {
     fs::create_dir_all(&plugins).unwrap();
     let script = plugins.join("compare.lua");
     fs::write(&script, include_str!("../../examples/compare.lua")).unwrap();
-    let p = Session::start();
-    p.run(&format!("open {}", first.display()));
+    let p = Session::start(first.clone());
     p.frame(1, 0);
+    assert_eq!(p.run("get file"), first.to_string_lossy());
+    assert_eq!(p.run("get cache-bytes"), "0");
+    assert_eq!(p.run("get state"), "paused");
     assert!(!unsafe { IsWindowVisible(p.parent) }.as_bool());
     assert_eq!(p.run("get indexed-frames"), "0");
     assert_eq!(p.run("get audio"), "false");

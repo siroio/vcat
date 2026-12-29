@@ -74,20 +74,28 @@ pub struct Presenter {
     pending: bool,
 }
 
-impl Presenter {
-    /// Creates a hidden video child. Call `resize` with the video area in pixels.
+/// The playback device is independent of the window. A decoder can use it
+/// while GPUI creates the parent; attachment never replaces this device.
+pub struct PreparedPresenter(Gpu);
+
+impl PreparedPresenter {
+    pub fn decoder_device(&self) -> &ID3D11Device {
+        &self.0.device
+    }
+
+    /// Create a hidden video child and its swap chain on the playback thread.
     ///
     /// # Safety
     /// `parent_hwnd` must identify this application's live GPUI window.
     /// Its UI thread must keep pumping messages during creation and teardown.
-    pub unsafe fn new(parent_hwnd: isize) -> Result<Self, String> {
-        let gpu = Gpu::new().map_err(|e| format!("D3D11 initialization: {e}"))?;
+    pub unsafe fn attach(self, parent_hwnd: isize) -> Result<Presenter, String> {
+        let gpu = self.0;
         let window =
             VideoWindow::new(HWND(parent_hwnd as _)).map_err(|e| format!("Video window: {e}"))?;
         let (swap, adapter) = gpu
             .swap_chain(window.hwnd)
             .map_err(|e| format!("DXGI swap chain: {e}"))?;
-        Ok(Self {
+        Ok(Presenter {
             target: None,
             swap,
             adapter,
@@ -100,10 +108,30 @@ impl Presenter {
             pending: false,
         })
     }
+}
+
+impl Presenter {
+    pub fn prepare() -> Result<PreparedPresenter, String> {
+        Gpu::new()
+            .map(PreparedPresenter)
+            .map_err(|e| format!("D3D11 initialization: {e}"))
+    }
+
+    /// Creates a hidden video child. Call `resize` with the video area in pixels.
+    ///
+    /// # Safety
+    /// Same parent window requirements as [`PreparedPresenter::attach`].
+    pub unsafe fn new(parent_hwnd: isize) -> Result<Self, String> {
+        unsafe { Self::prepare()?.attach(parent_hwnd) }
+    }
+
+    pub fn decoder_device(&self) -> &ID3D11Device {
+        &self.gpu.device
+    }
 
     /// Borrowed ID3D11Device. AddRef before transferring a reference to FFmpeg.
     pub fn device(&self) -> *mut c_void {
-        self.gpu.device.as_raw()
+        self.decoder_device().as_raw()
     }
 
     /// Cheap, non-blocking DXGI health check, also valid while paused.
