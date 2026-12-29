@@ -108,19 +108,20 @@ impl Reverse {
 
 // A seek need not have a frame index. In that case only use the fast
 // path for an uninterrupted run of actual PTS, including several full
-// frames before the first borrowed slice. A fractional frame period can
-// round up or down by one microsecond. Never infer a frame number here.
-fn consecutive_after_cutoff(last: Option<Stamp>, stamp: Stamp, cutoff: i64, period: i64) -> bool {
+// frames before the first borrowed slice. The previous frame's duration
+// can change on VFR. Its rounded endpoint may differ from the next PTS by
+// one microsecond. Never infer a frame number here.
+fn consecutive_after_cutoff(last: Option<Stamp>, stamp: Stamp, cutoff: i64, duration: i64) -> bool {
     if stamp.us < cutoff {
         return true;
     }
-    if period <= 0 || stamp.repeat != 0 {
+    if duration <= 0 || stamp.repeat != 0 {
         return false;
     }
     if let Some(last) = last.filter(|s| s.us >= cutoff) {
-        stamp.us.saturating_sub(last.us).abs_diff(period) <= 1
+        stamp.us > last.us && stamp.us.saturating_sub(last.us).abs_diff(duration) <= 1
     } else {
-        stamp.us - cutoff <= period.saturating_add(1)
+        stamp.us.saturating_sub(cutoff) <= duration.saturating_add(1)
     }
 }
 
@@ -169,6 +170,7 @@ impl Scan {
 
     fn advance(&mut self, movie: &mut Movie, display: &mut Presenter) -> Result<bool, String> {
         if !self.at_anchor {
+            let previous_duration = self.candidate.as_ref().map(|f| f.duration_us);
             if self.last.is_some_and(|s| s.us >= self.keep_from) {
                 self.stage(movie, display)?;
             }
@@ -188,7 +190,7 @@ impl Scan {
                     self.last,
                     stamp,
                     self.discard_before,
-                    (1e6 / movie.decoder.fps()).round() as i64,
+                    previous_duration.unwrap_or_else(|| (1e6 / movie.decoder.fps()).round() as i64),
                 )
             {
                 return Err("Irregular timestamps in rewind guard".into());
@@ -620,6 +622,24 @@ fn an_unindexed_dependency_scan_rejects_gaps_and_repeated_timestamps() {
     assert!(valid(Some(pts(40_000)), pts(133_333)));
     assert!(valid(Some(pts(133_333)), pts(166_667)));
     assert!(!valid(Some(pts(133_333)), pts(200_000)));
+    assert!(consecutive_after_cutoff(
+        Some(pts(133_333)),
+        pts(200_000),
+        100_000,
+        66_667
+    ));
+    assert!(!consecutive_after_cutoff(
+        Some(pts(133_333)),
+        pts(200_000),
+        100_000,
+        66_665
+    ));
+    assert!(!consecutive_after_cutoff(
+        Some(pts(133_333)),
+        pts(133_333),
+        100_000,
+        1
+    ));
     assert!(!valid(Some(pts(133_333)), pts(130_000)));
     assert!(!valid(Some(pts(99_999)), pts(166_667)));
     assert!(!valid(

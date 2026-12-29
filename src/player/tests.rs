@@ -248,7 +248,7 @@ impl Presentation {
 }
 
 #[test]
-#[ignore = "requires VCAT_REVERSE_PROBE with a constant frame rate and at least 171 frames"]
+#[ignore = "requires VCAT_REVERSE_PROBE with enough frames for the requested range"]
 fn measure_rewind_hold() {
     let clip = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
     let rate = env::var("VCAT_REVERSE_FPS")
@@ -264,13 +264,7 @@ fn measure_rewind_hold() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(150);
-    // Use the source time base independently of vcat's timestamp index.
-    let source = env::var("VCAT_REVERSE_SOURCE").unwrap_or_else(|_| "30".into());
-    let (num, den) = source.split_once('/').unwrap_or((&source, "1"));
-    let num = num.parse::<u64>().unwrap();
-    let den = den.parse::<u64>().unwrap();
-    assert!(start > steps && steps > 3 && num > 0 && den > 0 && rate > 0);
-    let pts = |n: u64| (((n - 1) * 1_000_000 * den + num / 2) / num) as i64;
+    assert!(start > steps && steps > 3 && rate > 0);
     let id = format!("rewind-test-{}", process::id());
     if env::var_os(CHILD).is_none() {
         let dir = env::temp_dir().join(&id);
@@ -298,6 +292,35 @@ fn measure_rewind_hold() {
             .unwrap()
             .starts_with("rewind-test-")
     );
+    // Verify against the source time base, independently of the player's
+    // index. For variable rates read a separate timeline before timing.
+    let source = env::var("VCAT_REVERSE_SOURCE").unwrap_or_else(|_| "30".into());
+    let mut timeline: Vec<(i64, usize)> = vec![];
+    let (num, den) = if source == "vfr" {
+        let mut decoder = vcat_decode::TimestampDecoder::open(&clip).unwrap();
+        while let Some(us) = decoder.next_timestamp().unwrap() {
+            let occurrence = timeline.last().filter(|s| s.0 == us).map_or(0, |s| s.1 + 1);
+            timeline.push((us, occurrence));
+            if timeline.len() as u64 >= start + 30 {
+                break;
+            }
+        }
+        assert!(timeline.len() as u64 >= start);
+        (0, 1)
+    } else {
+        let (num, den) = source.split_once('/').unwrap_or((&source, "1"));
+        let ratio = (num.parse::<u64>().unwrap(), den.parse::<u64>().unwrap());
+        assert!(ratio.0 > 0 && ratio.1 > 0);
+        ratio
+    };
+    let expected = |n: u64| {
+        if timeline.is_empty() {
+            ((((n - 1) * 1_000_000 * den + num / 2) / num) as i64, 0)
+        } else {
+            timeline[(n - 1) as usize]
+        }
+    };
+    let pts = |n| expected(n).0;
     let mut cfg = Config::default();
     cfg.autoplay = false;
     cfg.auto_next = false;
@@ -344,13 +367,18 @@ fn measure_rewind_hold() {
     } else {
         paused.frame.unwrap()
     };
-    assert!(actual_start >= start && actual_start <= start + num / den / 2);
+    let latest = if timeline.is_empty() {
+        start + num / den / 2
+    } else {
+        timeline.len() as u64
+    };
+    assert!((start..=latest).contains(&actual_start));
     assert_eq!(paused.position, pts(actual_start));
     let start = actual_start;
     let (tx, rx) = mpsc::channel();
     p.handle.tx.send(Action::ObserveRewind(tx)).unwrap();
     let baseline = rx.recv_timeout(LIMIT).expect("initial presentation");
-    assert_eq!(baseline.position, (pts(start), 0));
+    assert_eq!(baseline.position, expected(start));
     if from != "time" {
         assert_eq!(baseline.frame, Some(start));
     }
@@ -373,7 +401,7 @@ fn measure_rewind_hold() {
         if from != "time" || sample.frame.is_some() {
             assert_eq!(sample.frame, Some(n));
         }
-        assert_eq!(sample.position, (pts(n), 0));
+        assert_eq!(sample.position, expected(n));
         assert!(sample.history <= limit);
         if env::var_os("VCAT_REVERSE_TRACE").is_some() {
             eprintln!(

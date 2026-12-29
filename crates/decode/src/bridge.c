@@ -153,8 +153,11 @@ static int open_codec(Input *d, const AVCodec *codec, ID3D11Device *device, enum
         ctx->get_format = choose_format;
         ctx->thread_count = 1;
         // FFmpeg already reserves 16 reference and four working surfaces
-        // for H.264 and HEVC here. Limit rewind to that existing pool.
-        if (ctx->codec_id != AV_CODEC_ID_H264 && ctx->codec_id != AV_CODEC_ID_HEVC)
+        // for H.264 and HEVC. Keep the original two extras for level 6
+        // Main 10, which may use all 16 with only five UHD history copies.
+        int large_dpb = ctx->profile == AV_PROFILE_HEVC_MAIN_10 && ctx->level >= 180;
+        if (ctx->codec_id != AV_CODEC_ID_H264 &&
+            (ctx->codec_id != AV_CODEC_ID_HEVC || large_dpb))
             ctx->extra_hw_frames = 2;
     }
     return avcodec_open2(ctx, codec, NULL);
@@ -509,24 +512,29 @@ static int read_video(Input *d, VideoFrame *out, int64_t before_us) {
         const AVCodecContext *c = d->codec;
         const AVHWFramesContext *pool = (const AVHWFramesContext *)src->hw_frames_ctx->data;
         int reorder = FFMAX(c->has_b_frames, d->stream->codecpar->video_delay);
-        int reserved = 0, limit = 1;
+        // One picture can still be the scan candidate when the next
+        // output arrives. Count both in addition to the reference set.
+        int room = pool->initial_pool_size - 2;
         if (c->codec_id == AV_CODEC_ID_H264 && c->refs > 0 && c->refs <= 16 && reorder <= 16) {
-            reserved = FFMAX(4, c->refs + reorder);
+            // Allow two extra surfaces for H.264 reference changes.
+            int reserved = FFMAX(4, c->refs + reorder) + 2;
             // A chain of reference P pictures must be decoded in full.
             // With reordering we can skip non-reference prefixes instead.
-            limit = reorder ? 4 : 9;
+            d->rewind_slots = av_clip(room - reserved, 0, reorder ? 4 : 9);
         } else if (c->codec_id == AV_CODEC_ID_HEVC &&
-                   c->profile == AV_PROFILE_HEVC_MAIN_10 && pool->sw_format == AV_PIX_FMT_P010 &&
-                   (c->level == 150 || c->level == 153 || c->level == 156) &&
-                   (int64_t)src->width * src->height > 8912896 * 3 / 4 && reorder <= 6) {
-            // H.265 A.4.2, levels 5 to 5.2: above 3/4 MaxLumaPs the DPB
-            // of a conforming Main 10 stream holds at most six. P010
-            // leaves room for only five UHD copies in the default history.
-            reserved = 6;
-            limit = 6;
+                   c->profile == AV_PROFILE_HEVC_MAIN_10 && pool->sw_format == AV_PIX_FMT_P010) {
+            // P010 leaves room for only five UHD history copies. Reserve
+            // the entire HEVC DPB unless H.265 A.4.2 guarantees a smaller
+            // one (levels 5 to 5.2, above 3/4 MaxLumaPs).
+            int dpb = 16;
+            if ((c->level == 150 || c->level == 153 || c->level == 156) &&
+                (int64_t)src->width * src->height > 8912896 * 3 / 4 && reorder <= 6)
+                dpb = 6;
+            d->rewind_slots = av_clip(room - dpb, 0, 6);
+        } else if (c->codec_id == AV_CODEC_ID_VP9) {
+            // VP9 keeps eight reference slots, including hidden pictures.
+            d->rewind_slots = av_clip(room - 8, 0, 4);
         }
-        if (reserved)
-            d->rewind_slots = av_clip(pool->initial_pool_size - reserved - 4, 0, limit);
     }
     return 1;
 }
