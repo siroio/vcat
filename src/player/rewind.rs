@@ -72,18 +72,13 @@ impl Rewind {
         false
     }
 
-    fn advance(&mut self, now: Instant, gpu_busy: bool) {
+    fn advance(&mut self, now: Instant, work: Duration) {
         self.first = false;
-        // Don't pile more work on an outstanding draw at a GOP boundary.
-        // Let a short delay wash out over several frames once the GPU is
-        // ready again. Only carry time debt, never queued input or pictures.
-        let debt = (self.interval * 6).min(Duration::from_millis(200));
+        // Spread the cost of a heavy window over the rest of the GOP.
+        // Only carry time debt, never queued input or pictures.
+        let debt = (self.interval * 12).min(Duration::from_millis(400));
         self.cadence = (self.cadence + self.interval).max(now - debt);
-        let gap = if gpu_busy {
-            self.interval
-        } else {
-            self.interval * 3 / 4
-        };
+        let gap = work.clamp(self.interval * 3 / 4, self.interval);
         self.next = self.cadence.max(now + gap);
     }
 }
@@ -120,7 +115,14 @@ impl Player {
                     .display
                     .as_ref()
                     .is_some_and(|d| !d.preroll_ready(false));
-                hold.advance(Instant::now(), busy);
+                let work = if busy {
+                    hold.interval
+                } else {
+                    self.movie
+                        .as_ref()
+                        .map_or(Duration::ZERO, Movie::rewind_spacing)
+                };
+                hold.advance(Instant::now(), work);
             }
         }
     }
@@ -167,20 +169,43 @@ fn reverse_clock_keeps_order_and_bounds_late_repeats() {
         for i in 0..150 {
             let due = first + frame * i;
             assert_eq!(hold.next, due);
-            hold.advance(due + frame / 5, false);
+            hold.advance(due + frame / 5, Duration::ZERO);
         }
         // A single longer GPU wait should not shift all following steps.
         let planned = hold.next;
-        hold.advance(planned + frame * 3 / 4, false);
+        hold.advance(planned + frame * 3 / 4, Duration::ZERO);
         assert!(hold.next > planned + frame);
-        hold.advance(hold.next, false);
-        hold.advance(hold.next, false);
+        hold.advance(hold.next, Duration::ZERO);
+        hold.advance(hold.next, Duration::ZERO);
         assert_eq!(hold.next, planned + frame * 3);
         // A slow seek must not build a queue of input to replay on release.
         let late = hold.next + frame * 10;
-        hold.advance(late, false);
+        hold.advance(late, Duration::ZERO);
         assert!(hold.next >= late + frame / 2 && hold.next <= late + frame);
     }
+}
+
+#[test]
+fn a_heavy_window_can_recover_without_changing_the_next_idle_cadence() {
+    let mut hold = Rewind::new(Instant::now(), 30);
+    let start = hold.next;
+    let period = hold.interval;
+    let mut now = start;
+    // A long dependency scan can use several extra milliseconds per
+    // frame. Recover over the cheap part of the GOP, never in a burst.
+    for _ in 0..40 {
+        now += Duration::from_millis(6);
+        hold.advance(now, period);
+        now = hold.next;
+    }
+    for _ in 40..100 {
+        hold.advance(now, Duration::ZERO);
+        now = hold.next;
+    }
+    assert_eq!(now, start + period * 100);
+    let late = now + Duration::from_secs(3);
+    hold.advance(late, Duration::ZERO);
+    assert!(hold.cadence >= late - Duration::from_millis(400));
 }
 
 #[test]
@@ -190,18 +215,30 @@ fn busy_gpu_gets_a_full_period_before_the_clock_recovers() {
     let period = hold.interval;
     for _ in 0..12 {
         at += period / 4;
-        hold.advance(at, true);
+        hold.advance(at, period);
         assert_eq!(hold.next, at + period);
         at = hold.next;
     }
-    hold.advance(at, false);
+    hold.advance(at, Duration::ZERO);
     assert_eq!(hold.next, at + period * 3 / 4);
     for _ in 0..30 {
         let before = hold.next;
-        hold.advance(before, false);
+        hold.advance(before, Duration::ZERO);
         assert!(hold.next >= before + period * 3 / 4);
     }
     let before = hold.next;
-    hold.advance(before, false);
+    hold.advance(before, Duration::ZERO);
     assert_eq!(hold.next, before + period);
+}
+
+#[test]
+fn scan_pressure_reserves_time_between_the_minimum_and_a_full_period() {
+    let mut hold = Rewind::new(Instant::now(), 30);
+    let late = hold.next + hold.interval;
+    let work = hold.interval * 9 / 10;
+    hold.advance(late, work);
+    assert_eq!(hold.next, late + work);
+    let now = hold.next;
+    hold.advance(now, Duration::MAX);
+    assert_eq!(hold.next, now + hold.interval);
 }

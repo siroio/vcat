@@ -520,7 +520,9 @@ static int read_video(Input *d, VideoFrame *out, int64_t before_us) {
             int reserved = FFMAX(4, c->refs + reorder) + 2;
             // A chain of reference P pictures must be decoded in full.
             // With reordering we can skip non-reference prefixes instead.
-            d->rewind_slots = av_clip(room - reserved, 0, reorder ? 4 : 9);
+            // Keep the resident set close to the old single-step path,
+            // even on drivers that charge only the slices in use.
+            d->rewind_slots = av_clip(room - reserved, 0, reorder ? 2 : 7);
         } else if (c->codec_id == AV_CODEC_ID_HEVC &&
                    c->profile == AV_PROFILE_HEVC_MAIN_10 && pool->sw_format == AV_PIX_FMT_P010) {
             // P010 leaves room for only five UHD history copies. Reserve

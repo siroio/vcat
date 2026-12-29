@@ -48,7 +48,7 @@ fn hold_limit(capacity: usize, bytes: usize, slots: usize, available: usize) -> 
 // During a hold or a burst the next seek may cover a whole GOP. Retain
 // references to the decoder's existing array, never allocate extra slices.
 // Reserve the full history first. Do not enlarge a reduced cache or borrow
-// more than 9 UHD NV12 (6 P010) pictures' worth of spare residency.
+// more than 7 UHD NV12 (6 P010) pictures' worth of spare residency.
 fn paced_limit(capacity: usize, bytes: usize, slots: usize, available: usize) -> usize {
     if !(5..=BORROW_WINDOW).contains(&capacity) || bytes == 0 || slots <= 1 {
         return hold_limit(capacity, bytes, slots, available);
@@ -58,7 +58,7 @@ fn paced_limit(capacity: usize, bytes: usize, slots: usize, available: usize) ->
         .saturating_sub(capacity.saturating_mul(bytes))
         .min(144 * MIB);
     let per_slice = bytes.div_ceil(MIB).saturating_mul(MIB);
-    slots.min(capacity + 1).min(9).min(spare / per_slice)
+    slots.min(capacity + 1).min(7).min(spare / per_slice)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -359,6 +359,23 @@ impl Movie {
         let ready = self.history.before() + self.reverse.lead.len();
         let budget = until_step + interval * ready.saturating_sub(1).min(LOOKAHEAD) as u32;
         (budget / count.clamp(1, u32::MAX as u64) as u32).min(Duration::from_millis(8))
+    }
+
+    // When a small hardware window has to decode a long prefix, racing
+    // to make up time can put the next draw behind an entire decode batch.
+    // Reserve a fraction of each interval proportional to the scan depth.
+    // 225 us per source picture is the measured pacing allowance for UHD.
+    // The clock clamps this estimate to 3/4..1 period. It never selects a frame.
+    pub fn rewind_spacing(&self) -> Duration {
+        let Some(scan) = self.reverse.scan.as_ref().filter(|s| s.slots > 0) else {
+            return Duration::ZERO;
+        };
+        let Some(first) = scan.first else {
+            return Duration::ZERO;
+        };
+        let span = scan.anchor.us.saturating_sub(first);
+        let depth = (span as f64 * self.decoder.fps() / 1e6) as u32;
+        Duration::from_micros(225) * depth
     }
 
     pub fn prepare_rewind(&mut self) {
@@ -676,7 +693,7 @@ fn borrowed_slices_respect_decoder_limits_and_reserved_memory() {
 fn held_rewind_only_borrows_spare_slices_with_headroom() {
     const MIB: usize = 1024 * 1024;
     let frame = 12 * MIB;
-    assert_eq!(paced_limit(10, frame, 12, usize::MAX), 9);
+    assert_eq!(paced_limit(10, frame, 12, usize::MAX), 7);
     assert_eq!(paced_limit(10, frame, 1, usize::MAX), 1);
     assert_eq!(paced_limit(5, 2 * frame, 12, usize::MAX), 6);
     assert_eq!(paced_limit(10, frame, 3, usize::MAX), 3);
