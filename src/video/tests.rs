@@ -963,6 +963,12 @@ fn long_playback_hands_recent_frames_to_rewind_and_honors_budget_changes() -> Re
         at(movie, n, pts(n), 0);
         assert!(movie.history.extra_bytes() <= limit);
         assert!(movie.reverse.retained() <= movie.decoder.playback_slots());
+        if n == 35 {
+            // The indexed long GOP is known well before its first reversal.
+            // Avoid trimming and then re-allocating two copies just before it.
+            assert!(movie.reverse.retained() >= 5);
+            assert_eq!(movie.history.before(), 1);
+        }
         if n == 230 {
             assert!(movie.reverse.retained() >= 5);
             movie.set_history_budget(0);

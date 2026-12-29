@@ -72,13 +72,33 @@ fn paced_limit(capacity: usize, bytes: usize, slots: usize, available: usize) ->
 // A preceding GOP of 120 pictures leaves room for both windows (up to
 // 48 pictures) and reordering in the measured 180-picture allowance.
 // Estimates only affect residency, never the requested frame or its order.
-fn short_scan(anchor: i64, from: i64, fps: f64, keyframe: impl Fn(i64) -> Option<i64>) -> bool {
+fn short_scan(
+    anchor: i64,
+    from: i64,
+    fps: f64,
+    playback_end: Option<i64>,
+    keyframe: impl Fn(i64) -> Option<i64>,
+) -> bool {
+    const PREFIX: f64 = 180.0;
     let Some(first) = keyframe(from) else {
         return false;
     };
     let depth = |end: i64, start| (end.saturating_sub(start) as f64 * fps / 1e6).round();
-    depth(anchor, first) <= 180.0
-        && (first == 0 || keyframe(first - 1).is_some_and(|prev| depth(first, prev) <= 120.0))
+    if depth(anchor, first) > PREFIX
+        || (first != 0 && keyframe(first - 1).is_none_or(|prev| depth(first, prev) > 120.0))
+    {
+        return false;
+    }
+    // During playback, use the container index to recognize a long GOP
+    // early. Shrinking the display window only at its tail can leave the
+    // retired textures resident while the first reverse scan refills it.
+    if let Some(end) = playback_end {
+        let probe = first.saturating_add(((PREFIX + 1.0) * 1e6 / fps).ceil() as i64);
+        if probe < end && keyframe(probe) == Some(first) {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -473,7 +493,9 @@ impl Movie {
             || self.reverse.scan.is_some()
             // Include the preceding GOP. The first step after a new keyframe
             // can depend on the last, most expensive picture of that GOP.
-            || short_scan(stamp.us, stamp.us, decoder.fps(), |us| decoder.keyframe_hint(us))
+            || short_scan(stamp.us, stamp.us, decoder.fps(), decoder.duration_us(), |us| {
+                decoder.keyframe_hint(us)
+            })
             || display.memory_budget().is_none_or(|m| {
                 // Some drivers only charge LOCAL as each slice is touched.
                 let available = available_history(
@@ -731,6 +753,7 @@ impl Movie {
             anchor.us,
             start.us.saturating_sub(1),
             self.decoder.fps(),
+            None,
             |us| self.decoder.keyframe_hint(us),
         ) {
             small
@@ -979,9 +1002,13 @@ fn an_unindexed_dependency_scan_rejects_gaps_and_repeated_timestamps() {
 fn short_scans_require_a_bounded_prefix_and_a_short_preceding_gop() {
     let frame = 40_000;
     let fits = |anchor: i64, keys: &[i64]| {
-        short_scan(anchor * frame, (anchor - 48) * frame - 1, 25.0, |at| {
-            keys.iter().rev().map(|t| t * frame).find(|&us| us <= at)
-        })
+        short_scan(
+            anchor * frame,
+            (anchor - 48) * frame - 1,
+            25.0,
+            None,
+            |at| keys.iter().rev().map(|t| t * frame).find(|&us| us <= at),
+        )
     };
     assert!(fits(180, &[0]));
     assert!(!fits(181, &[0]));
@@ -991,6 +1018,24 @@ fn short_scans_require_a_bounded_prefix_and_a_short_preceding_gop() {
     assert!(!fits(350, &[0, 240]));
     assert!(!fits(350, &[240]));
     assert!(!fits(350, &[]));
+}
+
+#[test]
+fn playback_can_see_a_long_gop_before_reaching_its_tail() {
+    let frame = 40_000;
+    let short = |at: i64, end: Option<i64>, keys: &[i64]| {
+        short_scan(at * frame, at * frame, 25.0, end.map(|n| n * frame), |us| {
+            keys.iter().rev().map(|k| k * frame).find(|&t| t <= us)
+        })
+    };
+    assert!(!short(5, Some(300), &[0]));
+    assert!(!short(121, Some(600), &[0, 120, 420]));
+    assert!(short(5, Some(180), &[0]));
+    assert!(short(5, Some(600), &[0, 180, 360]));
+    assert!(short(121, Some(600), &[0, 120, 240]));
+    // A time seek and an unknown duration use only the current prefix.
+    assert!(short(5, None, &[0]));
+    assert!(!short(181, None, &[0]));
 }
 
 #[test]
