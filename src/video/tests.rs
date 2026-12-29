@@ -701,6 +701,65 @@ fn measure_rewind_pixels() -> Result<(), String> {
 }
 
 #[test]
+#[ignore = "needs D3D11VA VP9 and the libvpx-vp9 encoder"]
+fn vp9_pressure_releases_speculative_slices_without_losing_order() -> Result<(), String> {
+    let clip = Clip::generate(
+        "surface-pressure",
+        &[
+            "-c:v",
+            "libvpx-vp9",
+            "-g",
+            "100",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "7",
+            "-lag-in-frames",
+            "0",
+        ],
+    );
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let movie = &mut Movie::open(&clip.0, &Config::default(), display)?;
+    assert!(movie.decoder.hardware());
+    let bytes = movie.current().unwrap().image.bytes();
+    movie.set_history_budget(10 * bytes);
+    movie.step(90, display)?;
+    movie.prepare_rewind();
+    let slots = movie.rewind_slots(display);
+    let original_limit = movie.decoder.rewind_slots();
+    assert!(slots > 4);
+    // Keep two real decoder surfaces alive across seeks, as hidden VP9
+    // reference pictures can do. They are outside the inspected range.
+    let pressure = [
+        movie.decoder.next_frame()?.unwrap(),
+        movie.decoder.next_frame()?.unwrap(),
+    ];
+    for n in (26..=90).rev() {
+        movie.step(-1, display)?;
+        let mut turns = 0;
+        while movie.preroll_pending() {
+            movie.preroll(display);
+            turns += 1;
+            assert!(turns < 150);
+            assert!(movie.reverse.retained() <= slots);
+            assert!(movie.history.extra_bytes() <= 10 * bytes);
+            assert_eq!(
+                movie.decoder.rewind_slots(),
+                original_limit,
+                "discarded scan at {n}"
+            );
+        }
+        at(movie, n, (n - 1) as i64 * 40_000, 0);
+    }
+    assert!(movie.preroll_hits > 1);
+    drop(pressure);
+    movie.step(1, display)?;
+    at(movie, 27, 26 * 40_000, 0);
+    Ok(())
+}
+
+#[test]
 fn a_fast_scan_keeps_the_full_next_window_while_current_slices_are_in_use() -> Result<(), String> {
     let clip = Clip::generate("held-windows", &["-c:v", "libopenh264", "-g", "100"]);
     let parent = Hidden::new()?;

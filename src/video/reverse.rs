@@ -202,6 +202,11 @@ impl Scan {
             if self.last.is_some_and(|s| s >= self.keep_from) {
                 self.stage(movie, display)?;
             }
+            // Only the suffix adjacent to the next window is needed. Let
+            // the decoder reuse older speculative slices under pressure.
+            while !self.lead.is_empty() && movie.decoder.dependency_pool_full() {
+                self.lead.pop_front();
+            }
             let frame = movie
                 .decoder
                 .next_dependency(self.discard_before)?
@@ -458,6 +463,14 @@ impl Movie {
             return false;
         }
         if let Some(scan) = &self.reverse.scan {
+            // These slices already belong to the current window. Wait for
+            // a step to free a history slot before advancing the decoder.
+            if !self.reverse.lead.is_empty()
+                && !self.history.can_stage()
+                && self.decoder.dependency_pool_full()
+            {
+                return false;
+            }
             // A short decode can reach the next window while the previous
             // one still owns its borrowed slices. Wait until the cursor frees
             // them before decoding pictures that must survive the handoff.

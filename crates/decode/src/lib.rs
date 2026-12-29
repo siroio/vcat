@@ -46,6 +46,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn vcat_hardware(decoder: *mut c_void) -> c_int;
     fn vcat_rewind_slots(decoder: *mut c_void, sustained: c_int) -> c_int;
+    fn vcat_dependency_pool_full(decoder: *mut c_void) -> c_int;
     fn vcat_video(
         decoder: *mut c_void,
         frame: *mut Frame,
@@ -331,6 +332,11 @@ impl Decoder {
     /// in addition to one candidate. No extra surfaces are allocated.
     pub fn rewind_slots(&self) -> usize {
         unsafe { vcat_rewind_slots(self.input.raw, 1) as usize }
+    }
+
+    /// Whether another speculative decode first needs a free output slice.
+    pub fn dependency_pool_full(&self) -> bool {
+        unsafe { vcat_dependency_pool_full(self.input.raw) != 0 }
     }
 
     /// Conservative limit outside a restartable dependency scan.

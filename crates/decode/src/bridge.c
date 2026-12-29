@@ -563,20 +563,25 @@ static int read_video(Input *d, VideoFrame *out, int64_t before_us) {
 
 enum VideoOutput { TIMESTAMP_ONLY, DISPLAY_FRAME, THUMBNAIL_START, DEPENDENCY_FRAME };
 
+// A queued VP9 picture may acquire several frame-context references.
+// Check before submitting the next packet so a speculative scan can give
+// up its oldest deferred slice without discarding the rest of the scan.
+int vcat_dependency_pool_full(const Input *d) {
+    if (!d->hardware || d->codec->codec_id != AV_CODEC_ID_VP9 ||
+        d->vp9_limited || !d->codec->hw_frames_ctx)
+        return 0;
+    AVBufferRef *ref = d->codec->hw_frames_ctx;
+    const AVHWFramesContext *pool = (const AVHWFramesContext *)ref->data;
+    return av_buffer_get_ref_count(ref) > pool->initial_pool_size;
+}
+
 int vcat_video(Input *d, VideoFrame *out, enum VideoOutput output, int64_t before_us) {
     int expanded = output == DEPENDENCY_FRAME && d->hardware &&
                    d->codec->codec_id == AV_CODEC_ID_VP9 && !d->vp9_limited;
-    if (expanded && d->codec->hw_frames_ctx) {
-        // Each live HW frame references the frames context. Cloned
-        // references can overcount. Abandon speculation before the next
-        // decode in that case, without affecting ordinary forward reads.
-        AVBufferRef *ref = d->codec->hw_frames_ctx;
-        const AVHWFramesContext *pool = (const AVHWFramesContext *)ref->data;
-        if (av_buffer_get_ref_count(ref) > pool->initial_pool_size) {
-            d->vp9_limited = 1;
-            d->rewind_slots = 0;
-            return AVERROR(ENOMEM);
-        }
+    if (expanded && vcat_dependency_pool_full(d)) {
+        d->vp9_limited = 1;
+        d->rewind_slots = 0;
+        return AVERROR(ENOMEM);
     }
     int ret = read_video(d, out, before_us);
     if (ret < 0 && expanded) {
