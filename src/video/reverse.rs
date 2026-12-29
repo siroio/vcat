@@ -574,11 +574,12 @@ impl Movie {
             })
     }
 
-    /// How many steps the overdue prefix had to spread its cost over.
-    pub fn overdue_horizon(&self) -> Option<usize> {
+    /// Number of flips available to cover an overdue scan, and its
+    /// approximate depth in source pictures. Used for scheduling only.
+    pub fn overdue_scan(&self) -> Option<(usize, u32)> {
         let scan = self.reverse.scan.as_ref()?;
         (!self.reverse.rejoin && !scan.at_anchor && scan.slots > 0 && scan.behind(self.runway()))
-            .then_some(scan.horizon)
+            .then(|| (scan.horizon, scan.depth(self.decoder.fps())))
     }
 
     // A deep scan can otherwise fill a whole driver queue before

@@ -75,11 +75,7 @@ impl Rewind {
             // scan. Check input again after each picture instead of finishing
             // the whole prefix synchronously at the last cached frame.
             if pending
-                && self.wait_for_scan(
-                    now - deadline,
-                    movie.history.before(),
-                    movie.overdue_horizon(),
-                )
+                && self.wait_for_scan(now - deadline, movie.history.before(), movie.overdue_scan())
             {
                 self.scan_one(movie, display, now);
                 self.decode_at = now;
@@ -149,7 +145,7 @@ impl Rewind {
     // At the front of the history a synchronous step would decode the
     // whole remaining prefix. Keep polling the release command between
     // pictures even after the presentation deadline has passed.
-    fn wait_for_scan(&self, late: Duration, cached: usize, overdue: Option<usize>) -> bool {
+    fn wait_for_scan(&self, late: Duration, cached: usize, overdue: Option<(usize, u32)>) -> bool {
         if cached == 0 {
             return true;
         }
@@ -159,9 +155,19 @@ impl Rewind {
         // Right after normal play, the remaining scan may have only a
         // single cached step before the handoff. Share that cost too.
         let limit = match overdue {
-            None => return false,
-            Some(n @ 1..=3) => Duration::from_millis(240) / n as u32,
-            Some(_) => self.interval.min(Duration::from_millis(27)),
+            None | Some((0, _)) => return false,
+            Some((n @ 1..=3, _)) => Duration::from_millis(240) / n as u32,
+            Some((n, depth)) => {
+                // A fixed cutoff can leave hundreds of milliseconds of
+                // decoding on the final picture of a very deep window.
+                // Allow up to 5 ms per source picture in this flip's share.
+                // Recheck the actual quota and user input after each decode.
+                let share = Duration::from_millis(5) * depth.div_ceil(n as u32);
+                share.saturating_sub(self.interval).clamp(
+                    self.interval.min(Duration::from_millis(27)),
+                    Duration::from_millis(70),
+                )
+            }
         };
         late < limit
     }
@@ -397,21 +403,34 @@ fn sustained_scan_lag_can_be_recovered_without_a_burst() {
 }
 
 #[test]
+fn a_deep_prefix_gets_more_time_before_the_last_cached_flip() {
+    let mut hold = Rewind::new(Instant::now(), 30);
+    hold.advance(hold.next, Duration::ZERO);
+    let late = Duration::from_millis(55);
+    assert!(!hold.wait_for_scan(late, 10, Some((24, 180))));
+    assert!(hold.wait_for_scan(late, 10, Some((24, 480))));
+    assert!(!hold.wait_for_scan(late, 10, None));
+    assert!(!hold.wait_for_scan(Duration::from_millis(70), 10, Some((24, u32::MAX))));
+    hold.switched = true;
+    assert!(!hold.wait_for_scan(late, 10, Some((24, 480))));
+}
+
+#[test]
 fn an_overdue_handoff_never_spends_the_next_windows_quota() {
     let mut hold = Rewind::new(Instant::now(), 30);
     hold.advance(hold.next, Duration::ZERO);
     let late = Duration::from_millis(20);
-    assert!(hold.wait_for_scan(late, 2, Some(12)));
-    assert!(!hold.wait_for_scan(Duration::from_millis(30), 2, Some(12)));
-    assert!(hold.wait_for_scan(Duration::from_millis(160), 1, Some(1)));
-    assert!(!hold.wait_for_scan(Duration::from_millis(240), 1, Some(1)));
-    assert!(!hold.wait_for_scan(Duration::from_millis(90), 3, Some(3)));
+    assert!(hold.wait_for_scan(late, 2, Some((12, 120))));
+    assert!(!hold.wait_for_scan(Duration::from_millis(30), 2, Some((12, 120))));
+    assert!(hold.wait_for_scan(Duration::from_millis(160), 1, Some((1, 120))));
+    assert!(!hold.wait_for_scan(Duration::from_millis(240), 1, Some((1, 120))));
+    assert!(!hold.wait_for_scan(Duration::from_millis(90), 3, Some((3, 120))));
     hold.switched = true;
-    assert!(!hold.wait_for_scan(late, 2, Some(12)));
-    assert!(hold.wait_for_scan(late, 0, Some(12)));
+    assert!(!hold.wait_for_scan(late, 2, Some((12, 120))));
+    assert!(hold.wait_for_scan(late, 0, Some((12, 120))));
     hold.advance(hold.next, Duration::ZERO);
-    assert!(hold.wait_for_scan(late, 2, Some(12)));
-    assert!(!hold.wait_for_scan(Duration::from_millis(40), 2, Some(12)));
+    assert!(hold.wait_for_scan(late, 2, Some((12, 120))));
+    assert!(!hold.wait_for_scan(Duration::from_millis(40), 2, Some((12, 120))));
 }
 
 #[test]
@@ -494,13 +513,13 @@ fn an_empty_window_stays_interruptible_past_the_deadline() {
     let mut hold = Rewind::new(Instant::now(), 30);
     let late = Duration::from_secs(1);
     assert!(hold.wait_for_scan(late, 0, None));
-    assert!(!hold.wait_for_scan(Duration::ZERO, 1, Some(12)));
+    assert!(!hold.wait_for_scan(Duration::ZERO, 1, Some((12, 120))));
     hold.advance(hold.next, Duration::ZERO);
-    assert!(hold.wait_for_scan(late, 0, Some(12)));
+    assert!(hold.wait_for_scan(late, 0, Some((12, 120))));
     assert!(hold.wait_for_scan(late, 0, None));
-    assert!(!hold.wait_for_scan(late, 1, Some(12)));
-    assert!(hold.wait_for_scan(Duration::from_millis(10), 1, Some(12)));
-    assert!(!hold.wait_for_scan(Duration::from_millis(40), 1, Some(12)));
+    assert!(!hold.wait_for_scan(late, 1, Some((12, 120))));
+    assert!(hold.wait_for_scan(Duration::from_millis(10), 1, Some((12, 120))));
+    assert!(!hold.wait_for_scan(Duration::from_millis(40), 1, Some((12, 120))));
     assert!(!hold.wait_for_scan(Duration::ZERO, 1, None));
 }
 
