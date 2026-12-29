@@ -766,8 +766,9 @@ impl Player {
                 ));
             }
             let hwnd = self.parent.wait(&mut self.video_rect)?;
+            let size = self.video_rect.map(|(_, w, h)| (w, h));
             // SAFETY: Handle is owned by the live GPUI window for this worker.
-            self.display = Some(unsafe { prepared.attach(hwnd)? });
+            self.display = Some(unsafe { prepared.attach(hwnd, size)? });
         }
         let display = self.display.as_mut().unwrap();
         if was_zoomed {

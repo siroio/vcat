@@ -19,6 +19,8 @@ pub(super) struct Rewind {
     decode_at: Instant,
     flush_at: Option<Instant>,
     first: bool,
+    scan_started: Option<Instant>,
+    switched: bool,
     restore: Option<HANDLE>,
 }
 
@@ -33,6 +35,8 @@ impl Rewind {
             decode_at: pressed + Duration::from_millis(55),
             flush_at: Some(pressed + Duration::from_millis(115)),
             first: true,
+            scan_started: None,
+            switched: false,
             restore: None,
             interval: Duration::from_secs_f64(1.0 / f64::from(fps.max(1))),
         }
@@ -47,10 +51,22 @@ impl Rewind {
             movie.prepare_rewind();
         }
         let pending = movie.preroll_pending();
-        // With just one cached neighbour, give a long first GOP a little
-        // longer to prepare. The tap itself has already been displayed.
-        let deadline = if self.first && pending && movie.history.before() <= 1 {
-            self.next + Duration::from_millis(120)
+        // The tap is already visible. On a shallow history, allow a short
+        // grace period. Otherwise extend only while measured progress says
+        // the current window would empty before the scan can finish.
+        let deadline = if self.first && pending {
+            let grace = if movie.history.before() <= 1 {
+                120
+            } else if now >= self.next
+                && self
+                    .scan_started
+                    .is_some_and(|at| movie.needs_rewind_headroom(now - at, self.interval))
+            {
+                180
+            } else {
+                0
+            };
+            self.next + Duration::from_millis(grace)
         } else {
             self.next
         };
@@ -62,12 +78,17 @@ impl Rewind {
                 && self.wait_for_scan(
                     now - deadline,
                     movie.history.before(),
-                    movie.preroll_behind(),
+                    movie.overdue_horizon(),
                 )
             {
-                movie.preroll(display);
+                self.scan_one(movie, display, now);
                 self.decode_at = now;
                 return false;
+            }
+            // A handoff may have left almost no time for the new prefix.
+            // The same applies when all decoder slices were still in use.
+            if self.first || self.switched || !pending {
+                movie.pace_remaining_scan();
             }
             if self.first {
                 self.cadence = now;
@@ -83,8 +104,14 @@ impl Rewind {
                 .then_some(now + Duration::from_millis(18));
         }
         if pending && now >= self.decode_at {
-            movie.preroll(display);
-            let gap = movie.preroll_interval(deadline - now, self.interval);
+            if !self.scan_one(movie, display, now) {
+                return false;
+            }
+            let mut gap = movie.preroll_interval(deadline - now, self.scan_period(now));
+            if self.first {
+                // Use the key delay to get ahead before the first flip.
+                gap = gap * 7 / 10;
+            }
             self.decode_at = self.decode_at.max(now - Duration::from_millis(2)) + gap;
         } else {
             let wake = if self.decode_at > now && (pending || self.first) {
@@ -97,12 +124,46 @@ impl Rewind {
         false
     }
 
+    fn scan_period(&self, now: Instant) -> Duration {
+        // While catching up, a cached picture may be on screen for only
+        // the minimum presentation interval. Budget for that case.
+        if !self.first && now > self.cadence + self.interval {
+            self.interval * 3 / 4
+        } else {
+            self.interval
+        }
+    }
+
+    fn scan_one(&mut self, movie: &mut Movie, display: &mut Presenter, now: Instant) -> bool {
+        if movie.throttle_preroll() && !display.reserve_decode() {
+            std::thread::sleep(Duration::from_micros(350));
+            return false;
+        }
+        if self.first {
+            self.scan_started.get_or_insert(now);
+        }
+        self.switched |= movie.preroll(display);
+        true
+    }
+
     // At the front of the history a synchronous step would decode the
     // whole remaining prefix. Keep polling the release command between
     // pictures even after the presentation deadline has passed.
-    fn wait_for_scan(&self, late: Duration, cached: usize, behind: bool) -> bool {
-        cached == 0
-            || (!self.first && behind && late < (self.interval / 2).min(Duration::from_millis(13)))
+    fn wait_for_scan(&self, late: Duration, cached: usize, overdue: Option<usize>) -> bool {
+        if cached == 0 {
+            return true;
+        }
+        if self.first || self.switched {
+            return false;
+        }
+        // Right after normal play, the remaining scan may have only a
+        // single cached step before the handoff. Share that cost too.
+        let limit = match overdue {
+            None => return false,
+            Some(n @ 1..=3) => Duration::from_millis(240) / n as u32,
+            Some(_) => self.interval.min(Duration::from_millis(27)),
+        };
+        late < limit
     }
 
     // Prioritize a sustained hold over competing normal work. Leave taps
@@ -122,11 +183,37 @@ impl Rewind {
         }
     }
 
+    fn advance_scan(&mut self, now: Instant, depth: u32) {
+        // A full UHD window needs some spacing even when catching up.
+        self.advance(now, Duration::from_micros(100) * depth);
+        let period = self.interval;
+        let lag = (now + period).saturating_duration_since(self.cadence);
+        // Small scheduling errors can be corrected on the next flip.
+        // Repay larger delays gradually while the scan is expensive.
+        let recovery = if lag < period / 2 {
+            lag
+        } else {
+            lag / (depth / 5).max(1)
+        };
+        let aim = self.next.max(now + (period - recovery.min(period / 4)));
+        let prepare = (period / 6).min(Duration::from_millis(5));
+        self.next = aim - prepare;
+        self.not_before = Some(aim);
+    }
+
     fn advance(&mut self, now: Instant, work: Duration) {
         self.first = false;
+        self.switched = false;
         // Spread the cost of a heavy window over the rest of the GOP.
         // Only carry time debt, never queued input or pictures.
-        let debt = (self.interval * 24).min(Duration::from_millis(800));
+        // On a long hold, allow a series of small overruns to be
+        // recovered over up to 180 pictures. Do not carry this much
+        // debt across a single long stall (e.g. after system suspend).
+        let debt = if now.saturating_duration_since(self.next) <= self.interval * 2 {
+            (self.interval * 45).min(Duration::from_millis(1_500))
+        } else {
+            (self.interval * 24).min(Duration::from_millis(800))
+        };
         self.cadence = (self.cadence + self.interval).max(now - debt);
         // Overlap preparation with the last few milliseconds of the
         // previous flip only while late. The presenter enforces the floor.
@@ -180,18 +267,19 @@ impl Player {
             let result = self.rewind_one();
             self.publish_result(&result);
             if let Some(hold) = &mut self.rewind {
-                let busy = self
-                    .display
-                    .as_ref()
-                    .is_some_and(|d| !d.preroll_ready(false));
-                let work = if busy {
-                    hold.interval
+                let depth = self.movie.as_ref().map_or(0, Movie::rewind_depth);
+                if depth > 0 {
+                    hold.advance_scan(Instant::now(), depth);
                 } else {
-                    self.movie
+                    let busy = self
+                        .display
                         .as_ref()
-                        .map_or(Duration::ZERO, Movie::rewind_spacing)
-                };
-                hold.advance(Instant::now(), work);
+                        .is_some_and(|d| !d.preroll_ready(false));
+                    hold.advance(
+                        Instant::now(),
+                        if busy { hold.interval } else { Duration::ZERO },
+                    );
+                }
             }
         }
     }
@@ -247,6 +335,83 @@ fn held_rewind_restores_the_playback_thread_priority() {
         assert_eq!(priority(), expected);
     }
     assert_eq!(priority(), original);
+}
+
+#[test]
+fn scan_draws_start_early_but_deadlines_never_move_a_picture_forward() {
+    let mut hold = Rewind::new(Instant::now(), 30);
+    let start = hold.next;
+    let period = hold.interval;
+    hold.advance_scan(start, 210);
+    let target = start + period;
+    assert!(hold.next < target);
+    assert_eq!(hold.not_before, Some(target));
+
+    // Amortize a late flip across the prefix instead of jumping straight
+    // from an expensive batch to the minimum possible interval.
+    let late = target + period * 3;
+    hold.advance_scan(late, 180);
+    let gap = hold.not_before.unwrap() - late;
+    assert!(gap > period * 9 / 10 && gap < period);
+    assert!(hold.next < late + gap);
+    assert!(hold.next >= late + period * 3 / 4 - Duration::from_millis(5));
+}
+
+#[test]
+fn late_scans_reserve_time_for_drawing_while_catching_up() {
+    let mut hold = Rewind::new(Instant::now(), 30);
+    let start = hold.next;
+    let period = hold.interval;
+    hold.advance_scan(start, 200);
+    assert_eq!(hold.scan_period(start + period / 2), period);
+    let late = start + period * 6;
+    hold.advance_scan(late, 200);
+    assert_eq!(hold.scan_period(late), period * 3 / 4);
+    assert!(hold.not_before.unwrap() >= late + period * 3 / 4);
+}
+
+#[test]
+fn sustained_scan_lag_can_be_recovered_without_a_burst() {
+    let mut hold = Rewind::new(Instant::now(), 30);
+    let start = hold.next;
+    let period = hold.interval;
+    let mut now = start;
+    // A sustained scan has accumulated a second of small delays.
+    for i in 0..=100 {
+        now = start + (period + Duration::from_millis(10)) * i;
+        hold.advance_scan(now, 180);
+        assert!(hold.not_before.unwrap() >= now + period * 3 / 4);
+    }
+    assert_eq!(hold.cadence, start + period * 101);
+    for i in 101..=250 {
+        let goal = hold.not_before.unwrap();
+        assert!(goal >= now + period * 3 / 4);
+        now = goal;
+        hold.advance_scan(now, 250 - i);
+    }
+    assert_eq!(now, start + period * 250);
+    // A single long suspension must never cause seconds of catch-up.
+    let late = now + Duration::from_secs(5);
+    hold.advance_scan(late, 200);
+    assert!(hold.cadence >= late - Duration::from_millis(800));
+}
+
+#[test]
+fn an_overdue_handoff_never_spends_the_next_windows_quota() {
+    let mut hold = Rewind::new(Instant::now(), 30);
+    hold.advance(hold.next, Duration::ZERO);
+    let late = Duration::from_millis(20);
+    assert!(hold.wait_for_scan(late, 2, Some(12)));
+    assert!(!hold.wait_for_scan(Duration::from_millis(30), 2, Some(12)));
+    assert!(hold.wait_for_scan(Duration::from_millis(160), 1, Some(1)));
+    assert!(!hold.wait_for_scan(Duration::from_millis(240), 1, Some(1)));
+    assert!(!hold.wait_for_scan(Duration::from_millis(90), 3, Some(3)));
+    hold.switched = true;
+    assert!(!hold.wait_for_scan(late, 2, Some(12)));
+    assert!(hold.wait_for_scan(late, 0, Some(12)));
+    hold.advance(hold.next, Duration::ZERO);
+    assert!(hold.wait_for_scan(late, 2, Some(12)));
+    assert!(!hold.wait_for_scan(Duration::from_millis(40), 2, Some(12)));
 }
 
 #[test]
@@ -328,15 +493,15 @@ fn busy_gpu_gets_a_full_period_before_the_clock_recovers() {
 fn an_empty_window_stays_interruptible_past_the_deadline() {
     let mut hold = Rewind::new(Instant::now(), 30);
     let late = Duration::from_secs(1);
-    assert!(hold.wait_for_scan(late, 0, false));
-    assert!(!hold.wait_for_scan(Duration::ZERO, 1, true));
+    assert!(hold.wait_for_scan(late, 0, None));
+    assert!(!hold.wait_for_scan(Duration::ZERO, 1, Some(12)));
     hold.advance(hold.next, Duration::ZERO);
-    assert!(hold.wait_for_scan(late, 0, true));
-    assert!(hold.wait_for_scan(late, 0, false));
-    assert!(!hold.wait_for_scan(late, 1, true));
-    assert!(hold.wait_for_scan(Duration::from_millis(10), 1, true));
-    assert!(!hold.wait_for_scan(Duration::from_millis(13), 1, true));
-    assert!(!hold.wait_for_scan(Duration::ZERO, 1, false));
+    assert!(hold.wait_for_scan(late, 0, Some(12)));
+    assert!(hold.wait_for_scan(late, 0, None));
+    assert!(!hold.wait_for_scan(late, 1, Some(12)));
+    assert!(hold.wait_for_scan(Duration::from_millis(10), 1, Some(12)));
+    assert!(!hold.wait_for_scan(Duration::from_millis(40), 1, Some(12)));
+    assert!(!hold.wait_for_scan(Duration::ZERO, 1, None));
 }
 
 #[test]

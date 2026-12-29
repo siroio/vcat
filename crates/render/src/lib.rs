@@ -88,12 +88,21 @@ impl PreparedPresenter {
     /// # Safety
     /// `parent_hwnd` must identify this application's live GPUI window.
     /// Its UI thread must keep pumping messages during creation and teardown.
-    pub unsafe fn attach(self, parent_hwnd: isize) -> Result<Presenter, String> {
+    pub unsafe fn attach(
+        self,
+        parent_hwnd: isize,
+        initial: Option<(u32, u32)>,
+    ) -> Result<Presenter, String> {
         let gpu = self.0;
         let window =
             VideoWindow::new(HWND(parent_hwnd as _)).map_err(|e| format!("Video window: {e}"))?;
+        // A known video rectangle avoids allocating placeholder buffers.
+        // Keep the child hidden until resize presents the selected frame.
+        let size = initial
+            .filter(|&(w, h)| w.min(h) > 0 && w.max(h) <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+            .unwrap_or((1, 1));
         let (swap, adapter) = gpu
-            .swap_chain(window.hwnd)
+            .swap_chain(window.hwnd, size)
             .map_err(|e| format!("DXGI swap chain: {e}"))?;
         Ok(Presenter {
             target: None,
@@ -122,7 +131,7 @@ impl Presenter {
     /// # Safety
     /// Same parent window requirements as [`PreparedPresenter::attach`].
     pub unsafe fn new(parent_hwnd: isize) -> Result<Self, String> {
-        unsafe { Self::prepare()?.attach(parent_hwnd) }
+        unsafe { Self::prepare()?.attach(parent_hwnd, None) }
     }
 
     pub fn decoder_device(&self) -> &ID3D11Device {
@@ -177,6 +186,12 @@ impl Presenter {
         self.gpu.inspection_complete(submit).unwrap_or(true)
     }
 
+    /// Reserve one video command during a long reverse scan. A full
+    /// queue is a request to poll the player before trying again.
+    pub fn reserve_decode(&mut self) -> bool {
+        self.gpu.reserve_decode()
+    }
+
     /// DXGI's accepted presentation count for this swap chain.
     pub fn present_count(&self) -> Result<u32, String> {
         unsafe { self.swap.GetLastPresentCount() }
@@ -217,8 +232,11 @@ impl Presenter {
             DXGI_FORMAT_B8G8R8A8_UNORM
         };
         unsafe {
-            self.swap
-                .ResizeBuffers(0, w, h, format, DXGI_SWAP_CHAIN_FLAG(0))?;
+            let desc = self.swap.GetDesc1()?;
+            if (desc.Width, desc.Height, desc.Format) != (w, h, format) {
+                self.swap
+                    .ResizeBuffers(0, w, h, format, DXGI_SWAP_CHAIN_FLAG(0))?;
+            }
             let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
             let target = self.gpu.target(&back)?;
             if hdr || self.hdr_active {
@@ -527,8 +545,8 @@ impl Presenter {
                     // Protect each visible picture for one refresh. A hidden
                     // or minimized parent may have no usable refresh clock.
                     // Still submit every step, without queuing extra images.
-                    self.gpu.finish_inspection()?;
-                    // When catching up, drawing may start up to 4 ms early.
+                    self.gpu.finish_inspection(not_before.is_some())?;
+                    // When catching up, drawing may start up to 5 ms early.
                     // Do not shorten the preceding picture's display time.
                     if let Some(at) = not_before
                         && let Some(wait) = at.checked_duration_since(Instant::now())

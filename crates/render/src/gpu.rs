@@ -1,18 +1,20 @@
 use std::{
     cell::Cell,
     rc::{Rc, Weak},
+    time::{Duration, Instant},
 };
 
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, E_INVALIDARG, HMODULE, HWND},
+        Foundation::{E_FAIL, E_INVALIDARG, HANDLE, HMODULE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
             Dxgi::{Common::*, *},
         },
+        System::Threading::{CreateEventW, WaitForSingleObject},
     },
-    core::{Error, Interface, Result},
+    core::{Error, Interface, Owned, Result},
 };
 
 mod compare;
@@ -38,6 +40,11 @@ impl Picture {
     /// alignment and 64 KiB allocation rounding. Driver overhead can vary.
     pub fn bytes(&self) -> usize {
         self.0.surface.bytes()
+    }
+
+    /// Dropping the last owner returns this texture to the upload slot.
+    pub fn recyclable(&self) -> bool {
+        self.0.surface.recyclable()
     }
 
     /// Display width divided by height, including sample aspect ratio and
@@ -126,7 +133,7 @@ impl Drop for Frame {
     fn drop(&mut self) {
         // A single extra texture amortizes resource/view creation during FIFO
         // playback. D3D11 orders subsequent writes after any pending draws.
-        if self.surface.bytes() <= SPARE_LIMIT
+        if self.surface.recyclable()
             && let Some(slot) = self.spare.upgrade()
         {
             slot.set(Some(self.surface.clone()));
@@ -144,6 +151,10 @@ struct Surface {
 }
 
 impl Surface {
+    fn recyclable(&self) -> bool {
+        self.bytes() <= SPARE_LIMIT
+    }
+
     fn update_rgb(&self, context: &ID3D11DeviceContext, bytes: &[u8]) {
         assert_eq!(bytes.len(), (self.width * self.height * 4) as usize);
         unsafe {
@@ -355,10 +366,58 @@ fn viewport(w: u32, h: u32, aspect: f32) -> D3D11_VIEWPORT {
     }
 }
 
+// A graphics event can complete while the separate video engine is still
+// dozens of pictures behind. Limit the next batch before a texture copy
+// unexpectedly puts that whole backlog in front of a flip.
+struct VideoBatch {
+    sync: Option<(ID3D11DeviceContext3, Owned<HANDLE>)>,
+    pending: Option<Instant>,
+    queued: u8,
+}
+
+impl VideoBatch {
+    fn new(context: &ID3D11DeviceContext) -> Self {
+        let sync = context.cast::<ID3D11DeviceContext3>().ok().and_then(|ctx| {
+            // SAFETY: a private auto-reset event, owned by this device.
+            let event = unsafe { Owned::new(CreateEventW(None, false, false, None).ok()?) };
+            Some((ctx, event))
+        });
+        Self {
+            sync,
+            pending: None,
+            queued: 0,
+        }
+    }
+
+    fn reserve(&mut self, now: Instant) -> bool {
+        let Some((context, event)) = &self.sync else {
+            return true;
+        };
+        if let Some(at) = self.pending {
+            // Never wait in the driver. The playback loop checks input
+            // between polls, and ignores a fence that stopped responding.
+            match unsafe { WaitForSingleObject(**event, 0) } {
+                WAIT_OBJECT_0 => self.pending = None,
+                WAIT_TIMEOUT if self.queued < 4 => (),
+                WAIT_TIMEOUT => return now.duration_since(at) >= Duration::from_millis(100),
+                _ => return true,
+            }
+        }
+        if self.pending.is_none() && self.queued >= 3 {
+            unsafe { context.Flush1(D3D11_CONTEXT_TYPE_VIDEO, Some(**event)) };
+            self.pending = Some(now);
+            self.queued = 0;
+        }
+        self.queued += 1;
+        true
+    }
+}
+
 pub(crate) struct Gpu {
     pub device: ID3D11Device,
     context: ID3D11DeviceContext,
     pub(super) inspection: Option<ID3D11Query>,
+    video_batch: Option<VideoBatch>,
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
     hdr: ID3D11PixelShader,
@@ -414,6 +473,7 @@ impl Gpu {
             device,
             context,
             inspection: None,
+            video_batch: None,
             vertex,
             pixel,
             hdr,
@@ -428,10 +488,14 @@ impl Gpu {
         })
     }
 
-    pub fn swap_chain(&self, hwnd: HWND) -> Result<(IDXGISwapChain1, Option<IDXGIAdapter3>)> {
+    pub fn swap_chain(
+        &self,
+        hwnd: HWND,
+        (width, height): (u32, u32),
+    ) -> Result<(IDXGISwapChain1, Option<IDXGIAdapter3>)> {
         let desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: 1,
-            Height: 1,
+            Width: width,
+            Height: height,
             Format: BGRA,
             SampleDesc: SAMPLE,
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
@@ -481,6 +545,12 @@ impl Gpu {
                 hdr: None,
             }),
         })))
+    }
+
+    pub fn reserve_decode(&mut self) -> bool {
+        self.video_batch
+            .get_or_insert_with(|| VideoBatch::new(&self.context))
+            .reserve(Instant::now())
     }
 
     pub fn owns(&self, picture: &Picture) -> bool {
@@ -564,8 +634,7 @@ impl Gpu {
     /// A long decode queue can make a flip block unpredictably. Let the
     /// GPU finish drawing this back buffer first. One reusable event query
     /// is created on the first inspection, never on the playback path.
-    pub fn finish_inspection(&mut self) -> Result<()> {
-        use std::time::{Duration, Instant};
+    pub fn finish_inspection(&mut self, scheduled: bool) -> Result<()> {
         if self.inspection.is_none() {
             let desc = D3D11_QUERY_DESC {
                 Query: D3D11_QUERY_EVENT,
@@ -579,7 +648,8 @@ impl Gpu {
         // overlap. Present still enforces delivery order.
         let start = Instant::now();
         let mut submit = true;
-        while !self.inspection_complete(submit)? && start.elapsed() < Duration::from_millis(8) {
+        let budget = Duration::from_micros(if scheduled { 1_500 } else { 8_000 });
+        while !self.inspection_complete(submit)? && start.elapsed() < budget {
             submit = false;
             std::thread::sleep(Duration::from_micros(350));
         }

@@ -46,7 +46,7 @@ fn hold_limit(capacity: usize, bytes: usize, slots: usize, available: usize) -> 
 }
 
 // Only use existing surfaces. A full UHD history can overlap a long
-// dependency scan with up to 14 already allocated decoder slices. Reserve
+// dependency scan with up to 15 already allocated decoder slices. Reserve
 // the history first and account for drivers charging LOCAL per active slice.
 fn paced_limit(capacity: usize, bytes: usize, slots: usize, available: usize) -> usize {
     if !(5..=BORROW_WINDOW).contains(&capacity) || bytes == 0 || slots <= 1 {
@@ -56,14 +56,14 @@ fn paced_limit(capacity: usize, bytes: usize, slots: usize, available: usize) ->
     let full = capacity >= 128 * MIB / bytes;
     let max_slots = if full {
         // Cap the combined window at the horizon used by the scan clock.
-        let limit = if bytes > 16 * MIB { 13 } else { 14 };
+        let limit = if bytes > 16 * MIB { 15 } else { 14 };
         limit.min(LOOKAHEAD - capacity)
     } else {
         capacity.min(7)
     };
     let spare = available
         .saturating_sub(capacity.saturating_mul(bytes))
-        .min(if full { 13 * 24 * MIB } else { 144 * MIB });
+        .min(if full { 15 * 24 * MIB } else { 144 * MIB });
     let per_slice = bytes.div_ceil(MIB).saturating_mul(MIB);
     slots.min(max_slots).min(spare / per_slice)
 }
@@ -156,15 +156,40 @@ fn scan_delay(budget: Duration, left: u64, stride: u32) -> Duration {
 // Distribute a slow prefix over the remaining flips. Time estimates only
 // schedule work. Frame selection always uses the full stamp.
 fn behind_quota(horizon: usize, ready: usize, advanced: i64, total: i64) -> bool {
-    if !(4..=LOOKAHEAD).contains(&horizon) || ready > horizon || total <= 0 {
+    if !(1..=LOOKAHEAD).contains(&horizon) || ready > horizon || total <= 0 {
         return false;
     }
-    let turns = horizon + 1;
-    i128::from(advanced) * (turns as i128) < i128::from(total) * ((turns - ready) as i128)
+    // Leave half a turn for the last dependency and texture copies.
+    // With only one or two cached pictures, use equal shares instead.
+    let half_turns = 2 * horizon + if horizon < 3 { 2 } else { 1 };
+    let due = (2 * (horizon + 1 - ready)).min(half_turns);
+    i128::from(advanced) * (half_turns as i128) < i128::from(total) * due as i128
+}
+
+// Near the start of a GOP the next seek would otherwise back up into
+// the preceding GOP with a few surplus pictures. Cover that short part
+// in one or two smaller windows and leave a full window to hide the long
+// seek. Keep one picture after the keyframe for a possibly split PTS
+// group. This is a retention hint, never a seek or frame selection.
+fn aligned_window(depth: usize, capacity: usize, slots: usize) -> usize {
+    let width = capacity + slots;
+    if slots < 8 {
+        return width;
+    }
+    let minimum = capacity.max(width.div_ceil(2));
+    let left = depth.saturating_sub(width + 1);
+    let take = if left > width { left - minimum } else { left };
+    if take < minimum {
+        width
+    } else {
+        take.min(width)
+    }
 }
 
 struct Scan {
     horizon: usize,
+    pace_from: Option<i64>,
+    pruned_until: Option<i64>,
     anchor: Stamp,
     keep_from: Stamp,
     borrow_from: Stamp,
@@ -185,6 +210,8 @@ impl Scan {
             anchor,
             keep_from,
             horizon: 0,
+            pace_from: None,
+            pruned_until: None,
             borrow_from: keep_from,
             discard_before: 0,
             expected: None,
@@ -196,6 +223,56 @@ impl Scan {
             at_anchor: false,
             lead: VecDeque::new(),
         }
+    }
+
+    fn depth(&self, fps: f64) -> u32 {
+        self.first.map_or(0, |first| {
+            let span = self.anchor.us.saturating_sub(first);
+            (span as f64 * fps / 1e6).round() as u32
+        })
+    }
+
+    // Measure only the work and display time left after the key delay
+    // or after waiting for the previous window to release its slices.
+    fn rebase(&mut self, ready: usize) {
+        if let Some(last) = self.last {
+            self.pace_from = Some(last.us);
+            self.horizon = ready.saturating_sub(1);
+        }
+    }
+
+    fn needs_headroom(&self, elapsed: Duration, runway: Duration) -> bool {
+        let (Some(first), Some(last)) = (self.first, self.last) else {
+            return false;
+        };
+        let done = last.us.saturating_sub(first);
+        let left = self.anchor.us.saturating_sub(last.us);
+        // Reserve a fifth of the remaining display time for rendering.
+        left > 0 && elapsed.as_secs_f64() * left as f64 > 0.8 * runway.as_secs_f64() * done as f64
+    }
+
+    fn behind(&self, ready: usize) -> bool {
+        if self.horizon < 3 && self.pace_from.is_none() {
+            return false;
+        }
+        let (Some(from), Some(last)) = (self.pace_from.or(self.first), self.last) else {
+            return false;
+        };
+        // Non-reference B pictures can be skipped only in the prefix.
+        // Give a full-rate interval in the retained tail twice the weight.
+        let remaining = |at: i64| {
+            let tail = self
+                .pruned_until
+                .map_or(0, |cutoff| self.anchor.us.saturating_sub(at.max(cutoff)));
+            self.anchor.us.saturating_sub(at).saturating_add(tail)
+        };
+        let total = remaining(from);
+        behind_quota(
+            self.horizon,
+            ready,
+            total.saturating_sub(remaining(last.us)),
+            total,
+        )
     }
 
     fn stage(&mut self, movie: &mut Movie, display: &mut Presenter) -> Result<(), String> {
@@ -218,6 +295,10 @@ impl Scan {
             }
             // Only the suffix adjacent to the next window is needed. Let
             // the decoder reuse older speculative slices under pressure.
+            if self.candidate.is_some() && self.lead.len() + movie.reverse.lead.len() >= self.slots
+            {
+                self.lead.pop_front();
+            }
             while !self.lead.is_empty() && movie.decoder.dependency_pool_full() {
                 self.lead.pop_front();
             }
@@ -233,6 +314,9 @@ impl Scan {
             if self.first.is_none() {
                 self.first = Some(stamp.us);
                 self.horizon = movie.history.before() + movie.reverse.lead.len();
+            }
+            if frame.pruned_prefix() && self.discard_before > 0 {
+                self.pruned_until = Some(self.discard_before);
             }
             self.stride = match self.last {
                 Some(prev) if frame.pruned_prefix() && stamp.us < self.discard_before => {
@@ -267,6 +351,7 @@ impl Scan {
                 if slots > movie.reverse.lead.len()
                     && let (Some(prior), Some(previous)) = (self.candidate.take(), self.last)
                     && (self.first != Some(previous.us) || previous.us <= 0)
+                    && (self.discard_before == 0 || previous.us >= self.discard_before)
                     && ((!frame.pruned_prefix() && self.expected.is_none())
                         || previous >= self.borrow_from)
                     && prior.d3d11().is_some()
@@ -314,6 +399,18 @@ impl Scan {
         self.stage(movie, display)?;
         if !movie.history.finish_stage() {
             return Err("No frame before rewind anchor".into());
+        }
+        // Only shorten a full contiguous window. Drop from the far end,
+        // so the stamp checked at the handoff is unchanged.
+        let capacity = movie.history.capacity();
+        if self.slots > 0
+            && self.first.is_some_and(|us| us > 0)
+            && movie.history.before() == capacity
+            && self.lead.len() == self.slots
+        {
+            let depth = self.depth(movie.decoder.fps()) as usize;
+            let keep = aligned_window(depth, capacity, self.slots);
+            self.lead.drain(..capacity + self.slots - keep);
         }
         movie.reverse.lead = std::mem::take(&mut self.lead);
         movie.reverse.validate_lead(
@@ -390,22 +487,40 @@ impl Movie {
         Some((stamp, number))
     }
 
-    pub fn preroll_behind(&self) -> bool {
-        let Some(scan) = &self.reverse.scan else {
-            return false;
-        };
-        let (Some(first), Some(last)) = (scan.first, scan.last) else {
-            return false;
-        };
+    fn runway(&self) -> usize {
+        self.history.before() + self.reverse.lead.len()
+    }
+
+    pub fn pace_remaining_scan(&mut self) {
+        let ready = self.runway();
+        if let Some(scan) = &mut self.reverse.scan {
+            scan.rebase(ready);
+        }
+    }
+
+    pub fn needs_rewind_headroom(&self, elapsed: Duration, interval: Duration) -> bool {
+        self.rewind_depth() > 150
+            && self.reverse.scan.as_ref().is_some_and(|scan| {
+                scan.needs_headroom(elapsed, interval * self.runway().min(LOOKAHEAD) as u32)
+            })
+    }
+
+    /// How many steps the overdue prefix had to spread its cost over.
+    pub fn overdue_horizon(&self) -> Option<usize> {
+        let scan = self.reverse.scan.as_ref()?;
+        (!self.reverse.rejoin && !scan.at_anchor && scan.slots > 0 && scan.behind(self.runway()))
+            .then_some(scan.horizon)
+    }
+
+    // A deep scan can otherwise fill a whole driver queue before
+    // the next draw. Smaller pools and short scans already bound it.
+    pub fn throttle_preroll(&self) -> bool {
         !self.reverse.rejoin
-            && !scan.at_anchor
-            && scan.slots > 0
-            && behind_quota(
-                scan.horizon,
-                self.history.before() + self.reverse.lead.len(),
-                last.us.saturating_sub(first),
-                scan.anchor.us.saturating_sub(first),
-            )
+            && self
+                .reverse
+                .scan
+                .as_ref()
+                .is_some_and(|s| s.slots > 8 && !s.at_anchor && self.rewind_depth() > 125)
     }
 
     // A long dependency scan can otherwise fill the driver's command queue
@@ -436,27 +551,18 @@ impl Movie {
                 (span as f64 * self.decoder.fps() / 1e6).ceil() as u64
             });
         // Leave one interval of headroom for the window change.
-        let ready = self.history.before() + self.reverse.lead.len();
+        let ready = self.runway();
         let budget = until_step + interval * ready.saturating_sub(1).min(LOOKAHEAD) as u32;
-        // Leave one eighth for the draw and the decoder's reorder delay.
-        scan_delay(budget - budget / 8, count, scan.stride)
+        // Leave headroom for drawing and decoding reordered pictures.
+        scan_delay(budget * 7 / 10, count, scan.stride)
     }
 
-    // When a small hardware window has to decode a long prefix, racing
-    // to make up time can put the next draw behind an entire decode batch.
-    // Reserve a fraction of each interval proportional to the scan depth.
-    // 150 us per source picture is the measured pacing allowance for UHD.
-    // The clock bounds this delay separately from the actual flip interval.
-    pub fn rewind_spacing(&self) -> Duration {
+    // Nominal source intervals are used for pacing only.
+    pub fn rewind_depth(&self) -> u32 {
         let Some(scan) = self.reverse.scan.as_ref().filter(|s| s.slots > 0) else {
-            return Duration::ZERO;
+            return 0;
         };
-        let Some(first) = scan.first else {
-            return Duration::ZERO;
-        };
-        let span = scan.anchor.us.saturating_sub(first);
-        let depth = (span as f64 * self.decoder.fps() / 1e6) as u32;
-        Duration::from_micros(150) * depth
+        scan.depth(self.decoder.fps())
     }
 
     pub fn prepare_rewind(&mut self) {
@@ -509,28 +615,31 @@ impl Movie {
 
     /// Run only after the player found its command queue empty. A speculative
     /// failure cannot invalidate the displayed picture or spin the idle loop.
-    pub fn preroll(&mut self, display: &mut Presenter) {
+    /// Returns true when the next window has become available.
+    pub fn preroll(&mut self, display: &mut Presenter) -> bool {
         if !self.preroll_pending() {
-            return;
+            return false;
         }
         if self.reverse.rejoin {
             if self.rejoin_one().is_err() {
                 self.reverse.scan = None;
             }
-            return;
+            return false;
         }
         match self.scan_one(display) {
             Ok(true) => {
                 self.reverse.ready = true;
                 self.prerolls += 1;
+                true
             }
-            Ok(false) => (),
+            Ok(false) => false,
             Err(_) => {
                 self.history.cancel_stage();
                 self.reverse = Reverse {
                     rejoin: true,
                     ..Reverse::default()
                 };
+                false
             }
         }
     }
@@ -811,15 +920,120 @@ fn short_scans_require_a_bounded_prefix_and_a_short_preceding_gop() {
 }
 
 #[test]
+fn the_last_window_stays_full_when_the_prefix_is_shortened() {
+    // 5 copies + 13 borrowed surfaces. A 44-picture prefix used to leave
+    // 8 pictures in the next GOP on every repeat of its expensive scan.
+    for (depth, capacity, slots) in [
+        (44usize, 5usize, 13usize),
+        (43, 10, 8),
+        (52, 10, 11),
+        (60, 10, 14),
+    ] {
+        let width = capacity + slots;
+        let mut left = depth;
+        while left > width + 1 {
+            let count = aligned_window(left, capacity, slots);
+            assert!((capacity.max(width.div_ceil(2))..=width).contains(&count));
+            left -= count;
+        }
+        assert_eq!(left, width + 1);
+        assert_eq!(aligned_window(left, capacity, slots), width);
+    }
+    // Tiny / partial windows and long prefixes cannot donate any slots.
+    for depth in [0, 1, 18, 19, 21, 54, 245, usize::MAX] {
+        assert_eq!(aligned_window(depth, 5, 13), 18);
+    }
+    assert_eq!(aligned_window(15, 5, 3), 8);
+}
+
+#[test]
+fn the_last_cached_step_does_not_inherit_a_full_batch() {
+    // At the penultimate turn of a 19-step scan, leave about half of
+    // a turn for the window change. One full turn used to mean 13 decodes.
+    assert!(behind_quota(18, 1, 228, 240));
+    assert!(!behind_quota(18, 1, 234, 240));
+    assert!(!behind_quota(18, 0, 240, 240));
+}
+
+#[test]
+fn a_hold_after_playback_splits_remaining_work_across_the_last_two_flips() {
+    let at = |us| Stamp { us, repeat: 0 };
+    let mut scan = Scan::new(at(240), at(230), 12);
+    scan.first = Some(0);
+    scan.horizon = 2;
+    scan.last = Some(at(160));
+    // No overrun on a short, ordinary scan.
+    assert!(!scan.behind(2));
+    scan.rebase(2);
+    assert!(scan.behind(1));
+    scan.last = Some(at(199));
+    assert!(scan.behind(1));
+    scan.last = Some(at(200));
+    assert!(!scan.behind(1));
+    assert!(scan.behind(0));
+    scan.last = Some(at(240));
+    assert!(!scan.behind(0));
+}
+
+#[test]
+fn the_first_repeat_paces_only_the_remaining_prefix() {
+    let at = |us| Stamp { us, repeat: 0 };
+    let mut scan = Scan::new(at(240_000), at(230_000), 12);
+    scan.first = Some(0);
+    scan.horizon = 9;
+    scan.last = Some(at(160_000));
+    scan.rebase(5);
+    // Four cached steps and the handoff remain, with 80 units of work.
+    assert!(scan.behind(4));
+    scan.last = Some(at(180_000));
+    assert!(!scan.behind(4));
+    assert!(scan.behind(3));
+    assert_eq!(
+        scan.first,
+        Some(0),
+        "the true seek origin is still needed for duplicate PTS"
+    );
+}
+
+#[test]
+fn the_unpruned_tail_gets_more_time_than_skipped_b_pictures() {
+    let at = |us| Stamp { us, repeat: 0 };
+    let mut scan = Scan::new(at(240), at(230), 12);
+    scan.first = Some(0);
+    scan.horizon = 18;
+    scan.last = Some(at(120));
+    assert!(!scan.behind(10));
+    scan.pruned_until = Some(210);
+    assert!(scan.behind(10));
+    scan.last = Some(at(135));
+    assert!(!scan.behind(10));
+}
+
+#[test]
+fn only_a_slow_first_scan_needs_extra_headroom() {
+    let at = |us| Stamp { us, repeat: 0 };
+    let mut scan = Scan::new(at(8_000_000), at(7_900_000), 14);
+    scan.first = Some(0);
+    scan.last = Some(at(3_000_000));
+    let elapsed = Duration::from_millis(400);
+    let runway = Duration::from_millis(300);
+    assert!(scan.needs_headroom(elapsed, runway));
+    scan.last = Some(at(7_000_000));
+    assert!(!scan.needs_headroom(elapsed, runway));
+    scan.last = Some(at(8_000_000));
+    assert!(!scan.needs_headroom(elapsed, Duration::ZERO));
+}
+
+#[test]
 fn a_long_scan_shares_work_across_the_remaining_flips() {
-    // Ten turns, 200 source intervals. Before the third flip, 60 should
-    // have been covered, regardless of how many B frames were discarded.
-    assert!(behind_quota(9, 7, 59, 200));
-    assert!(!behind_quota(9, 7, 60, 200));
+    // Nine cached turns plus half a turn for the handoff. The third
+    // target is 6/19 of the prefix, even if B pictures were skipped.
+    assert!(behind_quota(9, 7, 63, 200));
+    assert!(!behind_quota(9, 7, 64, 200));
     assert!(behind_quota(9, 0, 199, 200));
     assert!(!behind_quota(9, 0, 200, 200));
     assert!(!behind_quota(9, 12, 0, 200));
-    assert!(!behind_quota(2, 2, 0, 200));
+    assert!(!behind_quota(0, 0, 0, 200));
     assert!(!behind_quota(9, 0, 0, 0));
     assert!(!behind_quota(24, 0, i64::MAX, i64::MAX));
 }
@@ -859,7 +1073,10 @@ fn held_rewind_only_borrows_spare_slices_with_headroom() {
     assert_eq!(paced_limit(10, frame, 12, usize::MAX), 12);
     assert_eq!(paced_limit(10, frame, 1, usize::MAX), 1);
     assert_eq!(paced_limit(5, 2 * frame, 12, usize::MAX), 12);
-    assert_eq!(paced_limit(5, 2 * frame, 14, usize::MAX), 13);
+    assert_eq!(paced_limit(5, 2 * frame, 14, usize::MAX), 14);
+    assert_eq!(paced_limit(5, 2 * frame, 16, usize::MAX), 15);
+    assert_eq!(paced_limit(5, 2 * frame, 15, 480 * MIB - 1), 14);
+    assert_eq!(paced_limit(5, 2 * frame, 15, 480 * MIB), 15);
     assert_eq!(paced_limit(5, 2 * frame, 13, 432 * MIB - 1), 12);
     assert_eq!(paced_limit(5, 2 * frame, 13, 432 * MIB), 13);
     assert_eq!(paced_limit(5, 2 * frame, 12, 264 * MIB), 6);

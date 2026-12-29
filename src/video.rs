@@ -717,6 +717,13 @@ impl Movie {
             )));
         }
         if !self.history.advance(false) {
+            // Release the oldest picture immediately before the upload. It
+            // can still be displayed if the user reverses between ticks.
+            if !self.review_mode
+                && let Some(s) = self.current()
+            {
+                self.history.trim(s.image.bytes().saturating_mul(2));
+            }
             let frame = self.pending.take().expect("queued frame");
             self.append(frame, display)?;
         }
@@ -725,6 +732,9 @@ impl Movie {
             // History::append already applied the byte and GPU-pressure limits.
             let keep = if self.review_mode {
                 reverse::LOOKAHEAD
+            } else if self.companion.is_none() && self.decoder.hardware() && s.image.recyclable() {
+                // One current, two prior, and the next upload surface.
+                3
             } else {
                 2
             };

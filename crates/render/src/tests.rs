@@ -296,8 +296,14 @@ fn dedicated_thread_presents_and_resizes_under_hidden_parent() -> Result<(), Str
     let worker = thread::spawn(move || -> Result<(), String> {
         let prepared = Presenter::prepare()?;
         let device = prepared.decoder_device().as_raw();
-        let mut presenter = unsafe { prepared.attach(raw)? };
+        let mut presenter = unsafe { prepared.attach(raw, Some((100, 200)))? };
         assert_eq!(presenter.device(), device);
+        // The first resize must reuse this back buffer. A resize of the
+        // DXGI buffers while a texture reference is live would fail.
+        let initial: ID3D11Texture2D =
+            unsafe { presenter.swap.GetBuffer(0) }.map_err(|e| e.to_string())?;
+        let desc = unsafe { presenter.swap.GetDesc1() }.map_err(|e| e.to_string())?;
+        assert_eq!((desc.Width, desc.Height), (100, 200));
         let hwnd = presenter.window.hwnd;
         let style = || WINDOW_STYLE(unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32);
         assert!(style().contains(WS_CHILD | WS_DISABLED));
@@ -315,6 +321,8 @@ fn dedicated_thread_presents_and_resizes_under_hidden_parent() -> Result<(), Str
         presenter.show(&picture)?;
         presenter.set_tone_mapping(false)?;
         assert!(!presenter.gpu.tone_mapping);
+        presenter.resize(12, 34, 100, 200)?;
+        drop(initial);
         for (w, h) in [(100, 200), (256, 128), (0, 0), (256, 128), (321, 243)] {
             presenter.resize(12, 34, w, h)?;
             presenter.pump()?;

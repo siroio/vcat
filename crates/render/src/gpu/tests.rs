@@ -1,5 +1,38 @@
 use super::*;
 
+#[test]
+fn video_queue_limits_submissions_without_blocking_the_player() -> Result<()> {
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::Threading::SetEvent;
+
+    let mut gpu = Gpu::new()?;
+    gpu.upload_bgra(&[0, 0, 0, 255], 1, 1)?;
+    assert!(gpu.video_batch.is_none());
+    assert!(gpu.reserve_decode());
+    let batch = gpu.video_batch.as_mut().unwrap();
+    let Some((_, event)) = &batch.sync else {
+        // The legacy context must continue to decode without a video event.
+        assert!((0..40).all(|_| gpu.reserve_decode()));
+        return Ok(());
+    };
+    let event = **event;
+    let now = Instant::now();
+    // Simulate a driver that hasn't signalled the first submission yet.
+    batch.pending = Some(now);
+    batch.queued = 0;
+    for _ in 0..4 {
+        assert!(batch.reserve(now));
+    }
+    assert!(!batch.reserve(now));
+    assert!(!batch.reserve(now + Duration::from_millis(20)));
+    // An unresponsive driver must not leave a held key stuck forever.
+    assert!(batch.reserve(now + Duration::from_secs(1)));
+    unsafe { SetEvent(event)? };
+    assert!(batch.reserve(now + Duration::from_secs(1)));
+    assert_eq!(batch.queued, 1);
+    Ok(())
+}
+
 // These tests exercise the real shaders, without creating a visible window.
 // Normal playback never maps a decoder surface.
 fn render(gpu: &Gpu, pic: &Picture, width: u32, height: u32) -> Result<Vec<[u8; 4]>> {

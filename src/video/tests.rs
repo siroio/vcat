@@ -641,7 +641,7 @@ fn measure_rewind_pixels() -> Result<(), String> {
     // Include successive pictures on both sides of common GOP boundaries.
     let selected = [
         11, 35, 57, 80, 115, 119, 120, 121, 122, 136, 159, 176, 179, 180, 181, 182, 187, 202, 221,
-        234, 239, 240, 241, 242, 255, 278, 291, 315, 337, 341, 349,
+        234, 239, 240, 241, 242, 255, 278, 291, 299, 300, 301, 302, 315, 337, 341, 349,
     ];
     let png = env::temp_dir().join(format!("vcat-reverse-pixels-{}.png", std::process::id()));
     let capture = |p: &Presenter| -> Result<Vec<u8>, String> {
@@ -729,6 +729,7 @@ fn vp9_pressure_releases_speculative_slices_without_losing_order() -> Result<(),
     let slots = movie.rewind_slots(display);
     let original_limit = movie.decoder.rewind_slots();
     assert!(slots > 4);
+    assert!(movie.decoder.step_slots() <= 4);
     // Keep two real decoder surfaces alive across seeks, as hidden VP9
     // reference pictures can do. They are outside the inspected range.
     let pressure = [
@@ -756,6 +757,53 @@ fn vp9_pressure_releases_speculative_slices_without_losing_order() -> Result<(),
     drop(pressure);
     movie.step(1, display)?;
     at(movie, 27, 26 * 40_000, 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires VCAT_REVERSE_PROBE with D3D11VA 4K Main 10, level 5, 30 fps, GOP >= 210"]
+fn main10_borrows_only_available_surfaces_and_can_change_direction() -> Result<(), String> {
+    let clip = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let movie = &mut Movie::open(&clip, &Config::default(), display)?;
+    let bytes = movie.current().unwrap().image.bytes();
+    assert!(movie.decoder.hardware());
+    assert_eq!(movie.history.capacity(), 5);
+    movie.step(199, display)?;
+    movie.prepare_rewind();
+    let limit = movie.rewind_slots(display);
+    assert!(limit > 13);
+    assert!(movie.decoder.step_slots() <= 6);
+
+    // Hold two additional pool slices throughout the first two scans.
+    let pressure = [
+        movie.decoder.next_frame()?.unwrap(),
+        movie.decoder.next_frame()?.unwrap(),
+    ];
+    let pts = |n: u64| ((n - 1) as i64 * 1_000_000 + 15) / 30;
+    for n in (151..200).rev() {
+        movie.step(-1, display)?;
+        idle(movie, display);
+        at(movie, n, pts(n), 0);
+        assert!(movie.history.extra_bytes() <= 5 * bytes);
+        assert!(movie.reverse.retained() <= limit);
+        assert_eq!(movie.decoder.rewind_slots(), limit, "aborted a scan at {n}");
+    }
+    assert!(movie.preroll_hits >= 2);
+    drop(pressure);
+    movie.suspend_rewind();
+    movie.step(13, display)?;
+    at(movie, 164, pts(164), 0);
+    movie.prepare_rewind();
+    for n in (116..164).rev() {
+        movie.step(-1, display)?;
+        idle(movie, display);
+        at(movie, n, pts(n), 0);
+    }
+    movie.suspend_rewind();
+    movie.step(1, display)?;
+    at(movie, 117, pts(117), 0);
     Ok(())
 }
 
@@ -843,6 +891,32 @@ fn repeated_backsteps_share_the_held_window_even_without_idle_time() -> Result<(
 }
 
 #[test]
+fn playback_can_step_back_into_the_reusable_surface_within_budget() -> Result<(), String> {
+    let clip = Clip::generate("playback-spare", &["-c:v", "libopenh264", "-g", "100"]);
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let mut movie = Movie::open(&clip.0, &Config::default(), display)?;
+    let bytes = movie.current().unwrap().image.bytes();
+    let keep = if movie.decoder.hardware() { 3 } else { 2 };
+    for capacity in [10, 2, 1, 0, 3] {
+        movie.set_history_budget(capacity * bytes);
+        movie.clock = Some((Instant::now(), 4_000_000));
+        for _ in 0..8 {
+            assert_eq!(movie.tick(display, None)?, Some(Duration::ZERO));
+            assert!(movie.history.extra_bytes() <= capacity * bytes);
+        }
+        assert_eq!(movie.history.before(), capacity.min(keep));
+    }
+    movie.pause();
+    let hits = movie.cache_hits;
+    movie.step(-(keep as i32), display)?;
+    assert_eq!(movie.cache_hits - hits, keep);
+    let n = 41 - keep as u64;
+    at(&movie, n, (n - 1) as i64 * 40_000, 0);
+    Ok(())
+}
+
+#[test]
 fn only_review_playback_retains_a_larger_window_and_never_exceeds_the_budget() -> Result<(), String>
 {
     let clip = Clip::generate("review-history", &["-c:v", "ffv1", "-g", "40"]);
@@ -920,6 +994,8 @@ fn measure_rewind() -> Result<(), String> {
             assert_eq!(movie.reverse.retained(), 0);
             let limit = if movie.review_mode {
                 reverse::LOOKAHEAD
+            } else if movie.decoder.hardware() && movie.current().unwrap().image.recyclable() {
+                3
             } else {
                 2
             };

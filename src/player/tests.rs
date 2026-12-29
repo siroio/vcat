@@ -480,6 +480,17 @@ fn measure_rewind_hold() {
         points.iter().map(|p| p.local).max().unwrap(),
         points.iter().filter(|p| p.hardware).count()
     );
+    // Report the initial key delay separately. An isolated GOP stall may
+    // be invisible in both the average rate and the 95th percentile.
+    eprintln!(
+        "second frame={:.2?} p99={:.2?} gaps above 100ms={}/{}",
+        first + initial,
+        pct(99),
+        gaps.iter()
+            .filter(|&&gap| gap > Duration::from_millis(100))
+            .count(),
+        gaps.len()
+    );
     assert!(actual >= 0.985 * f64::from(rate), "held cadence too slow");
 }
 
