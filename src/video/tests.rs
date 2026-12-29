@@ -450,6 +450,15 @@ fn duplicate_pts_seek_and_reverse_with_and_without_history() -> Result<(), Strin
         at(movie, 1, 0, 0);
         movie.step(1000, display)?;
         at(movie, 100, 3_920_000, 1);
+        // Choosing the first of two equal timestamps adds a picture to
+        // the staging window and disconnects all earlier decoder slices.
+        let target = movie.current().unwrap().stamp();
+        for count in [0, 9, 10, 11] {
+            assert_eq!(
+                movie.keep_from(target, Some(100), count),
+                movie.known_stamp(100 - count as u64).unwrap()
+            );
+        }
     }
     Ok(())
 }

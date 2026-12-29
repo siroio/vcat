@@ -437,13 +437,16 @@ fn measure_rewind_hold() {
     }
     gaps.sort_unstable();
     let pct = |p| gaps[(gaps.len() - 1) * p / 100];
+    let minimum = Duration::from_secs_f64(1.0 / f64::from(rate)) * 3 / 4;
+    assert!(gaps[0] >= minimum, "back-to-back catch-up frames");
     eprintln!(
-        "held={rate}-{from} start={start} accepted={}/{} fps={actual:.3} elapsed={duration:.3?} tap={first:.2?} delay={initial:.2?} intervals={:.2?}/{:.2?}/{:.2?} history={} local={}",
+        "held={rate}-{from} start={start} accepted={}/{} fps={actual:.3} elapsed={duration:.3?} tap={first:.2?} delay={initial:.2?} intervals={:.2?}/{:.2?}/{:.2?} min={:.2?} history={} local={}",
         points.len(),
         steps,
         pct(50),
         pct(95),
         pct(100),
+        pct(0),
         points.iter().map(|p| p.history).max().unwrap(),
         points.iter().map(|p| p.local).max().unwrap()
     );

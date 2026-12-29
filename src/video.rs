@@ -399,19 +399,22 @@ impl Movie {
 
     /// Only the transfer cutoff may use a nominal rate. The target is always
     /// matched against presentation timestamps and the order of equal PTS.
-    fn keep_from(&self, target: Stamp, number: Option<u64>, count: usize) -> i64 {
+    fn keep_from(&self, target: Stamp, number: Option<u64>, count: usize) -> Stamp {
         // Bound speculative work even for tiny pictures and very large budgets.
         let count = count.min(128);
         if count == 0 {
-            return target.us;
+            return target;
         }
-        if let Some(time) =
-            number.and_then(|n| self.known_time(n.saturating_sub(count as u64).max(1)))
+        if let Some(stamp) =
+            number.and_then(|n| self.known_stamp(n.saturating_sub(count as u64).max(1)))
         {
-            return time;
+            return stamp;
         }
         let window = (count as f64 * 1e6 / self.decoder.fps()).ceil() as i64;
-        target.us.saturating_sub(window)
+        Stamp {
+            us: target.us.saturating_sub(window),
+            repeat: 0,
+        }
     }
 
     /// Reverse stops before the anchor, keeping its frame for forward playback.
@@ -445,7 +448,7 @@ impl Movie {
         let mut start = if known_unique {
             target.us
         } else {
-            (if before { keep_from } else { target.us }).saturating_sub(1)
+            (if before { keep_from.us } else { target.us }).saturating_sub(1)
         }
         .max(0);
         loop {
@@ -481,7 +484,7 @@ impl Movie {
                 }
                 let n = self.number(stamp.us);
                 if stamp < target
-                    && (capacity == 0 || stamp.us < keep_from || partial == Some(stamp.us))
+                    && (capacity == 0 || stamp < keep_from || partial == Some(stamp.us))
                 {
                     // Keep the nearest predecessor even for sparse VFR files.
                     distant = Some((frame, n, stamp.repeat));

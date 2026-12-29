@@ -127,8 +127,8 @@ fn consecutive_after_cutoff(last: Option<Stamp>, stamp: Stamp, cutoff: i64, dura
 
 struct Scan {
     anchor: Stamp,
-    keep_from: i64,
-    borrow_from: i64,
+    keep_from: Stamp,
+    borrow_from: Stamp,
     discard_before: i64,
     expected: Option<u64>,
     slots: usize,
@@ -140,7 +140,7 @@ struct Scan {
 }
 
 impl Scan {
-    fn new(anchor: Stamp, keep_from: i64, slots: usize) -> Self {
+    fn new(anchor: Stamp, keep_from: Stamp, slots: usize) -> Self {
         Self {
             anchor,
             keep_from,
@@ -171,7 +171,7 @@ impl Scan {
     fn advance(&mut self, movie: &mut Movie, display: &mut Presenter) -> Result<bool, String> {
         if !self.at_anchor {
             let previous_duration = self.candidate.as_ref().map(|f| f.duration_us);
-            if self.last.is_some_and(|s| s.us >= self.keep_from) {
+            if self.last.is_some_and(|s| s >= self.keep_from) {
                 self.stage(movie, display)?;
             }
             let frame = movie
@@ -195,7 +195,7 @@ impl Scan {
             {
                 return Err("Irregular timestamps in rewind guard".into());
             }
-            if stamp.us >= self.borrow_from
+            if stamp >= self.borrow_from
                 && let Some(expected) = &mut self.expected
             {
                 if movie.known_stamp(*expected) != Some(stamp) {
@@ -211,7 +211,7 @@ impl Scan {
                     && let (Some(prior), Some(previous)) = (self.candidate.take(), self.last)
                     && (self.first != Some(previous.us) || previous.us <= 0)
                     && ((!frame.pruned_prefix() && self.expected.is_none())
-                        || previous.us >= self.borrow_from)
+                        || previous >= self.borrow_from)
                     && prior.d3d11().is_some()
                 {
                     defer(
@@ -234,11 +234,18 @@ impl Scan {
             if let Some(s) = self.last
                 && self.first == Some(s.us)
                 && s.us > 0
-                && s.us < self.keep_from
+                && s < self.keep_from
             {
                 // The only preceding PTS could be split by a keyframe.
                 movie.decoder.seek(s.us - 1)?;
-                *self = Self::new(self.anchor, s.us, self.slots);
+                *self = Self::new(
+                    self.anchor,
+                    Stamp {
+                        us: s.us,
+                        repeat: 0,
+                    },
+                    self.slots,
+                );
                 return Ok(false);
             }
             self.at_anchor = true;
@@ -383,7 +390,7 @@ impl Movie {
             return self.history.before() == 0
                 || self.rewind_anchor().map(|(stamp, _)| stamp) != Some(scan.anchor)
                 || (!scan.at_anchor
-                    && (self.history.can_stage() || scan.last.is_none_or(|s| s.us < cutoff)));
+                    && (self.history.can_stage() || scan.last.is_none_or(|s| s < cutoff)));
         }
         // A single tap in normal playback should not start a long GOP scan.
         // In review mode prepare as soon as the first step frees space.
@@ -471,16 +478,14 @@ impl Movie {
             } else {
                 keep_from
             };
-            self.decoder.seek(start.saturating_sub(1))?;
+            self.decoder.seek(start.us.saturating_sub(1))?;
             let mut scan = Scan::new(anchor, keep_from, slots);
             scan.borrow_from = start;
             if accelerate {
                 if self.known_number(anchor).is_some() {
                     // Check every retained PTS and occurrence against the prefix.
-                    if let Some(first) = self.known_number(Stamp {
-                        us: start,
-                        repeat: 0,
-                    }) && let Some(cutoff) = self.known_time(first.saturating_sub(4))
+                    if let Some(first) = self.known_number(start)
+                        && let Some(cutoff) = self.known_time(first.saturating_sub(4))
                         && cutoff > 0
                     {
                         scan.discard_before = cutoff;
@@ -490,7 +495,7 @@ impl Movie {
                     // Without an index, require a continuous guard interval
                     // and abandon speculative work on VFR or duplicate PTS.
                     let guard = (5e6 / self.decoder.fps()).ceil() as i64;
-                    scan.discard_before = start.saturating_sub(guard).max(0);
+                    scan.discard_before = start.us.saturating_sub(guard).max(0);
                 }
             }
             scan
@@ -524,7 +529,7 @@ impl Movie {
         if self.reverse.scan.is_none() {
             // Interrupted by a budget change or a failed speculative scan.
             self.decoder.seek(tail.us.saturating_sub(1))?;
-            self.reverse.scan = Some(Scan::new(tail, tail.us, 0));
+            self.reverse.scan = Some(Scan::new(tail, tail, 0));
         }
         let scan = self.reverse.scan.as_mut().unwrap();
         let frame = self
