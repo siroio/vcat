@@ -198,7 +198,7 @@ impl Companion {
             chosen = Some(next);
         }
         if let Some(next) = chosen {
-            let sample = Movie::upload(next.frame, next.number, next.stamp.repeat, display)?;
+            let sample = Movie::upload(&next.frame, next.number, next.stamp.repeat, display)?;
             if sample.image.bytes() > self.limit {
                 return Err("比較には参照動画 1 コマ分の履歴容量が必要です".into());
             }

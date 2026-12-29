@@ -631,6 +631,18 @@ fn small_history_keeps_exact_neighbors_across_idle_scans_and_direction_changes()
     Ok(())
 }
 
+fn readback(display: &Presenter) -> Result<Vec<u8>, String> {
+    let png = env::temp_dir().join(format!(
+        "vcat-reverse-pixels-{}-{:?}.png",
+        std::process::id(),
+        thread::current().id()
+    ));
+    display.save_png(&png)?;
+    let bytes = fs::read(&png).map_err(|e| e.to_string());
+    fs::remove_file(&png).map_err(|e| e.to_string())?;
+    bytes
+}
+
 #[test]
 #[ignore = "requires VCAT_REVERSE_PROBE with at least 350 frames"]
 fn measure_rewind_pixels() -> Result<(), String> {
@@ -643,20 +655,13 @@ fn measure_rewind_pixels() -> Result<(), String> {
         11, 35, 57, 80, 115, 119, 120, 121, 122, 136, 159, 176, 179, 180, 181, 182, 187, 202, 221,
         234, 239, 240, 241, 242, 255, 278, 291, 299, 300, 301, 302, 315, 337, 341, 349,
     ];
-    let png = env::temp_dir().join(format!("vcat-reverse-pixels-{}.png", std::process::id()));
-    let capture = |p: &Presenter| -> Result<Vec<u8>, String> {
-        p.save_png(&png)?;
-        let data = fs::read(&png).unwrap();
-        fs::remove_file(&png).unwrap();
-        Ok(data)
-    };
     let mut samples = Vec::new();
     let mut stamps = vec![movie.current().unwrap().stamp()];
     for n in 2..=350 {
         movie.step(1, display)?;
         stamps.push(movie.current().unwrap().stamp());
         if selected.contains(&n) {
-            samples.push((n, capture(display)?));
+            samples.push((n, readback(display)?));
         }
     }
     let target = stamps[349];
@@ -677,7 +682,7 @@ fn measure_rewind_pixels() -> Result<(), String> {
             if previous.peek().is_some_and(|(index, _)| *index == n) {
                 let (_, reference) = previous.next().unwrap();
                 assert!(
-                    capture(display)? == *reference,
+                    readback(display)? == *reference,
                     "pixel mismatch at frame {n}"
                 );
             }
@@ -891,6 +896,119 @@ fn repeated_backsteps_share_the_held_window_even_without_idle_time() -> Result<(
 }
 
 #[test]
+#[ignore = "needs the libvpx-vp9 encoder and a D3D11VA VP9 decoder"]
+fn forward_decode_reclaims_oldest_outputs_under_surface_pressure() -> Result<(), String> {
+    use std::collections::VecDeque;
+
+    let clip = Clip::generate(
+        "recycle-playback",
+        &[
+            "-c:v",
+            "libvpx-vp9",
+            "-g",
+            "100",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "7",
+            "-lag-in-frames",
+            "0",
+        ],
+    );
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let (mut decoder, first) = Movie::read_first(&clip.0, true, display.decoder_device())?;
+    assert!(decoder.playback_slots() > 4);
+    // Leave two unrelated slices pinned. Ask to keep a larger window than
+    // playback does. The callback must free disposable frames, not fail
+    // the decode or break the order of the surviving suffix.
+    let pinned = [first, decoder.next_frame()?.unwrap()];
+    let mut recent = VecDeque::new();
+    let mut recycled = 0;
+    for n in 3u64..=100 {
+        let previous = recent.len();
+        let frame = decoder.next_frame_recycling(&mut recent)?.unwrap();
+        recycled += previous - recent.len();
+        assert_eq!(frame.pts_us, (n - 1) as i64 * 40_000);
+        assert!(frame.d3d11().is_some());
+        recent.push_back((n, frame));
+        if recent.len() > 11 {
+            recent.pop_front();
+        }
+        for ((number, sample), expected) in recent.iter().rev().zip((1..=n).rev()) {
+            assert_eq!(*number, expected);
+            assert_eq!(sample.pts_us, (expected - 1) as i64 * 40_000);
+            assert!(sample.d3d11().is_some());
+        }
+    }
+    assert!(recycled > 0);
+    assert!(decoder.next_frame_recycling(&mut recent)?.is_none());
+    assert!(pinned.iter().all(|f| f.d3d11().is_some()));
+    Ok(())
+}
+
+#[test]
+#[ignore = "set VCAT_REVERSE_PROBE to a 4K 30 fps GOP 300 MP4 with D3D11VA support"]
+fn long_playback_hands_recent_frames_to_rewind_and_honors_budget_changes() -> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let movie = &mut Movie::open(&path, &Config::default(), display)?;
+    let limit = Config::default().frame_limit_mib * 1024 * 1024;
+    let pts = |n: u64| (((n - 1) * 1_000_000 + 15) / 30) as i64;
+    let mut expected = Vec::new();
+    movie.clock = Some((Instant::now(), 12_000_000));
+    for n in 2..=303 {
+        assert_eq!(movie.tick(display, None)?, Some(Duration::ZERO));
+        at(movie, n, pts(n), 0);
+        assert!(movie.history.extra_bytes() <= limit);
+        assert!(movie.reverse.retained() <= movie.decoder.playback_slots());
+        if n == 230 {
+            assert!(movie.reverse.retained() >= 5);
+            movie.set_history_budget(0);
+            assert_eq!(movie.history.extra_bytes(), 0);
+            assert_eq!(movie.reverse.retained(), 0);
+            movie.set_history_budget(limit);
+        }
+        // Do not drop the previous GOP just as the next one begins.
+        if n >= 289 {
+            assert!(movie.reverse.retained() >= 5, "lost history at {n}");
+        }
+        if [291, 294, 298, 299, 300, 301].contains(&n) {
+            expected.push((n, readback(display)?));
+        }
+    }
+    movie.pause();
+    let recent = movie.reverse.retained();
+    assert!(recent >= 5 && recent <= movie.history.capacity() + 1);
+    assert_eq!(movie.history.before(), 1);
+    let hits = movie.cache_hits;
+    movie.step(-1, display)?;
+    assert_eq!(movie.cache_hits, hits + 1);
+    assert!(!movie.preroll_pending());
+    assert_eq!(movie.reverse.retained(), recent - 2);
+    movie.prepare_rewind();
+    for n in (286..=301).rev() {
+        idle(movie, display);
+        movie.step(-1, display)?;
+        at(movie, n, pts(n), 0);
+        if expected.last().is_some_and(|(number, _)| *number == n) {
+            let (_, pixels) = expected.pop().unwrap();
+            assert!(readback(display)? == pixels, "different image at frame {n}");
+        }
+        assert!(movie.history.extra_bytes() <= limit);
+    }
+    assert!(expected.is_empty());
+    movie.step(1, display)?;
+    at(movie, 287, pts(287), 0);
+    assert_eq!(movie.reverse.retained(), 0);
+    movie.seek(0, display)?;
+    assert_eq!(movie.current().unwrap().us, 0);
+    assert_eq!(movie.reverse.retained(), 0);
+    Ok(())
+}
+
+#[test]
 fn playback_can_step_back_into_the_reusable_surface_within_budget() -> Result<(), String> {
     let clip = Clip::generate("playback-spare", &["-c:v", "libopenh264", "-g", "100"]);
     let parent = Hidden::new()?;
@@ -991,8 +1109,12 @@ fn measure_rewind() -> Result<(), String> {
                 thread::sleep(wait.min(Duration::from_millis(20)));
             }
             movie.pause();
-            assert_eq!(movie.reverse.retained(), 0);
-            let limit = if movie.review_mode {
+            assert!(movie.reverse.retained() <= movie.decoder.playback_slots());
+            let limit = if movie.reverse.holds_played() {
+                assert!(!movie.review_mode);
+                assert!(movie.reverse.retained() <= movie.history.capacity() + 1);
+                1
+            } else if movie.review_mode {
                 reverse::LOOKAHEAD
             } else if movie.decoder.hardware() && movie.current().unwrap().image.recyclable() {
                 3

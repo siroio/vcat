@@ -278,18 +278,21 @@ impl Movie {
         display: &mut Presenter,
     ) -> Result<(), String> {
         self.size = (frame.width, frame.height);
-        let sample = Self::upload(frame, number, repeat, display)?;
+        let sample = Self::upload(&frame, number, repeat, display)?;
         let bytes = sample.image.bytes();
         self.history.append(sample, bytes);
         self.reverse.validate_lead(
             self.history.first().unwrap().stamp(),
             self.decoder.rewind_slots(),
         );
+        if self.playing() {
+            self.remember_played(frame, display);
+        }
         Ok(())
     }
 
     fn upload(
-        frame: Frame,
+        frame: &Frame,
         number: Option<u64>,
         repeat: usize,
         display: &mut Presenter,
@@ -665,7 +668,7 @@ impl Movie {
             return Ok(self.pending.take());
         }
         self.align_decoder()?;
-        self.decoder.next_frame()
+        self.decoder.next_frame_recycling(&mut self.reverse.played)
     }
 
     /// Returns the time until the next video update, or None at end of stream.
@@ -722,7 +725,8 @@ impl Movie {
             if !self.review_mode
                 && let Some(s) = self.current()
             {
-                self.history.trim(s.image.bytes().saturating_mul(2));
+                let prior = if self.reverse.holds_played() { 0 } else { 2 };
+                self.history.trim(s.image.bytes().saturating_mul(prior));
             }
             let frame = self.pending.take().expect("queued frame");
             self.append(frame, display)?;
@@ -732,6 +736,8 @@ impl Movie {
             // History::append already applied the byte and GPU-pressure limits.
             let keep = if self.review_mode {
                 reverse::LOOKAHEAD
+            } else if self.reverse.holds_played() {
+                1
             } else if self.companion.is_none() && self.decoder.hardware() && s.image.recyclable() {
                 // One current, two prior, and the next upload surface.
                 3

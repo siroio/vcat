@@ -91,6 +91,9 @@ enum Input {
 
 #[derive(Default)]
 pub(super) struct Reverse {
+    // A suffix of normal playback, including the displayed frame. Only
+    // the tail not already present in History becomes a lead on reversal.
+    pub(super) played: VecDeque<(Stamp, Frame)>,
     input: Input,
     scan: Option<Scan>,
     ready: bool,
@@ -99,9 +102,27 @@ pub(super) struct Reverse {
 }
 
 impl Reverse {
+    pub(super) fn holds_played(&self) -> bool {
+        self.played.len() >= 5
+    }
+
+    // Never bridge a gap caused by trimming, a seek or a layout change.
+    fn handoff(&mut self, first: Stamp, overlap: usize) {
+        let n = self.played.len().saturating_sub(overlap + 1);
+        if n > 0 && self.played[n].0 == first && self.lead.is_empty() && self.scan.is_none() {
+            self.played.truncate(n);
+            let mut next = first;
+            while let Some((stamp, frame)) = self.played.pop_back() {
+                self.lead.push_front(Deferred { frame, stamp, next });
+                next = stamp;
+            }
+        }
+        self.played.clear();
+    }
+
     #[cfg(test)]
     pub(super) fn retained(&self) -> usize {
-        self.lead.len() + self.scan.as_ref().map_or(0, |scan| scan.lead.len())
+        self.played.len() + self.lead.len() + self.scan.as_ref().map_or(0, |scan| scan.lead.len())
     }
 
     pub(super) fn defer(&mut self, prior: (Frame, Option<u64>, usize), next: Stamp, slots: usize) {
@@ -278,7 +299,7 @@ impl Scan {
     fn stage(&mut self, movie: &mut Movie, display: &mut Presenter) -> Result<(), String> {
         if let (Some(frame), Some(stamp)) = (self.candidate.take(), self.last) {
             movie.history.reserve_stage();
-            let sample = Movie::upload(frame, None, stamp.repeat, display)?;
+            let sample = Movie::upload(&frame, None, stamp.repeat, display)?;
             let bytes = sample.image.bytes();
             if !movie.history.stage(sample, bytes) {
                 return Err("History layout changed during rewind".into());
@@ -433,6 +454,53 @@ impl Scan {
 }
 
 impl Movie {
+    // A near-keyframe scan fits in the initial repeat delay. Farther in
+    // the GOP, keep recent outputs in their original decoder array and
+    // reduce the number of separate textures used for display.
+    pub(super) fn remember_played(&mut self, frame: Frame, display: &Presenter) {
+        let current = self.current().unwrap();
+        let stamp = current.stamp();
+        let capacity = self.history.capacity();
+        let decoder = &self.decoder;
+        let slots = decoder.playback_slots().min(capacity.saturating_add(1));
+        if self.review_mode
+            || self.companion.is_some()
+            || !(5..=BORROW_WINDOW).contains(&capacity)
+            || slots < 6
+            || decoder.step_slots() < 4
+            || !current.image.recyclable()
+            || !self.reverse.lead.is_empty()
+            || self.reverse.scan.is_some()
+            // Include the preceding GOP. The first step after a new keyframe
+            // can depend on the last, most expensive picture of that GOP.
+            || short_scan(stamp.us, stamp.us, decoder.fps(), |us| decoder.keyframe_hint(us))
+            || display.memory_budget().is_none_or(|m| {
+                // Some drivers only charge LOCAL as each slice is touched.
+                let available = available_history(
+                    usize::MAX,
+                    self.history.extra_bytes(),
+                    m.budget_bytes,
+                    m.usage_bytes,
+                );
+                available < (capacity + slots).saturating_mul(current.image.bytes())
+            })
+        {
+            self.reverse.played.clear();
+            return;
+        }
+        let recent = &mut self.reverse.played;
+        if recent.back().is_some_and(|(last, prior)| {
+            prior.d3d11().map(|p| p.0) != frame.d3d11().map(|p| p.0)
+                || Stamp::next(Some(*last), stamp.us) != stamp
+        }) {
+            recent.clear();
+        }
+        recent.push_back((stamp, frame));
+        while recent.len() > slots {
+            recent.pop_front();
+        }
+    }
+
     pub(super) fn rewind_slots(&self, display: &Presenter) -> usize {
         let sustained = self.reverse.input == Input::Continuous;
         let slots = if sustained {
@@ -473,6 +541,7 @@ impl Movie {
                 ..Reverse::default()
             };
         } else if self.history.capacity() != previous {
+            self.reverse.played.clear();
             self.reverse.lead.clear();
         }
     }
@@ -687,7 +756,7 @@ impl Movie {
             }
             let expected = first.image.bytes();
             self.history.reserve_stage();
-            let sample = Movie::upload(frame, number, stamp.repeat, display)?;
+            let sample = Movie::upload(&frame, number, stamp.repeat, display)?;
             let bytes = sample.image.bytes();
             if bytes != expected {
                 return Err("Rewind layout changed".into());
@@ -753,6 +822,7 @@ impl Movie {
     }
 
     pub(super) fn stop_reversing(&mut self) {
+        self.reverse.played.clear();
         self.reverse.lead.clear();
         self.reverse.input = Input::Idle;
         self.reverse.ready = false;
@@ -810,6 +880,9 @@ impl Movie {
         count: usize,
         display: &mut Presenter,
     ) -> Result<(), String> {
+        if let Some(first) = self.history.first() {
+            self.reverse.handoff(first.stamp(), self.history.before());
+        }
         if count > 1
             && count > self.history.before() + self.reverse.lead.len()
             && let Some(n) = self.current().and_then(|s| s.number)

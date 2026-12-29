@@ -4,10 +4,14 @@
 pub mod subtitles;
 
 use std::{
+    collections::VecDeque,
     ffi::{CStr, CString, c_char, c_int, c_void},
     path::Path,
     ptr, slice,
 };
+
+// Ten UHD NV12 pictures fit in 128 MiB, plus the current picture.
+const MAX_RECENT: usize = 11;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -48,6 +52,13 @@ unsafe extern "C" {
     fn vcat_hardware(decoder: *mut c_void) -> c_int;
     fn vcat_rewind_slots(decoder: *mut c_void, sustained: c_int) -> c_int;
     fn vcat_dependency_pool_full(decoder: *mut c_void) -> c_int;
+    fn vcat_playback_slots(decoder: *mut c_void) -> c_int;
+    fn vcat_recycling_video(
+        decoder: *mut c_void,
+        frame: *mut Frame,
+        recent: *mut *mut Frame,
+        count: usize,
+    ) -> c_int;
     fn vcat_video(
         decoder: *mut c_void,
         frame: *mut Frame,
@@ -199,6 +210,43 @@ impl Decoder {
     /// Decode one frame in presentation order, including delayed frames at EOF.
     pub fn next_frame(&mut self) -> Result<Option<Frame>, String> {
         self.next_video(VideoOutput::DisplayFrame, 0)
+    }
+
+    /// Output slices available for disposable playback history, including
+    /// the current picture. Zero if the active decoder bypasses get_buffer2.
+    pub fn playback_slots(&self) -> usize {
+        unsafe { vcat_playback_slots(self.input.raw) as usize }.min(MAX_RECENT)
+    }
+
+    /// Decode one picture, allowing the decoder to recycle earlier output
+    /// from the front of the queue. The caller's tags stay with their frames.
+    pub fn next_frame_recycling<T>(
+        &mut self,
+        recent: &mut VecDeque<(T, Frame)>,
+    ) -> Result<Option<Frame>, String> {
+        if recent.is_empty() {
+            return self.next_frame();
+        }
+        let count = recent.len();
+        if self.seek_target.is_some() || count > MAX_RECENT {
+            recent.clear();
+            return self.next_frame();
+        }
+        let mut frames = [ptr::null_mut(); MAX_RECENT];
+        for (slot, (_, frame)) in frames.iter_mut().zip(recent.iter_mut()) {
+            *slot = frame;
+        }
+        let mut output = Frame::default();
+        // SAFETY: the exclusive frame borrows and the pointer table are
+        // valid throughout this synchronous call. C releases and clears only
+        // a contiguous prefix, including when decoding fails.
+        let status = unsafe {
+            vcat_recycling_video(self.input.raw, &mut output, frames.as_mut_ptr(), count)
+        };
+        while recent.front().is_some_and(|(_, f)| f.owner.is_null()) {
+            recent.pop_front();
+        }
+        Ok((check(status, "Decode video")? > 0).then_some(output))
     }
 
     /// Only for dependency scans that verify the retained sequence.

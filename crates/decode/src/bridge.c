@@ -23,6 +23,9 @@ typedef struct Input {
 
     int hardware;
     int rewind_slots;
+    int pool_hook;
+    struct VideoFrame **recyclable;
+    size_t recycle_count;
     int pool_limited;
     int may_discard;
     int pruned;
@@ -135,6 +138,37 @@ static int small_hevc_dpb(int level, int width, int height) {
            (int64_t)width * height > 8912896 * 3 / 4;
 }
 
+// The context owns one reference. A picture can own several. An
+// overestimate only releases a cached output earlier than necessary.
+static int pool_full(const AVCodecContext *ctx) {
+    AVBufferRef *ref = ctx->hw_frames_ctx;
+    const AVHWFramesContext *pool = (const AVHWFramesContext *)ref->data;
+    return av_buffer_get_ref_count(ref) > pool->initial_pool_size;
+}
+
+// A packet can contain several hidden pictures. Check the pool at actual
+// allocation time, while the single-threaded decoder has exclusive access
+// to the caller's disposable outputs. Leave allocation itself to FFmpeg.
+static int playback_buffer(AVCodecContext *ctx, AVFrame *out, int flags) {
+    Input *d = ctx->opaque;
+    if (ctx->hw_frames_ctx && ctx->thread_count == 1) {
+        d->pool_hook = 1;
+        while (d->recycle_count && pool_full(ctx)) {
+            VideoFrame *old = *d->recyclable++;
+            d->recycle_count--;
+            av_frame_free(&old->owner);
+            *old = (VideoFrame){0};
+        }
+    }
+    return avcodec_default_get_buffer2(ctx, out, flags);
+}
+
+int vcat_playback_slots(const Input *d) {
+    if (!d->pool_hook || d->pool_limited || !d->hardware || !d->codec->hw_frames_ctx)
+        return 0;
+    return d->rewind_slots;
+}
+
 enum DecoderMode { DECODE_NORMAL, DECODE_WORKER, DECODE_INDEX };
 
 static int open_codec(Input *d, const AVCodec *codec, ID3D11Device *device, enum DecoderMode mode) {
@@ -159,6 +193,8 @@ static int open_codec(Input *d, const AVCodec *codec, ID3D11Device *device, enum
     d->hardware = ctx->hw_device_ctx != NULL;
     if (d->hardware) {
         ctx->get_format = choose_format;
+        ctx->opaque = d;
+        ctx->get_buffer2 = playback_buffer;
         ctx->thread_count = 1;
         // FFmpeg already reserves 16 reference and four working surfaces
         // for H.264 and HEVC. Only level 6 Main 10 still needs extra room
@@ -628,9 +664,7 @@ static int flexible_pool(const Input *d) {
 int vcat_dependency_pool_full(const Input *d) {
     if (!flexible_pool(d))
         return 0;
-    AVBufferRef *ref = d->codec->hw_frames_ctx;
-    const AVHWFramesContext *pool = (const AVHWFramesContext *)ref->data;
-    return av_buffer_get_ref_count(ref) > pool->initial_pool_size;
+    return pool_full(d->codec);
 }
 
 int vcat_video(Input *d, VideoFrame *out, enum VideoOutput output, int64_t before_us) {
@@ -690,6 +724,15 @@ int vcat_video(Input *d, VideoFrame *out, enum VideoOutput output, int64_t befor
         out->len = (size_t)owner->linesize[0] * owner->height;
     }
     return 1;
+}
+
+int vcat_recycling_video(Input *d, VideoFrame *out, VideoFrame **frames, size_t count) {
+    d->recyclable = frames;
+    d->recycle_count = count;
+    int ret = vcat_video(d, out, DISPLAY_FRAME, 0);
+    d->recycle_count = 0;
+    d->recyclable = NULL;
+    return ret;
 }
 
 // THUMBNAIL_START left the seek anchor in d->frame. Keep only one preceding
