@@ -82,7 +82,7 @@ impl Presenter {
         let window =
             VideoWindow::new(HWND(parent_hwnd as _)).map_err(|e| format!("Video window: {e}"))?;
         let (swap, adapter) = gpu
-            .swap_chain(window.0)
+            .swap_chain(window.hwnd)
             .map_err(|e| format!("DXGI swap chain: {e}"))?;
         Ok(Self {
             target: None,
@@ -436,7 +436,7 @@ impl Presenter {
             && self
                 .hdr_monitor
                 .as_mut()
-                .is_some_and(|m| m.supports_hdr10(self.window.0))
+                .is_some_and(|m| m.supports_hdr10(self.window.hwnd))
     }
 
     /// Present a cached frame. Keep it alive for repaint while paused.
@@ -501,7 +501,7 @@ impl Presenter {
                     // or minimized parent may have no usable refresh clock.
                     // Still submit every step, without queuing extra images.
                     self.gpu.finish_inspection()?;
-                    let sync = u32::from(self.window.visible());
+                    let sync = u32::from(self.window.visible() && self.window.display_on());
                     self.pending = false;
                     unsafe { self.swap.Present(sync, DXGI_PRESENT(0)).ok()? };
                 }

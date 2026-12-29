@@ -44,7 +44,7 @@ impl Presenter {
         // clipboard. Ownership passes to Windows only on SetClipboardData success.
         let dib = self.capture()?.dib().map_err(|e| format!("Bitmap: {e}"))?;
         unsafe {
-            OpenClipboard(Some(self.window.0)).map_err(|e| format!("OpenClipboard: {e}"))?;
+            OpenClipboard(Some(self.window.hwnd)).map_err(|e| format!("OpenClipboard: {e}"))?;
             let result = EmptyClipboard().and_then(|_| {
                 SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(dib.0)))?;
                 std::mem::forget(dib);

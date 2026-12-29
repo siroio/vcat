@@ -1,15 +1,30 @@
+use std::cell::OnceCell;
 use windows::{
     Win32::{
-        Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM},
-        System::LibraryLoader::GetModuleHandleW,
+        Foundation::{ERROR_CLASS_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM},
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Power::{HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification},
+            SystemServices::{GUID_SESSION_DISPLAY_STATUS, PowerMonitorOff},
+        },
         UI::WindowsAndMessaging::*,
     },
-    core::{Error, Result, w},
+    core::{Error, Owned, Result, w},
 };
 
-pub(crate) struct VideoWindow(pub HWND);
+pub(crate) struct VideoWindow {
+    pub(super) hwnd: HWND,
+    display_events: OnceCell<Option<Owned<HPOWERNOTIFY>>>,
+}
 
 impl VideoWindow {
+    pub(super) fn from_owned(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            display_events: OnceCell::new(),
+        }
+    }
+
     pub fn new(parent: HWND) -> Result<Self> {
         let class = w!("VcatVideo");
         unsafe {
@@ -42,7 +57,7 @@ impl VideoWindow {
                 Some(instance),
                 None,
             )
-            .map(Self)
+            .map(Self::from_owned)
         }
     }
 
@@ -54,7 +69,7 @@ impl VideoWindow {
         };
         unsafe {
             SetWindowPos(
-                self.0,
+                self.hwnd,
                 None,
                 x,
                 y,
@@ -67,8 +82,26 @@ impl VideoWindow {
 
     pub fn visible(&self) -> bool {
         unsafe {
-            IsWindowVisible(self.0).as_bool() && !IsIconic(GetAncestor(self.0, GA_ROOT)).as_bool()
+            IsWindowVisible(self.hwnd).as_bool()
+                && !IsIconic(GetAncestor(self.hwnd, GA_ROOT)).as_bool()
         }
+    }
+
+    // Only visible, ordered inspection needs a refresh clock. On this path
+    // Present(1) can block for hundreds of milliseconds with the panel off.
+    pub(super) fn display_on(&self) -> bool {
+        self.display_events.get_or_init(|| unsafe {
+            // Owned<HPOWERNOTIFY> unregisters the window on drop. If the
+            // registration fails, keep synchronizing visible pictures.
+            RegisterPowerSettingNotification(
+                HANDLE(self.hwnd.0),
+                &GUID_SESSION_DISPLAY_STATUS,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+            .ok()
+            .map(|handle| Owned::new(handle))
+        });
+        unsafe { GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) == 0 }
     }
 
     pub fn pump(&self) {
@@ -76,7 +109,7 @@ impl VideoWindow {
             let mut msg = MSG::default();
             // Bound work even during interactive moves and resizes.
             for _ in 0..64 {
-                if !PeekMessageW(&mut msg, Some(self.0), 0, 0, PM_REMOVE).as_bool() {
+                if !PeekMessageW(&mut msg, Some(self.hwnd), 0, 0, PM_REMOVE).as_bool() {
                     break;
                 }
                 if msg.message == WM_QUIT {
@@ -91,14 +124,27 @@ impl VideoWindow {
 
 impl Drop for VideoWindow {
     fn drop(&mut self) {
+        self.display_events.take();
         // The parent may already have destroyed the child.
-        let _ = unsafe { DestroyWindow(self.0) };
+        let _ = unsafe { DestroyWindow(self.hwnd) };
     }
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_ERASEBKGND {
         return LRESULT(1);
+    }
+    if msg == WM_POWERBROADCAST && wp.0 == PBT_POWERSETTINGCHANGE as usize && lp.0 != 0 {
+        // Windows supplies a POWERBROADCAST_SETTING with a variable-length
+        // tail. Only this GUID has the display state DWORD we expect.
+        let event = lp.0 as *const POWERBROADCAST_SETTING;
+        unsafe {
+            if (*event).PowerSetting == GUID_SESSION_DISPLAY_STATUS && (*event).DataLength == 4 {
+                let state = (&raw const (*event).Data).cast::<i32>().read_unaligned();
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, (state == PowerMonitorOff.0) as isize);
+                return LRESULT(1);
+            }
+        }
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }

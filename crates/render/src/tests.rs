@@ -22,7 +22,7 @@ fn memory_budget_preserves_overcommit_and_rejects_missing_limits() {
 }
 
 fn hidden_parent() -> Result<VideoWindow, String> {
-    Ok(VideoWindow(unsafe {
+    Ok(VideoWindow::from_owned(unsafe {
         CreateWindowExW(
             WS_EX_NOACTIVATE,
             w!("STATIC"),
@@ -41,6 +41,49 @@ fn hidden_parent() -> Result<VideoWindow, String> {
     }))
 }
 
+#[test]
+fn ordered_presentation_observes_display_power_changes() -> Result<(), String> {
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        System::SystemServices::GUID_SESSION_DISPLAY_STATUS,
+    };
+
+    let parent = hidden_parent()?;
+    let window = VideoWindow::new(parent.hwnd).map_err(|e| e.to_string())?;
+    let _ = window.display_on();
+    window.pump();
+    // Send the WM_POWERBROADCAST payload only to our private test child.
+    // This does not change system power settings or turn a monitor on.
+    #[repr(C)]
+    struct Setting {
+        id: windows::core::GUID,
+        length: u32,
+        value: u32,
+    }
+    let notify = |id, length, value| {
+        let setting = Setting { id, length, value };
+        unsafe {
+            SendMessageW(
+                window.hwnd,
+                WM_POWERBROADCAST,
+                Some(WPARAM(PBT_POWERSETTINGCHANGE as usize)),
+                Some(LPARAM(&setting as *const Setting as isize)),
+            );
+        }
+    };
+    notify(GUID_SESSION_DISPLAY_STATUS, 4, 0);
+    assert!(!window.display_on());
+    notify(windows::core::GUID::zeroed(), 4, 1);
+    notify(GUID_SESSION_DISPLAY_STATUS, 0, 1);
+    assert!(!window.display_on());
+    notify(GUID_SESSION_DISPLAY_STATUS, 4, 2);
+    assert!(window.display_on());
+    notify(GUID_SESSION_DISPLAY_STATUS, 4, 0);
+    notify(GUID_SESSION_DISPLAY_STATUS, 4, 1);
+    assert!(window.display_on());
+    Ok(())
+}
+
 fn finish_pending(p: &mut Presenter) -> Result<(), String> {
     let start = std::time::Instant::now();
     while p.present_pending() {
@@ -56,7 +99,7 @@ fn finish_pending(p: &mut Presenter) -> Result<(), String> {
 #[test]
 fn consecutive_inspection_frames_each_advance_the_dxgi_flip_count() -> Result<(), String> {
     let parent = hidden_parent()?;
-    let mut p = unsafe { Presenter::new(parent.0.0 as isize)? };
+    let mut p = unsafe { Presenter::new(parent.hwnd.0 as isize)? };
     p.resize(0, 0, 1120, 630)?;
     finish_pending(&mut p)?;
     let a = p.upload_bgra(&[0, 10, 20, 255], 1, 1)?;
@@ -86,7 +129,7 @@ fn consecutive_inspection_frames_each_advance_the_dxgi_flip_count() -> Result<()
 #[test]
 fn final_paused_frame_reaches_dxgi_after_a_burst() -> Result<(), String> {
     let parent = hidden_parent()?;
-    let mut p = unsafe { Presenter::new(parent.0.0 as isize)? };
+    let mut p = unsafe { Presenter::new(parent.hwnd.0 as isize)? };
     p.resize(0, 0, 640, 360)?;
     finish_pending(&mut p)?;
     let count = |p: &Presenter| unsafe { p.swap.GetLastPresentCount() }.unwrap();
@@ -116,7 +159,7 @@ fn final_paused_frame_reaches_dxgi_after_a_burst() -> Result<(), String> {
 #[test]
 fn pin_retains_exactly_one_cached_picture_until_replaced_or_cleared() -> Result<(), String> {
     let parent = hidden_parent()?;
-    let mut p = unsafe { Presenter::new(parent.0.0 as isize)? };
+    let mut p = unsafe { Presenter::new(parent.hwnd.0 as isize)? };
     assert!(p.pin_reference().is_err());
     assert!(p.set_comparison(Some(0.5)).is_err());
     p.set_comparison(None)?;
@@ -170,7 +213,7 @@ fn pin_retains_exactly_one_cached_picture_until_replaced_or_cleared() -> Result<
 #[test]
 fn paused_redraw_and_source_png_preserve_display_and_pixels() -> Result<(), String> {
     let parent = hidden_parent()?;
-    let mut p = unsafe { Presenter::new(parent.0.0 as isize)? };
+    let mut p = unsafe { Presenter::new(parent.hwnd.0 as isize)? };
     let path = std::env::temp_dir().join(format!("vcat-frame-{}.png", std::process::id()));
     assert!(p.save_png(&path).is_err());
     assert!(!path.exists());
@@ -247,10 +290,10 @@ fn dedicated_thread_presents_and_resizes_under_hidden_parent() -> Result<(), Str
     // Match the real split between the GPUI and playback threads. The parent
     // stays hidden for the whole test, including when the child gets WS_VISIBLE.
     let parent = hidden_parent()?;
-    let raw = parent.0.0 as isize;
+    let raw = parent.hwnd.0 as isize;
     let worker = thread::spawn(move || -> Result<(), String> {
         let mut presenter = unsafe { Presenter::new(raw)? };
-        let hwnd = presenter.window.0;
+        let hwnd = presenter.window.hwnd;
         let style = || WINDOW_STYLE(unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32);
         assert!(style().contains(WS_CHILD | WS_DISABLED));
         assert!(!style().contains(WS_VISIBLE));
