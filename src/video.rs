@@ -410,6 +410,15 @@ impl Movie {
         {
             return stamp;
         }
+        // Equal timestamps still use separate history entries. These
+        // neighbours are known even after a seek without a frame index.
+        if count <= target.repeat {
+            return Stamp {
+                us: target.us,
+                repeat: target.repeat - count,
+            };
+        }
+        let count = count - target.repeat;
         let window = (count as f64 * 1e6 / self.decoder.fps()).ceil() as i64;
         Stamp {
             us: target.us.saturating_sub(window),

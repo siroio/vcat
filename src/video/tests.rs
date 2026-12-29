@@ -416,6 +416,18 @@ fn duplicate_pts_seek_and_reverse_with_and_without_history() -> Result<(), Strin
         movie.identify_current(n);
         movie.identify_current(n + 1);
         at(movie, n, (n as i64 - 1) / 2 * 80_000, 1);
+        // Seeking here did not build the prefix. The other picture at
+        // the same PTS still occupies a slot, with no time between them.
+        let second = movie.current().unwrap().stamp();
+        let first = Stamp {
+            repeat: 0,
+            ..second
+        };
+        assert_eq!(movie.keep_from(second, None, 1), first);
+        assert_eq!(
+            movie.keep_from(second, Some(n), 5),
+            movie.keep_from(first, None, 4)
+        );
         movie.step(4, display)?;
         at(movie, n + 4, (n as i64 + 3) / 2 * 80_000, 1);
         let refills = movie.refills;
