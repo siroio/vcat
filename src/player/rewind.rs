@@ -72,12 +72,19 @@ impl Rewind {
         false
     }
 
-    fn advance(&mut self, now: Instant) {
+    fn advance(&mut self, now: Instant, gpu_busy: bool) {
         self.first = false;
-        // Recover a small missed deadline without shifting every later frame.
-        // Limit catch-up to one frame and keep a minimum gap after each flip.
-        self.cadence = (self.cadence + self.interval).max(now - self.interval);
-        self.next = self.cadence.max(now + self.interval / 2);
+        // Don't pile more work on an outstanding draw at a GOP boundary.
+        // Let a short delay wash out over several frames once the GPU is
+        // ready again. Only carry time debt, never queued input or pictures.
+        let debt = (self.interval * 6).min(Duration::from_millis(200));
+        self.cadence = (self.cadence + self.interval).max(now - debt);
+        let gap = if gpu_busy {
+            self.interval
+        } else {
+            self.interval * 3 / 4
+        };
+        self.next = self.cadence.max(now + gap);
     }
 }
 
@@ -109,7 +116,11 @@ impl Player {
             let result = self.rewind_one();
             self.publish_result(&result);
             if let Some(hold) = &mut self.rewind {
-                hold.advance(Instant::now());
+                let busy = self
+                    .display
+                    .as_ref()
+                    .is_some_and(|d| !d.preroll_ready(false));
+                hold.advance(Instant::now(), busy);
             }
         }
     }
@@ -156,17 +167,41 @@ fn reverse_clock_keeps_order_and_bounds_late_repeats() {
         for i in 0..150 {
             let due = first + frame * i;
             assert_eq!(hold.next, due);
-            hold.advance(due + frame / 5);
+            hold.advance(due + frame / 5, false);
         }
         // A single longer GPU wait should not shift all following steps.
         let planned = hold.next;
-        hold.advance(planned + frame * 3 / 4);
+        hold.advance(planned + frame * 3 / 4, false);
         assert!(hold.next > planned + frame);
-        hold.advance(hold.next);
-        assert_eq!(hold.next, planned + frame * 2);
+        hold.advance(hold.next, false);
+        hold.advance(hold.next, false);
+        assert_eq!(hold.next, planned + frame * 3);
         // A slow seek must not build a queue of input to replay on release.
         let late = hold.next + frame * 10;
-        hold.advance(late);
+        hold.advance(late, false);
         assert!(hold.next >= late + frame / 2 && hold.next <= late + frame);
     }
+}
+
+#[test]
+fn busy_gpu_gets_a_full_period_before_the_clock_recovers() {
+    let mut hold = Rewind::new(Instant::now(), 30);
+    let mut at = hold.next;
+    let period = hold.interval;
+    for _ in 0..12 {
+        at += period / 4;
+        hold.advance(at, true);
+        assert_eq!(hold.next, at + period);
+        at = hold.next;
+    }
+    hold.advance(at, false);
+    assert_eq!(hold.next, at + period * 3 / 4);
+    for _ in 0..30 {
+        let before = hold.next;
+        hold.advance(before, false);
+        assert!(hold.next >= before + period * 3 / 4);
+    }
+    let before = hold.next;
+    hold.advance(before, false);
+    assert_eq!(hold.next, before + period);
 }

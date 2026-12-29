@@ -48,7 +48,7 @@ fn hold_limit(capacity: usize, bytes: usize, slots: usize, available: usize) -> 
 // During a hold or a burst the next seek may cover a whole GOP. Retain
 // references to the decoder's existing array, never allocate extra slices.
 // Reserve the full history first. Do not enlarge a reduced cache or borrow
-// more than 12 UHD NV12 (6 P010) pictures' worth of spare residency.
+// more than 9 UHD NV12 (6 P010) pictures' worth of spare residency.
 fn paced_limit(capacity: usize, bytes: usize, slots: usize, available: usize) -> usize {
     if !(5..=BORROW_WINDOW).contains(&capacity) || bytes == 0 || slots <= 1 {
         return hold_limit(capacity, bytes, slots, available);
@@ -58,7 +58,7 @@ fn paced_limit(capacity: usize, bytes: usize, slots: usize, available: usize) ->
         .saturating_sub(capacity.saturating_mul(bytes))
         .min(144 * MIB);
     let per_slice = bytes.div_ceil(MIB).saturating_mul(MIB);
-    slots.min(capacity + 2).min(spare / per_slice)
+    slots.min(capacity + 1).min(9).min(spare / per_slice)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -157,6 +157,7 @@ impl Scan {
 
     fn stage(&mut self, movie: &mut Movie, display: &mut Presenter) -> Result<(), String> {
         if let (Some(frame), Some(stamp)) = (self.candidate.take(), self.last) {
+            movie.history.reserve_stage();
             let sample = Movie::upload(frame, None, stamp.repeat, display)?;
             let bytes = sample.image.bytes();
             if !movie.history.stage(sample, bytes) {
@@ -435,9 +436,11 @@ impl Movie {
             {
                 return Err("Rewind history is no longer adjacent".into());
             }
+            let expected = first.image.bytes();
+            self.history.reserve_stage();
             let sample = Movie::upload(frame, number, stamp.repeat, display)?;
             let bytes = sample.image.bytes();
-            if bytes != first.image.bytes() {
+            if bytes != expected {
                 return Err("Rewind layout changed".into());
             }
             self.history.extend_front(sample, bytes);
@@ -453,7 +456,7 @@ impl Movie {
             scan
         } else {
             let slots = self.rewind_slots(display);
-            let accelerate = self.reverse.input == Input::Continuous && slots > 1;
+            let accelerate = self.reverse.input == Input::Continuous && slots > 0;
             while self.reverse.lead.len() > slots {
                 self.reverse.lead.pop_front();
             }
@@ -589,7 +592,7 @@ impl Movie {
                     || !self.reverse.lead.is_empty()
                     || (count == 1
                         && self.reverse.input == Input::Continuous
-                        && self.rewind_slots(display) > 1))
+                        && self.rewind_slots(display) > 0))
             {
                 while let Ok(done) = self.scan_one(display) {
                     if done || self.history.before() > 0 {
@@ -648,7 +651,8 @@ fn borrowed_slices_respect_decoder_limits_and_reserved_memory() {
 fn held_rewind_only_borrows_spare_slices_with_headroom() {
     const MIB: usize = 1024 * 1024;
     let frame = 12 * MIB;
-    assert_eq!(paced_limit(10, frame, 12, usize::MAX), 12);
+    assert_eq!(paced_limit(10, frame, 12, usize::MAX), 9);
+    assert_eq!(paced_limit(10, frame, 1, usize::MAX), 1);
     assert_eq!(paced_limit(5, 2 * frame, 12, usize::MAX), 6);
     assert_eq!(paced_limit(10, frame, 3, usize::MAX), 3);
     assert_eq!(paced_limit(10, frame, 12, 144 * MIB), 2);

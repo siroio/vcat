@@ -122,6 +122,20 @@ impl<T> History<T> {
         self.cursor == 0 || self.cursor + self.earlier.len() + 1 < self.capacity()
     }
 
+    /// Retire the farthest future picture *before* the next upload so its
+    /// texture can be reused. Calling this again in stage is harmless.
+    pub fn reserve_stage(&mut self) {
+        if self.can_stage()
+            && !self.at_end()
+            && self
+                .frames
+                .front()
+                .is_some_and(|(_, bytes)| self.extra_bytes().saturating_add(*bytes) > self.budget)
+        {
+            self.bytes -= self.frames.pop_back().unwrap().1;
+        }
+    }
+
     pub fn extend_front(&mut self, frame: T, bytes: usize) {
         debug_assert!(self.earlier.is_empty());
         if self.stage(frame, bytes)
@@ -139,9 +153,7 @@ impl<T> History<T> {
         {
             return false;
         }
-        if !self.at_end() && self.extra_bytes().saturating_add(bytes) > self.budget {
-            self.bytes -= self.frames.pop_back().unwrap().1;
-        }
+        self.reserve_stage();
         self.earlier.push_back((frame, bytes));
         self.bytes += bytes;
         self.trim(self.budget);
@@ -250,6 +262,29 @@ mod tests {
         h.append(3, 3);
         assert_eq!(h.extra_bytes(), 0);
         assert!(!h.advance(true));
+    }
+
+    #[test]
+    fn reserving_a_texture_releases_only_the_unneeded_future_before_upload() {
+        let mut h = History::new(8);
+        for n in 5..=9 {
+            h.append(n, 2);
+        }
+        assert!(h.advance(true));
+        h.reserve_stage();
+        assert_eq!(h.last(), Some(&9));
+        assert!(h.advance(true));
+        h.reserve_stage();
+        h.reserve_stage();
+        assert_eq!(h.current(), Some(&7));
+        assert_eq!(h.next(), Some(&8));
+        assert_eq!(h.last(), Some(&8));
+        assert_eq!(h.extra_bytes(), 6);
+        h.extend_front(4, 2);
+        assert_eq!(h.first(), Some(&4));
+        assert_eq!(h.current(), Some(&7));
+        assert_eq!(h.next(), Some(&8));
+        assert_eq!(h.extra_bytes(), 8);
     }
 
     #[test]
