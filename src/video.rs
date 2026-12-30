@@ -537,8 +537,11 @@ impl Movie {
                 let checked = if index.is_some() {
                     self.decoder.seek_checked(start, target.us..=target.us, 0)?
                 } else {
+                    // Also check a key that fits in the borrowed part of
+                    // the window, just before the uploaded history.
+                    let first = self.keep_from(target, number, capacity + slots);
                     self.decoder
-                        .seek_checked(start, keep_from.us..=target.us, prune_before)?
+                        .seek_checked(start, first.us..=target.us, prune_before)?
                 };
                 match checked {
                     CheckedSeek::Exact(frame) => {

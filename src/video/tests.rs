@@ -1207,6 +1207,18 @@ fn deep_time_seek_keeps_adjacent_outputs_only_while_inspecting() -> Result<(), S
     assert_eq!(movie.current().unwrap().us, pts(948 - cached as u64));
     assert_eq!(movie.reverse.retained(), 0);
 
+    // The checked key sits just outside the uploaded history.
+    let edge = 482 + movie.history.capacity() as u64;
+    movie.seek(pts(edge), display)?;
+    assert_eq!(movie.reverse.retained(), 1);
+    assert_eq!(movie.history.before() as u64, edge - 482);
+    movie.prepare_rewind();
+    for n in (481..edge).rev() {
+        movie.step(-1, display)?;
+        assert_eq!(movie.current().unwrap().us, pts(n));
+        assert!(movie.history.extra_bytes() <= limit);
+    }
+
     // This first scan still crosses the preceding GOP. Once even
     // the widest scan fits on this side, keep no extra surfaces.
     movie.seek(pts(506), display)?;
