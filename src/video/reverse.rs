@@ -529,7 +529,15 @@ impl Scan {
         let number = movie
             .current()
             .and_then(|s| s.number)
-            .or_else(|| movie.known_number(self.anchor));
+            .or_else(|| movie.known_number(self.anchor))
+            .or_else(|| {
+                // Without an index the tail may be unknown, but a scan
+                // back to the origin can identify the entire contiguous
+                // window, including slices still waiting for upload.
+                let (first, _) = movie.rewind_anchor()?;
+                (first.us == 0 && movie.known_stamp(1) == Some(first))
+                    .then(|| 1 + movie.runway() as u64)
+            });
         if let Some(n) = number {
             movie.seed_tail(n);
         } else {
@@ -916,7 +924,9 @@ impl Movie {
             && (!self.reverse.ready || !self.reverse.lead.is_empty())
             && self.history.before() <= LOOKAHEAD
             && self.history.capacity() >= 2
-            && self.history.first().is_some_and(|s| s.number != Some(1))
+            && self.rewind_anchor().is_some_and(|(_, n)| {
+                n != Some(1) || (!self.reverse.lead.is_empty() && self.history.can_stage())
+            })
     }
 
     /// Run only after the player found its command queue empty. A speculative
@@ -1023,6 +1033,10 @@ impl Movie {
                 self.reverse.lead.pop_front();
             }
             let (anchor, number) = self.rewind_anchor().ok_or("No reverse history")?;
+            if number == Some(1) {
+                // There may still be slices to transfer, but no earlier GOP.
+                return Ok(false);
+            }
             let capacity = self.history.capacity();
             let slots = if accelerate {
                 self.scan_slots(anchor, number, slots)

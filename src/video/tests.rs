@@ -553,6 +553,69 @@ fn repeated_pts_spanning_random_access_points() -> Result<(), String> {
 }
 
 #[test]
+fn rewinding_an_unindexed_seek_recognizes_the_first_picture() -> Result<(), String> {
+    let clip = Clip::generate("unindexed", &["-c:v", "mpeg4", "-bf", "2", "-g", "35"]);
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    for slots in [4, 7] {
+        let mut movie = Movie::open(&clip.0, &Config::default(), display)?;
+        let bytes = movie.current().unwrap().image.bytes();
+        movie.set_history_budget(slots * bytes);
+        movie.seek(88 * 40_000, display)?;
+        assert_eq!(movie.current().unwrap().number, None);
+        movie.prepare_rewind();
+        for n in (0..88).rev() {
+            idle(&mut movie, display);
+            movie.step(-1, display)?;
+            assert_eq!(movie.current().unwrap().us, n * 40_000);
+            assert!(movie.history.extra_bytes() <= slots * bytes);
+        }
+        at(&movie, 1, 0, 0);
+        assert!(!movie.preroll_pending());
+        movie.step(1, display)?;
+        at(&movie, 2, 40_000, 0);
+    }
+
+    // The first two pictures share timestamp zero. Stop after both.
+    let clip = Clip::generate(
+        "unindexed-pairs",
+        &[
+            "-vf",
+            "setpts=floor(N/2)*2",
+            "-fps_mode",
+            "passthrough",
+            "-c:v",
+            "libopenh264",
+            "-g",
+            "32",
+            "-b:v",
+            "1M",
+        ],
+    );
+    let mut movie = Movie::open(&clip.0, &Config::default(), display)?;
+    let bytes = movie.current().unwrap().image.bytes();
+    movie.set_history_budget(6 * bytes);
+    movie.seek(84 * 40_000, display)?;
+    assert_eq!(movie.current().unwrap().number, None);
+    movie.prepare_rewind();
+    for n in (0..84).rev() {
+        idle(&mut movie, display);
+        movie.step(-1, display)?;
+        let sample = movie.current().unwrap();
+        assert_eq!(sample.us, n / 2 * 80_000);
+        assert_eq!(sample.occurrence(), n as usize % 2);
+        if n > 0 {
+            assert_ne!(sample.number, Some(1));
+        }
+    }
+    at(&movie, 1, 0, 0);
+    assert!(!movie.preroll_pending());
+    movie.step(1, display)?;
+    at(&movie, 2, 0, 1);
+    Ok(())
+}
+
+#[test]
 fn b_frames_reverse_at_partial_and_full_idle_boundaries() -> Result<(), String> {
     let clip = Clip::generate("reordered", &["-c:v", "mpeg4", "-bf", "2", "-g", "80"]);
     let parent = Hidden::new()?;
