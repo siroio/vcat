@@ -489,15 +489,19 @@ impl Movie {
             (if before { keep_from.us } else { target.us }).saturating_sub(1)
         }
         .max(0);
-        // A paused time jump deep into a long GOP can skip non-reference
+        // A paused jump deep into a long GOP can skip non-reference
         // pictures before the history window. Leave a further guard beyond
-        // the borrowed outputs. Never skip while building the frame index.
+        // the borrowed outputs. Numbered jumps need a complete index to the
+        // target so the entire retained tail can be checked against it.
         let inspect = long_jump && slots > 0 && target.repeat == 0;
-        let mut prune_before = if inspect && number.is_none() {
+        let mut prune_before = if inspect && (number.is_none() || index.is_some()) {
             self.keep_from(target, None, capacity + slots + 7).us
         } else {
             0
         };
+        let mut expected = index
+            .filter(|_| prune_before > 0)
+            .map(|map| map.starting_at(prune_before));
         'seek: loop {
             let mut cutoff = 0;
             let mut duration = 0;
@@ -520,7 +524,9 @@ impl Movie {
             let mut partial = None;
             loop {
                 let frame = if cutoff > 0 {
-                    let Some(frame) = self.guarded_dependency(previous, cutoff, duration) else {
+                    let Some(frame) =
+                        self.guarded_dependency(previous, cutoff, duration, &mut expected)
+                    else {
                         // The cutoff was consumed. Retry once from the same
                         // keyframe with every packet and no speculative tail.
                         self.reverse = Reverse::default();
@@ -538,6 +544,9 @@ impl Movie {
                 // video engine consumes them. Bound the driver's temporary
                 // queue as we already do during a sustained rewind.
                 if frame.pruned_prefix() {
+                    // Do not extend the sequential prefix across a skipped
+                    // picture, even when the seek started at frame one.
+                    self.next_number = None;
                     while !display.reserve_decode() {
                         std::thread::sleep(Duration::from_micros(350));
                     }
@@ -554,15 +563,20 @@ impl Movie {
                     if !verified {
                         partial = Some(stamp.us);
                     }
-                    if stamp.us < prune_before && self.prefix.last().is_none_or(|p| *p < stamp.us) {
-                        cutoff = std::mem::take(&mut prune_before);
-                    }
                 } else if cutoff == 0
                     && (previous.is_none()
                         || previous
                             .is_some_and(|prev| partial == Some(prev.us) && prev.us != stamp.us))
                 {
                     self.next_number = self.known_number(stamp);
+                }
+                if previous.is_none()
+                    && start > 0
+                    && stamp.us < prune_before
+                    && (index.is_some()
+                        || (stamp.us > 0 && self.prefix.last().is_none_or(|p| *p < stamp.us)))
+                {
+                    cutoff = std::mem::take(&mut prune_before);
                 }
                 previous = Some(stamp);
                 if before && stamp >= target {

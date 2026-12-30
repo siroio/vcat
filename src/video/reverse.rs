@@ -573,15 +573,19 @@ impl Movie {
         }
     }
 
-    // An unindexed jump must prove that the retained suffix is contiguous.
-    // A gap, ambiguous PTS, EOF or a decoder error requires a full reread.
+    // Compare every picture after the cutoff with the presentation index
+    // when available. Without it, require contiguous, unambiguous PTS.
     pub(super) fn guarded_dependency(
         &mut self,
         previous: Option<Stamp>,
         cutoff: i64,
         duration: i64,
+        expected: &mut Option<impl Iterator<Item = i64>>,
     ) -> Option<Frame> {
         let frame = self.decoder.next_dependency(cutoff).ok()??;
+        if let Some(times) = expected {
+            return (frame.pts_us < cutoff || times.next() == Some(frame.pts_us)).then_some(frame);
+        }
         let stamp = Stamp::next(previous, frame.pts_us);
         (!frame.pruned_prefix() || consecutive_after_cutoff(previous, stamp, cutoff, duration))
             .then_some(frame)

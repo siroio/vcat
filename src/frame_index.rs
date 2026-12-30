@@ -73,10 +73,15 @@ impl FrameIndex {
     pub fn time(&self, n: u64) -> Option<(i64, usize)> {
         stamp(&self.times, n)
     }
+    /// Borrow display order starting with the first occurrence at or after us.
+    pub fn starting_at(&self, us: i64) -> impl Iterator<Item = i64> + '_ {
+        let i = self.times.partition_point(|&t| t < us);
+        self.times[i..].iter().copied()
+    }
     /// A partial index must include the successor to rule out a repeated PTS.
     pub fn unique(&self, us: i64) -> bool {
-        let i = self.times.partition_point(|&t| t < us);
-        self.times.get(i) == Some(&us) && self.times.get(i + 1).is_some_and(|&next| next > us)
+        let mut times = self.starting_at(us);
+        times.next() == Some(us) && times.next().is_some_and(|next| next > us)
     }
     pub fn cancel(&mut self) {
         // Already indexed timestamps remain valid for this movie.

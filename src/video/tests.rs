@@ -1255,6 +1255,62 @@ fn deep_time_seek_checks_the_unindexed_tail_before_using_it() -> Result<(), Stri
 }
 
 #[test]
+#[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA H.264 or HEVC, B frames, GOP 480"]
+fn indexed_jumps_check_the_retained_tail_in_presentation_order() -> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let config = Config::default();
+    let mut index = FrameIndex::default();
+    index.request(&path, Target::Number(950), false)?;
+    wait_index(&mut index)?;
+
+    // Test a keyframe at zero as well as one later in the stream. Some
+    // fixtures include a gap or a repeated PTS in the second window.
+    for dest in [470, 950] {
+        let first = dest - 13;
+        let mut forward = Movie::open(&path, &config, display)?;
+        forward.restore_position(index.time(first).unwrap().0, display)?;
+        let mut pictures = Vec::new();
+        for n in first..=dest {
+            if n != first {
+                forward.step(1, display)?;
+            }
+            let s = forward.current().unwrap();
+            assert_eq!(Some((s.us, s.occurrence())), index.time(n));
+            pictures.push(readback(display)?);
+        }
+        drop(forward);
+
+        let mut movie = Movie::open(&path, &config, display)?;
+        let (us, k) = index.time(dest).unwrap();
+        movie.seek_with_index(us, k, Some(dest), Some(&index), display)?;
+        assert!(movie.reverse.pruned_lead(), "full prefix at {dest}");
+        // No skipped timestamps can leak into the sequential prefix.
+        assert!(movie.prefix.len() < first as usize);
+        for (i, &pts) in movie.prefix.iter().enumerate() {
+            assert_eq!(index.time(i as u64 + 1).unwrap().0, pts);
+        }
+        movie.step(1, display)?;
+        assert_eq!(movie.current().unwrap().number, Some(dest + 1));
+        movie.step(-1, display)?;
+        for n in (first..=dest).rev() {
+            if n != dest {
+                movie.step(-1, display)?;
+            }
+            let (pts, k) = index.time(n).unwrap();
+            at(&movie, n, pts, k);
+            assert!(readback(display)? == pictures.pop().unwrap(), "frame {n}");
+            assert!(movie.history.extra_bytes() <= config.frame_limit_mib * 1024 * 1024);
+        }
+        movie.step(1, display)?;
+        let (pts, k) = index.time(first + 1).unwrap();
+        at(&movie, first + 1, pts, k);
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA and a keyframe at frame 481"]
 fn numbered_seek_uses_the_index_at_a_keyframe() -> Result<(), String> {
     let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
