@@ -918,10 +918,11 @@ fn forward_decode_reclaims_oldest_outputs_under_surface_pressure() -> Result<(),
     let parent = Hidden::new()?;
     let display = &mut parent.presenter()?;
     let (mut decoder, first) = Movie::read_first(&clip.0, true, display.decoder_device())?;
-    assert!(decoder.playback_slots() > 4);
-    // Leave two unrelated slices pinned. Ask to keep a larger window than
-    // playback does. The callback must free disposable frames, not fail
-    // the decode or break the order of the surviving suffix.
+    let slots = decoder.playback_slots();
+    assert!(slots > 4);
+    // Leave two unrelated slices pinned, then request a full playback
+    // window. The callback must free disposable frames without failing
+    // the decode or breaking the order of the surviving suffix.
     let pinned = [first, decoder.next_frame()?.unwrap()];
     let mut recent = VecDeque::new();
     let mut recycled = 0;
@@ -932,7 +933,7 @@ fn forward_decode_reclaims_oldest_outputs_under_surface_pressure() -> Result<(),
         assert_eq!(frame.pts_us, (n - 1) as i64 * 40_000);
         assert!(frame.d3d11().is_some());
         recent.push_back((n, frame));
-        if recent.len() > 11 {
+        if recent.len() > slots {
             recent.pop_front();
         }
         for ((number, sample), expected) in recent.iter().rev().zip((1..=n).rev()) {
@@ -1067,6 +1068,35 @@ fn deep_time_seek_keeps_adjacent_outputs_only_while_inspecting() -> Result<(), S
     movie.seek(pts(470), display)?;
     assert_eq!(movie.reverse.retained(), 0);
     assert_eq!(movie.history.extra_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "set VCAT_REVERSE_PROBE to a 4K 30 fps VP9 GOP 480 IP stream with D3D11VA support"]
+fn vp9_shared_references_leave_room_for_previous_gop_outputs() -> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let movie = &mut Movie::open(&path, &Config::default(), display)?;
+    assert!(movie.decoder.hardware());
+    movie.clock = Some((Instant::now(), 20_000_000));
+    for n in 2..=483 {
+        assert_eq!(movie.tick(display, None)?, Some(Duration::ZERO));
+        assert!(movie.reverse.retained() <= movie.decoder.playback_slots());
+        if n == 469 || n == 483 {
+            // A reference picture can fill several VP9 slots. Near the
+            // end of this GOP at least twelve distinct outputs still fit
+            // in FFmpeg's 14-surface pool, including the current picture.
+            assert!(movie.reverse.retained() >= 12, "early eviction at {n}");
+        }
+    }
+    movie.pause();
+    let recent = movie.reverse.retained();
+    movie.step(-1, display)?;
+    assert_eq!(movie.reverse.retained(), recent - 2);
+    assert!(movie.reverse.retained() <= movie.decoder.rewind_slots());
+    movie.step(1, display)?;
+    at(movie, 483, (482 * 1_000_000 + 15) / 30, 0);
     Ok(())
 }
 

@@ -12,6 +12,8 @@
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 
+enum { MAX_VP9_SURFACES = 16 };
+
 typedef struct Input {
     AVFormatContext *file;
     AVCodecContext *codec;
@@ -27,6 +29,8 @@ typedef struct Input {
     struct VideoFrame **recyclable;
     size_t recycle_count;
     int pool_limited;
+    AVBufferRef *vp9_surfaces[MAX_VP9_SURFACES];
+    int vp9_count;
     int may_discard;
     int pruned;
     AVRational frame_period;
@@ -58,9 +62,21 @@ typedef struct VideoFrame {
     int rgb10;
 } VideoFrame;
 
+// One reference per D3D11 allocation, not per picture referencing it.
+// Return every unowned surface to FFmpeg before the next allocation.
+static void release_vp9_surfaces(Input *d, int all) {
+    for (int i = d->vp9_count - 1; i >= 0; --i) {
+        if (all || av_buffer_get_ref_count(d->vp9_surfaces[i]) == 1) {
+            av_buffer_unref(&d->vp9_surfaces[i]);
+            d->vp9_surfaces[i] = d->vp9_surfaces[--d->vp9_count];
+        }
+    }
+}
+
 void vcat_close(Input *d) {
     if (!d)
         return;
+    release_vp9_surfaces(d, 1);
     av_frame_free(&d->audio);
     swr_free(&d->resample);
     sws_free_context(&d->scale);
@@ -138,11 +154,19 @@ static int small_hevc_dpb(int level, int width, int height) {
            (int64_t)width * height > 8912896 * 3 / 4;
 }
 
-// The context owns one reference. A picture can own several. An
-// overestimate only releases a cached output earlier than necessary.
+// A VP9 picture can occupy multiple reference slots. Counting references
+// to hw_frames_ctx would evict the oldest outputs several frames too soon.
 static int pool_full(const AVCodecContext *ctx) {
+    const Input *d = ctx->opaque;
     AVBufferRef *ref = ctx->hw_frames_ctx;
     const AVHWFramesContext *pool = (const AVHWFramesContext *)ref->data;
+    if (d && d->vp9_count && !d->pool_limited) {
+        int live = 0;
+        for (int i = 0; i < d->vp9_count; ++i)
+            live += av_buffer_get_ref_count(d->vp9_surfaces[i]) > 1;
+        return live >= pool->initial_pool_size;
+    }
+    // The context owns one reference. Overcounting is safe.
     return av_buffer_get_ref_count(ref) > pool->initial_pool_size;
 }
 
@@ -160,7 +184,25 @@ static int playback_buffer(AVCodecContext *ctx, AVFrame *out, int flags) {
             *old = (VideoFrame){0};
         }
     }
-    return avcodec_default_get_buffer2(ctx, out, flags);
+    if (ctx->codec_id != AV_CODEC_ID_VP9 || ctx->thread_count != 1)
+        return avcodec_default_get_buffer2(ctx, out, flags);
+
+    release_vp9_surfaces(d, d->pool_limited);
+    int ret = avcodec_default_get_buffer2(ctx, out, flags);
+    if (ret >= 0 && ctx->hw_frames_ctx && !d->pool_limited) {
+        const AVHWFramesContext *pool = (const AVHWFramesContext *)ctx->hw_frames_ctx->data;
+        if (out->format == AV_PIX_FMT_D3D11 && out->buf[0] &&
+            pool->initial_pool_size > 0 && pool->initial_pool_size <= MAX_VP9_SURFACES &&
+            d->vp9_count < MAX_VP9_SURFACES &&
+            (d->vp9_surfaces[d->vp9_count] = av_buffer_ref(out->buf[0]))) {
+            d->vp9_count++;
+        } else {
+            // Never rely on a partial count. Keep the decoded output.
+            release_vp9_surfaces(d, 1);
+            d->pool_limited = 1;
+        }
+    }
+    return ret;
 }
 
 int vcat_playback_slots(const Input *d) {
@@ -352,6 +394,7 @@ int vcat_start(Input *d, ID3D11Device *device, int rate, int *track,
         return AVERROR(ENOMEM);
     int ret = open_codec(d, codec, device, mode);
     if (ret < 0 && d->hardware) {
+        release_vp9_surfaces(d, 1);
         avcodec_free_context(&d->codec);
         ret = open_codec(d, codec, NULL, mode);
     }
@@ -648,8 +691,12 @@ static int read_video(Input *d, VideoFrame *out, int64_t before_us) {
             // Several VP9 reference slots can point at the same picture.
             // Only a restartable scan may try to use that space. Once
             // constrained, reserve all eight slots for the rest of the file.
-            d->rewind_slots = d->pool_limited ? av_clip(room - 8, 0, 4)
-                                              : av_clip(room - 3, 0, 9);
+            if (d->pool_limited)
+                d->rewind_slots = av_clip(room - 8, 0, 4);
+            else if (d->vp9_count)
+                d->rewind_slots = av_clip(room - 1, 0, 11);
+            else
+                d->rewind_slots = av_clip(room - 3, 0, 9);
         }
     }
     return 1;
@@ -663,8 +710,7 @@ static int flexible_pool(const Input *d) {
             (d->codec->codec_id == AV_CODEC_ID_HEVC && d->rewind_slots > 12));
 }
 
-// The decoder itself owns one reference. A picture can hold more than
-// one. Prefer a conservative eviction before submitting another packet.
+// Make room for the next dependency before submitting another packet.
 int vcat_dependency_pool_full(const Input *d) {
     if (!flexible_pool(d))
         return 0;
