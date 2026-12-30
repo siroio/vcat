@@ -1207,6 +1207,15 @@ fn deep_time_seek_keeps_adjacent_outputs_only_while_inspecting() -> Result<(), S
     assert_eq!(movie.current().unwrap().us, pts(948 - cached as u64));
     assert_eq!(movie.reverse.retained(), 0);
 
+    // This first scan still crosses the preceding GOP. Once even
+    // the widest scan fits on this side, keep no extra surfaces.
+    movie.seek(pts(506), display)?;
+    assert!(movie.reverse.retained() > movie.decoder.step_slots());
+    assert!(movie.reverse.retained() <= movie.decoder.rewind_slots());
+    let beyond = 2 * movie.history.capacity() + movie.decoder.rewind_slots() + 2;
+    movie.seek(pts(481 + beyond as u64), display)?;
+    assert_eq!(movie.reverse.retained(), 0);
+
     movie.seek(0, display)?;
     movie.step(469, display)?;
     assert_eq!(movie.reverse.retained(), movie.decoder.step_slots());

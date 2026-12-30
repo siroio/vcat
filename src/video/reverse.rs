@@ -661,19 +661,26 @@ impl Movie {
     }
 
     pub(super) fn near_long_gop(&self, target: i64) -> bool {
-        if self.prefix_exceeds(target, Self::LONG_PREFIX) {
+        self.near_prefix_above(target, Self::LONG_PREFIX)
+    }
+
+    fn near_prefix_above(&self, target: i64, threshold: u32) -> bool {
+        if self.prefix_exceeds(target, threshold) {
             return true;
         }
-        // A jump can just cross the boundary of a long GOP.
+        // After the jump, a full history can still be followed by a scan
+        // into the preceding GOP. Include both when checking the boundary.
+        let capacity = self.history.capacity().min(BORROW_WINDOW);
+        let horizon = (capacity + self.decoder.rewind_slots()).min(SCAN_HORIZON);
         let recent = self.keep_from(
             Stamp {
                 us: target,
                 repeat: 0,
             },
             None,
-            LOOKAHEAD,
+            capacity + horizon,
         );
-        self.prefix_exceeds(recent.us, Self::LONG_PREFIX)
+        self.prefix_exceeds(recent.us, threshold)
     }
 
     // A deep jump has already decoded the neighbours that would otherwise
@@ -697,7 +704,7 @@ impl Movie {
         {
             // For very deep jumps, prepare the full first window while
             // the decoder is already passing through its pictures.
-            let limit = if self.prefix_exceeds(target, 300) {
+            let limit = if self.near_prefix_above(target, 300) {
                 self.decoder.rewind_slots()
             } else {
                 slots
