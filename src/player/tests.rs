@@ -444,6 +444,41 @@ fn measure_rewind_hold() {
         );
     }
     let mut count = baseline.count;
+    if let Ok(ms) = env::var("VCAT_REVERSE_RELEASE_MS") {
+        // Release while the worker may still be decoding the previous GOP.
+        // A fixed number of flips would miss this case entirely.
+        let hold = Duration::from_millis(ms.parse().unwrap());
+        while key.elapsed() < hold {
+            p.pump();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let release = Instant::now();
+        p.handle.rewind(false);
+        assert_eq!(p.run("get rewinding"), "false");
+        let stopped = release.elapsed();
+        let mut n = start;
+        for sample in rx.try_iter() {
+            n -= 1;
+            assert_eq!(sample.count.wrapping_sub(count), 1);
+            count = sample.count;
+            assert_eq!(sample.position, expected(n));
+            assert!(sample.history <= limit);
+        }
+        assert!(n < start);
+        assert_eq!(p.handle.snapshot().position, pts(n));
+        let resume = Instant::now();
+        p.run("frame-step 1");
+        p.until(|s| s.position == pts(n + 1));
+        assert!(rx.try_recv().is_err(), "continued after release");
+        eprintln!(
+            "held=release start={start} count={} down={:.3} stop={:.3} forward={:.3}",
+            start - n,
+            (release - key).as_secs_f64() * 1000.,
+            stopped.as_secs_f64() * 1000.,
+            resume.elapsed().as_secs_f64() * 1000.
+        );
+        return;
+    }
     let mut points = Vec::new();
     for n in (start - steps..start).rev() {
         let deadline = Instant::now() + LIMIT;

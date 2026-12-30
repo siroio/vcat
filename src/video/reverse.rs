@@ -515,6 +515,10 @@ impl Scan {
 }
 
 impl Movie {
+    // Beyond this many dependencies, a short playback history can be
+    // consumed before even the first reverse window finishes decoding.
+    pub(crate) const LONG_PREFIX: u32 = 240;
+
     // A near-keyframe scan fits in the initial repeat delay. Farther in
     // the GOP, keep recent outputs in their original decoder array and
     // reduce the number of separate textures used for display.
@@ -544,7 +548,7 @@ impl Movie {
         // Probe one window behind the playhead so the expensive tail
         // survives until the next GOP has enough pictures of its own.
         let prior = self.keep_from(stamp, current.number, LOOKAHEAD);
-        let deep = self.prefix_exceeds(prior.us, 300);
+        let deep = self.prefix_exceeds(prior.us, Self::LONG_PREFIX);
         let slots = played_limit(
             capacity,
             current.image.bytes(),
@@ -613,7 +617,7 @@ impl Movie {
         if self.decoder.rewind_slots() >= 4
             && (5..=BORROW_WINDOW).contains(&self.history.capacity())
             && self.companion.is_none()
-            && (self.prefix_exceeds(target, 240) || {
+            && (self.prefix_exceeds(target, Self::LONG_PREFIX) || {
                 // A jump can just cross the boundary of a long GOP.
                 let recent = self.keep_from(
                     Stamp {
@@ -623,7 +627,7 @@ impl Movie {
                     None,
                     LOOKAHEAD,
                 );
-                self.prefix_exceeds(recent.us, 240)
+                self.prefix_exceeds(recent.us, Self::LONG_PREFIX)
             })
         {
             self.limit_slots(display, slots, true)
@@ -649,7 +653,7 @@ impl Movie {
         }
         let slots = self.limit_slots(display, self.decoder.rewind_slots(), true);
         let from = self.keep_from(anchor, None, self.history.capacity() + slots);
-        if slots > 0 && self.prefix_exceeds(from.us, 240) {
+        if slots > 0 && self.prefix_exceeds(from.us, Self::LONG_PREFIX) {
             self.reverse.input = Input::Priming(Instant::now() + Duration::from_millis(110));
         }
     }

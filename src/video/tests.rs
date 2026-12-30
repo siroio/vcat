@@ -987,7 +987,14 @@ fn long_playback_hands_recent_frames_to_rewind_and_honors_budget_changes() -> Re
     }
     movie.pause();
     let recent = movie.reverse.retained();
-    assert!(recent >= 5 && recent <= movie.history.capacity() + 1);
+    let capacity = movie.history.capacity();
+    assert!((5..=2 * (capacity + 1)).contains(&recent));
+    if movie.decoder.playback_slots() > capacity + 1 {
+        assert!(
+            recent > capacity + 1,
+            "lost the tail across the GOP boundary"
+        );
+    }
     assert_eq!(movie.history.before(), 1);
     let hits = movie.cache_hits;
     movie.step(-1, display)?;
@@ -1162,8 +1169,13 @@ fn late_playback_keeps_the_previous_gop_across_the_keyframe() -> Result<(), Stri
             assert!(movie.history.extra_bytes() <= limit);
             assert!(movie.reverse.retained() <= movie.decoder.playback_slots());
             at(movie, n, pts(n), 0);
-            if n == 270 {
+            // Before a prefix of 24 + 240 frames we do not need
+            // an extended window. Check both sides of that threshold.
+            if n == 265 {
                 assert!(movie.reverse.retained() <= if review { 0 } else { capacity + 1 });
+            }
+            if n == 289 && movie.decoder.playback_slots() > capacity + 1 {
+                assert!(movie.reverse.retained() > capacity + 1);
             }
             if [465, 470, 474, 479, 480, 481].contains(&n) {
                 expected.push((n, readback(display)?));

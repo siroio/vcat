@@ -61,7 +61,7 @@ impl Rewind {
             let shallow = movie.history.before();
             let grace = if (1..=3).contains(&shallow)
                 && now >= self.next
-                && movie.rewind_depth() > 300
+                && movie.rewind_depth() > Movie::LONG_PREFIX
                 && self.scan_started.is_some_and(|at| {
                     // Cancel the 20% drawing reserve for this estimate.
                     movie.needs_rewind_headroom(now - at, (now - self.next) * 5 / 4)
