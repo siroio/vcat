@@ -179,10 +179,10 @@ impl Rewind {
                 Duration::from_millis(70),
             )
         };
-        // A very long GOP can outlast the remaining history. Share up
-        // to 900 ms among the cached pictures. With only one left, split
-        // the remaining work between that flip and the window change.
-        let extra = per_picture * depth.saturating_sub(300).min(180) / n;
+        // Share the work beyond the first 300 pictures over the whole
+        // window. A fixed total allowance leaves the final flip waiting
+        // for most of a very long GOP. Still bound each cached flip.
+        let extra = per_picture * depth.saturating_sub(300) / n;
         late < limit.max(extra.min(Duration::from_millis(650)))
     }
 
@@ -431,7 +431,10 @@ fn a_deep_prefix_gets_more_time_before_the_last_cached_flip() {
     assert!(!hold.wait_for_scan(late, 10, Some((24, 180))));
     assert!(hold.wait_for_scan(late, 10, Some((24, 480))));
     assert!(!hold.wait_for_scan(late, 10, None));
-    assert!(!hold.wait_for_scan(Duration::from_millis(70), 10, Some((24, u32::MAX))));
+    assert!(!hold.wait_for_scan(Duration::from_millis(70), 10, Some((24, 480))));
+    assert!(hold.wait_for_scan(Duration::from_millis(135), 10, Some((24, 960))));
+    assert!(!hold.wait_for_scan(Duration::from_millis(138), 10, Some((24, 960))));
+    assert!(!hold.wait_for_scan(Duration::from_millis(650), 10, Some((24, u32::MAX))));
     hold.switched = true;
     assert!(!hold.wait_for_scan(late, 10, Some((24, 480))));
 }
@@ -446,9 +449,13 @@ fn an_expensive_prefix_shares_time_even_with_a_short_playback_history() {
     assert!(hold.wait_for_scan(late, 2, Some((3, 470))));
     assert!(!hold.wait_for_scan(late, 5, Some((20, 470))));
     assert!(hold.wait_for_scan(Duration::from_millis(260), 1, Some((2, 480))));
-    assert!(!hold.wait_for_scan(Duration::from_millis(450), 1, Some((2, u32::MAX))));
+    assert!(!hold.wait_for_scan(Duration::from_millis(450), 1, Some((2, 480))));
+    assert!(hold.wait_for_scan(Duration::from_millis(600), 1, Some((2, 960))));
+    assert!(!hold.wait_for_scan(Duration::from_millis(650), 1, Some((2, u32::MAX))));
     assert!(hold.wait_for_scan(Duration::from_millis(275), 2, Some((3, 480))));
-    assert!(!hold.wait_for_scan(Duration::from_millis(300), 2, Some((3, u32::MAX))));
+    assert!(!hold.wait_for_scan(Duration::from_millis(300), 2, Some((3, 480))));
+    assert!(hold.wait_for_scan(Duration::from_millis(600), 2, Some((3, 960))));
+    assert!(!hold.wait_for_scan(Duration::from_millis(650), 2, Some((3, u32::MAX))));
     assert!(hold.wait_for_scan(Duration::from_millis(350), 1, Some((1, 480))));
     assert!(!hold.wait_for_scan(Duration::from_millis(650), 1, Some((1, 480))));
     assert!(!hold.wait_for_scan(late, 1, None));
