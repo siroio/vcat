@@ -492,7 +492,17 @@ impl Movie {
             let mut cutoff = 0;
             let mut duration = 0;
             self.pending = None;
-            self.decoder.seek(start)?;
+            let checked_key = if inspect
+                && self
+                    .decoder
+                    .keyframe_hint(start)
+                    .is_some_and(|key| key > 0 && key >= keep_from.us && key < target.us)
+            {
+                self.decoder.seek_boundary(start)?
+            } else {
+                self.decoder.seek(start)?;
+                None
+            };
             self.history.clear();
             let mut previous = None;
             let mut distant: Option<(Frame, Option<u64>, usize)> = None;
@@ -525,7 +535,9 @@ impl Movie {
                     // The first keyframe may start partway through a PTS
                     // group. Don't extend the prefix from a guessed ordinal.
                     self.next_number = None;
-                    partial = Some(stamp.us);
+                    if !checked_key.as_ref().is_some_and(|key| key.matches(&frame)) {
+                        partial = Some(stamp.us);
+                    }
                     if stamp.us < prune_before && self.prefix.last().is_none_or(|p| *p < stamp.us) {
                         cutoff = std::mem::take(&mut prune_before);
                     }

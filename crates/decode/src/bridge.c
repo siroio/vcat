@@ -445,6 +445,87 @@ int64_t vcat_keyframe_before(const Input *d, int64_t time_us) {
     return av_rescale_q(av_sat_sub64(key->timestamp, base), scale, AV_TIME_BASE_Q);
 }
 
+// The MP4 index is in decode order. It cannot rule out a picture sharing
+// the keyframe's PTS at the end of the preceding GOP. Check a bounded
+// run of samples including the whole reorder window, without decoding it.
+// The caller must seek again, including on failure.
+int64_t vcat_check_boundary(Input *d, int64_t time_us) {
+    enum { CHECK = 32, TAIL = 16, BYTES = 8 * 1024 * 1024 };
+    AVStream *s = d->stream;
+    AVRational tb = s->time_base;
+    if (!d->hardware || d->origin_us || s->start_time || !d->file->pb ||
+        !(d->file->pb->seekable & AVIO_SEEKABLE_NORMAL) ||
+        !av_match_name("mov", d->file->iformat->name) ||
+        avformat_index_get_entries_count(s) != s->nb_frames)
+        return -1;
+    int delay = FFMAX(d->codec->has_b_frames, s->codecpar->video_delay);
+    int64_t tick = av_rescale_q(1, d->frame_period, tb);
+    if (delay < 0 || delay > TAIL || tick <= 0 || tick > INT_MAX ||
+        av_compare_ts(tick, tb, 1, AV_TIME_BASE_Q) < 0 ||
+        av_compare_ts(tick, tb, 1, d->frame_period))
+        return -1;
+    int64_t target = av_rescale_q_rnd(time_us, AV_TIME_BASE_Q, tb, AV_ROUND_DOWN);
+    int k = av_index_search_timestamp(s, target, AVSEEK_FLAG_BACKWARD);
+    if (k < CHECK + delay)
+        return -1;
+    // The index position only gates this optimization. Never use it
+    // to assign frame numbers or timestamps to decoded pictures.
+    int64_t key = k * tick;
+    const AVIndexEntry *entry = avformat_index_get_entry(s, k);
+    if (!entry || entry->timestamp != key || entry->pos < 0 || !(entry->flags & AVINDEX_KEYFRAME))
+        return -1;
+    int64_t end = entry->pos;
+    const AVIndexEntry *start = avformat_index_get_entry(s, k - CHECK);
+    if (!start || start->pos < 0 || end <= start->pos || end - start->pos > BYTES)
+        return -1;
+    if (av_seek_frame(d->file, s->index, key - CHECK * tick,
+                      AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_ANY) < 0)
+        return -1;
+
+    // One bit per presentation interval before the key. Require a
+    // complete tail even if some earlier samples are in decode order.
+    const uint64_t tail = (UINT64_C(1) << TAIL) - 1;
+    uint64_t seen = 0;
+    int64_t result = -1;
+    int i = k - CHECK;
+    AVPacket *p = d->packet;
+    int64_t left = BYTES;
+    for (int n = 0; n < 128; ++n) {
+        av_packet_unref(p);
+        if (av_read_frame(d->file, p) < 0 || (left -= p->size) < 0)
+            break;
+        if (p->stream_index != s->index)
+            continue;
+        const AVIndexEntry *item = avformat_index_get_entry(s, i);
+        if (!item || p->pos < 0 || p->pos != item->pos || item->timestamp != i * tick ||
+            p->dts != (i - delay) * tick || p->duration != tick || p->pts < 0 || p->pts > key ||
+            (p->flags & (AV_PKT_FLAG_DISCARD | AV_PKT_FLAG_CORRUPT)))
+            break;
+        if (i == k) {
+            if ((p->flags & AV_PKT_FLAG_KEY) && p->pts == key && (seen & tail) == tail)
+                result = key;
+            break;
+        }
+        int64_t dist = key - p->pts;
+        if (!dist || dist % tick || dist / tick > CHECK + TAIL)
+            break;
+        uint64_t bit = UINT64_C(1) << (dist / tick - 1);
+        if (seen & bit)
+            break;
+        seen |= bit;
+        ++i;
+    }
+    av_packet_unref(p);
+    return result;
+}
+
+int vcat_matches_boundary(const VideoFrame *frame, int64_t key) {
+    const AVFrame *src = frame->owner;
+    return src && src->format == AV_PIX_FMT_D3D11 && src->pts == key &&
+        src->best_effort_timestamp == key && (src->flags & AV_FRAME_FLAG_KEY) &&
+        !(src->flags & (AV_FRAME_FLAG_CORRUPT | AV_FRAME_FLAG_INTERLACED));
+}
+
 int vcat_seek(Input *d, int64_t time_us) {
     int64_t target = av_rescale_q_rnd(av_sat_add64(time_us, d->origin_us),
                                       AV_TIME_BASE_Q, d->stream->time_base, AV_ROUND_DOWN);

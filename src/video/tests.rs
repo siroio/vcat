@@ -1243,6 +1243,55 @@ fn deep_time_seek_checks_the_unindexed_tail_before_using_it() -> Result<(), Stri
 }
 
 #[test]
+#[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA, 30 fps MP4, GOP 480"]
+fn paused_seek_checks_the_previous_samples_before_caching_a_keyframe() -> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let config = Config::default();
+    let mut movie = Movie::open(&path, &config, display)?;
+    let pts = |n: i64| ((n - 1) * 1_000_000 + 15) / 30;
+
+    // Reference from a forward decode including the last reordered packets.
+    // A second fixture puts picture 480 at the same PTS as the keyframe.
+    movie.restore_position(pts(449), display)?;
+    let mut regular = true;
+    let mut reference = Vec::new();
+    for n in 449..=482 {
+        if n > 449 {
+            movie.step(1, display)?;
+        }
+        let stamp = movie.current().unwrap().stamp();
+        regular &= stamp.us == pts(n) && stamp.repeat == 0;
+        if n >= 478 {
+            reference.push((stamp, readback(display)?));
+        }
+    }
+    // A new decoder has no prefix index from the reference pass.
+    drop(movie);
+    let mut movie = Movie::open(&path, &config, display)?;
+    movie.seek(pts(482), display)?;
+    assert_eq!(movie.history.before(), usize::from(regular));
+    assert!(movie.current().unwrap().number.is_none());
+    let hits = movie.cache_hits;
+    for (n, step) in (478..482)
+        .rev()
+        .map(|n| (n, -1))
+        .chain((479..=482).map(|n| (n, 1)))
+    {
+        movie.step(step, display)?;
+        let (stamp, pixels) = &reference[n - 478];
+        assert_eq!(movie.current().unwrap().stamp(), *stamp, "frame {n}");
+        assert!(readback(display)? == *pixels, "frame {n}");
+        if n == 481 && regular {
+            assert!(movie.cache_hits > hits);
+        }
+        assert!(movie.history.extra_bytes() <= config.frame_limit_mib * 1024 * 1024);
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA, 30 fps, GOP 480"]
 fn paused_seek_can_prepare_the_previous_gop_and_cancel_on_forward_input() -> Result<(), String> {
     let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());

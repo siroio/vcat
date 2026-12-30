@@ -36,6 +36,8 @@ unsafe extern "C" {
     fn vcat_close(decoder: *mut c_void);
     fn vcat_keyframe_before(decoder: *mut c_void, time_us: i64) -> i64;
     fn vcat_seek(decoder: *mut c_void, time_us: i64) -> c_int;
+    fn vcat_check_boundary(decoder: *mut c_void, time_us: i64) -> i64;
+    fn vcat_matches_boundary(frame: *const Frame, key: i64) -> c_int;
     fn vcat_has_audio(decoder: *mut c_void) -> c_int;
     fn vcat_chapter(
         decoder: *mut c_void,
@@ -365,6 +367,16 @@ impl Decoder {
         }
     }
 
+    /// For a paused jump immediately after an indexed keyframe. The
+    /// packet check can move the demuxer. Restore the requested seek on
+    /// both success and failure, before handing control to the caller.
+    pub fn seek_boundary(&mut self, time_us: i64) -> Result<Option<SeekBoundary>, String> {
+        // SAFETY: this video decoder exclusively owns the open demuxer.
+        let key = unsafe { vcat_check_boundary(self.input.raw, time_us) };
+        self.seek(time_us)?;
+        Ok((key >= 0).then_some(SeekBoundary(key)))
+    }
+
     /// Seek to a keyframe at or before the target. Decode forward for an exact position.
     pub fn seek(&mut self, time_us: i64) -> Result<(), String> {
         self.input.seek(time_us)?;
@@ -460,6 +472,17 @@ impl Decoder {
     /// Conservative limit outside a restartable dependency scan.
     pub fn step_slots(&self) -> usize {
         unsafe { vcat_rewind_slots(self.input.raw, 0) as usize }
+    }
+}
+
+/// Candidate from the demuxer, in the stream's own time base.
+pub struct SeekBoundary(i64);
+
+impl SeekBoundary {
+    /// Confirm the first decoded picture has exactly the checked PTS.
+    pub fn matches(&self, frame: &Frame) -> bool {
+        // SAFETY: the frame keeps its FFmpeg owner alive for this call.
+        unsafe { vcat_matches_boundary(frame, self.0) != 0 }
     }
 }
 

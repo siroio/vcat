@@ -641,7 +641,8 @@ impl Movie {
             return;
         };
         if anchor.us <= 0
-            || self.prefix_exceeds(anchor.us, 120)
+            // Include a verified keyframe at the very start of history.
+            || self.prefix_exceeds(anchor.us.saturating_add(1), 120)
             || (!self.reverse.lead.is_empty() && self.history.can_stage())
         {
             return;
