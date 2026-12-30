@@ -519,11 +519,15 @@ int64_t vcat_check_boundary(Input *d, int64_t time_us) {
     return result;
 }
 
-int vcat_matches_boundary(const VideoFrame *frame, int64_t key) {
+int vcat_clean_keyframe(const VideoFrame *frame) {
     const AVFrame *src = frame->owner;
-    return src && src->format == AV_PIX_FMT_D3D11 && src->pts == key &&
-        src->best_effort_timestamp == key && (src->flags & AV_FRAME_FLAG_KEY) &&
+    return src && src->format == AV_PIX_FMT_D3D11 && src->pts != AV_NOPTS_VALUE &&
+        src->best_effort_timestamp == src->pts && (src->flags & AV_FRAME_FLAG_KEY) &&
         !(src->flags & (AV_FRAME_FLAG_CORRUPT | AV_FRAME_FLAG_INTERLACED));
+}
+
+int vcat_matches_boundary(const VideoFrame *frame, int64_t key) {
+    return vcat_clean_keyframe(frame) && frame->owner->pts == key;
 }
 
 int vcat_seek(Input *d, int64_t time_us) {

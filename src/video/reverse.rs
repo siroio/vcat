@@ -610,7 +610,14 @@ impl Movie {
     // A deep jump has already decoded the neighbours that would otherwise
     // require another full prefix scan after just a few reverse steps.
     // Never borrow more than the single-step limit outside a checked scan.
-    pub(super) fn jump_slots(&self, display: &Presenter, target: i64, numbered: bool) -> usize {
+    // Report eligibility separately: a short numbered seek can borrow
+    // a few outputs without starting any work on the previous GOP.
+    pub(super) fn jump_window(
+        &self,
+        display: &Presenter,
+        target: i64,
+        numbered: bool,
+    ) -> (usize, bool) {
         let slots = self.decoder.step_slots();
         // Reordering limits this jump to one or two slices on some
         // codecs. Eligibility depends on the pool, retention on step_slots.
@@ -630,18 +637,18 @@ impl Movie {
                 self.prefix_exceeds(recent.us, Self::LONG_PREFIX)
             })
         {
-            self.limit_slots(display, slots, true)
+            (self.limit_slots(display, slots, true), true)
         } else if numbered {
-            self.limit_slots(display, slots, false)
+            (self.limit_slots(display, slots, false), false)
         } else {
-            0
+            (0, false)
         }
     }
 
     // The previous GOP may still dominate the first rewind after
     // landing a few pictures past a new keyframe.
     pub(super) fn prime_boundary(&mut self, display: &Presenter) {
-        let Some((anchor, None)) = self.rewind_anchor() else {
+        let Some((anchor, number)) = self.rewind_anchor() else {
             return;
         };
         if anchor.us <= 0
@@ -652,7 +659,7 @@ impl Movie {
             return;
         }
         let slots = self.limit_slots(display, self.decoder.rewind_slots(), true);
-        let from = self.keep_from(anchor, None, self.history.capacity() + slots);
+        let from = self.keep_from(anchor, number, self.history.capacity() + slots);
         if slots > 0 && self.prefix_exceeds(from.us, Self::LONG_PREFIX) {
             self.reverse.input = Input::Priming(Instant::now() + Duration::from_millis(110));
         }
@@ -1083,7 +1090,7 @@ impl Movie {
         {
             let dest = n.saturating_sub(count as u64).max(1);
             if let Some(stamp) = self.known_stamp(dest) {
-                return self.refill(stamp, Refill::Inspect, Some(dest), display);
+                return self.refill(stamp, Refill::Inspect(None), Some(dest), display);
             }
         }
         self.reverse.input = match self.reverse.input {

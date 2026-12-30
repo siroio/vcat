@@ -10,6 +10,7 @@ use windows::{Win32::Graphics::Direct3D11::ID3D11Device, core::Interface};
 
 use crate::{
     audio::{Audio, AudioError},
+    frame_index::FrameIndex,
     history::History,
 };
 
@@ -34,10 +35,10 @@ impl Stamp {
 
 // A paused jump can use some of the pictures it skips. Restoring a
 // bookmark or seeking during playback must keep the normal startup cost.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Refill {
+#[derive(Clone, Copy)]
+enum Refill<'a> {
     Playback,
-    Inspect,
+    Inspect(Option<&'a FrameIndex>),
     Before,
 }
 
@@ -450,18 +451,28 @@ impl Movie {
     fn refill(
         &mut self,
         target: Stamp,
-        kind: Refill,
+        kind: Refill<'_>,
         number: Option<u64>,
         display: &mut Presenter,
     ) -> Result<(), String> {
         self.refills += 1;
         self.reverse = Reverse::default();
         let capacity = self.history.capacity();
-        let before = kind == Refill::Before;
-        let slots = match kind {
-            Refill::Playback => 0,
-            Refill::Before => self.rewind_slots(display),
-            Refill::Inspect => self.jump_slots(display, target.us, number.is_some()),
+        let before = matches!(kind, Refill::Before);
+        let (slots, long_jump) = match kind {
+            Refill::Playback => (0, false),
+            Refill::Before => (self.rewind_slots(display), false),
+            Refill::Inspect(_) => self.jump_window(display, target.us, number.is_some()),
+        };
+        // A frame-number jump already paid for a presentation index. Use it
+        // only when it covers this exact request, including the occurrence.
+        let index = match (kind, number) {
+            (Refill::Inspect(Some(map)), Some(n))
+                if map.time(n) == Some((target.us, target.repeat)) =>
+            {
+                Some(map)
+            }
+            _ => None,
         };
         let keep_from = self.keep_from(target, number, capacity + usize::from(before));
         // An index can point to a later keyframe with the same PTS. Start
@@ -481,9 +492,8 @@ impl Movie {
         // A paused time jump deep into a long GOP can skip non-reference
         // pictures before the history window. Leave a further guard beyond
         // the borrowed outputs. Never skip while building the frame index.
-        let inspect =
-            kind == Refill::Inspect && slots > 0 && number.is_none() && target.repeat == 0;
-        let mut prune_before = if inspect {
+        let inspect = long_jump && slots > 0 && target.repeat == 0;
+        let mut prune_before = if inspect && number.is_none() {
             self.keep_from(target, None, capacity + slots + 7).us
         } else {
             0
@@ -493,6 +503,7 @@ impl Movie {
             let mut duration = 0;
             self.pending = None;
             let checked_key = if inspect
+                && index.is_none()
                 && self
                     .decoder
                     .keyframe_hint(start)
@@ -535,7 +546,12 @@ impl Movie {
                     // The first keyframe may start partway through a PTS
                     // group. Don't extend the prefix from a guessed ordinal.
                     self.next_number = None;
-                    if !checked_key.as_ref().is_some_and(|key| key.matches(&frame)) {
+                    let verified = if let Some(map) = index {
+                        map.unique(stamp.us) && frame.is_clean_keyframe()
+                    } else {
+                        checked_key.as_ref().is_some_and(|key| key.matches(&frame))
+                    };
+                    if !verified {
                         partial = Some(stamp.us);
                     }
                     if stamp.us < prune_before && self.prefix.last().is_none_or(|p| *p < stamp.us) {
@@ -606,7 +622,8 @@ impl Movie {
             if let Some(n) = number {
                 self.seed_tail(n);
             }
-        } else if inspect {
+        }
+        if inspect {
             self.prime_boundary(display);
         }
         Ok(())
@@ -627,10 +644,21 @@ impl Movie {
         number: Option<u64>,
         display: &mut Presenter,
     ) -> Result<(), String> {
+        self.seek_with_index(us, repeat, number, None, display)
+    }
+
+    pub fn seek_with_index(
+        &mut self,
+        us: i64,
+        repeat: usize,
+        number: Option<u64>,
+        index: Option<&FrameIndex>,
+        display: &mut Presenter,
+    ) -> Result<(), String> {
         let kind = if self.playing() {
             Refill::Playback
         } else {
-            Refill::Inspect
+            Refill::Inspect(index)
         };
         self.seek_to(us, repeat, number, kind, display)
     }
@@ -640,7 +668,7 @@ impl Movie {
         us: i64,
         repeat: usize,
         number: Option<u64>,
-        kind: Refill,
+        kind: Refill<'_>,
         display: &mut Presenter,
     ) -> Result<(), String> {
         if number.is_some_and(|n| n == 0 || n <= repeat as u64) {
@@ -719,7 +747,7 @@ impl Movie {
             // below still advances one decoded picture at a time.
             let from = self.current().map_or(0, |s| s.us);
             let span = (count as f64 * 1e6 / self.decoder.fps()).round() as i64;
-            self.jump_slots(display, from.saturating_add(span), true)
+            self.jump_window(display, from.saturating_add(span), true).0
         } else {
             0
         };

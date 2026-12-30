@@ -1255,6 +1255,56 @@ fn deep_time_seek_checks_the_unindexed_tail_before_using_it() -> Result<(), Stri
 }
 
 #[test]
+#[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA and a keyframe at frame 481"]
+fn numbered_seek_uses_the_index_at_a_keyframe() -> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let config = Config::default();
+    let mut index = FrameIndex::default();
+    index.request(&path, Target::Number(482), false)?;
+    wait_index(&mut index)?;
+    let (us, repeat) = index.time(482).unwrap();
+    let key = index.time(481).unwrap();
+    let distinct = key.1 == 0 && key.0 < us;
+
+    // Read through the boundary once without using the index to seek to it.
+    let mut movie = Movie::open(&path, &config, display)?;
+    movie.restore_position(index.time(478).unwrap().0, display)?;
+    let mut pictures = Vec::new();
+    for n in 478..=482 {
+        if n != 478 {
+            movie.step(1, display)?;
+        }
+        let sample = movie.current().unwrap();
+        assert_eq!(index.time(n), Some((sample.us, sample.occurrence())));
+        pictures.push(readback(display)?);
+    }
+    drop(movie);
+
+    let mut movie = Movie::open(&path, &config, display)?;
+    movie.seek_with_index(us, repeat, Some(482), Some(&index), display)?;
+    assert_eq!(movie.history.before(), usize::from(distinct));
+    at(&movie, 482, us, repeat);
+    assert!(readback(display)? == pictures[4]);
+    for (n, step) in (478..482)
+        .rev()
+        .map(|n| (n, -1))
+        .chain((479..=482).map(|n| (n, 1)))
+    {
+        movie.step(step, display)?;
+        let (pts, k) = index.time(n).unwrap();
+        at(&movie, n, pts, k);
+        assert!(
+            readback(display)? == pictures[n as usize - 478],
+            "frame {n}"
+        );
+        assert!(movie.history.extra_bytes() <= config.frame_limit_mib * 1024 * 1024);
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA, 30 fps MP4, GOP 480"]
 fn paused_seek_checks_the_previous_samples_before_caching_a_keyframe() -> Result<(), String> {
     let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
@@ -1281,24 +1331,29 @@ fn paused_seek_checks_the_previous_samples_before_caching_a_keyframe() -> Result
     }
     // A new decoder has no prefix index from the reference pass.
     drop(movie);
-    let mut movie = Movie::open(&path, &config, display)?;
-    movie.seek(pts(482), display)?;
-    assert_eq!(movie.history.before(), usize::from(regular));
-    assert!(movie.current().unwrap().number.is_none());
-    let hits = movie.cache_hits;
-    for (n, step) in (478..482)
-        .rev()
-        .map(|n| (n, -1))
-        .chain((479..=482).map(|n| (n, 1)))
-    {
-        movie.step(step, display)?;
-        let (stamp, pixels) = &reference[n - 478];
-        assert_eq!(movie.current().unwrap().stamp(), *stamp, "frame {n}");
-        assert!(readback(display)? == *pixels, "frame {n}");
-        if n == 481 && regular {
-            assert!(movie.cache_hits > hits);
+    for number in [None, Some(482)] {
+        let mut movie = Movie::open(&path, &config, display)?;
+        movie.seek_occurrence(pts(482), 0, number, display)?;
+        assert_eq!(movie.history.before(), usize::from(regular));
+        assert_eq!(movie.current().unwrap().number, number);
+        let hits = movie.cache_hits;
+        for (n, step) in (478..482)
+            .rev()
+            .map(|n| (n, -1))
+            .chain((479..=482).map(|n| (n, 1)))
+        {
+            movie.step(step, display)?;
+            let (stamp, pixels) = &reference[n - 478];
+            assert_eq!(movie.current().unwrap().stamp(), *stamp, "frame {n}");
+            if number.is_some() {
+                assert_eq!(movie.current().unwrap().number, Some(n as u64));
+            }
+            assert!(readback(display)? == *pixels, "frame {n}");
+            if n == 481 && regular {
+                assert!(movie.cache_hits > hits);
+            }
+            assert!(movie.history.extra_bytes() <= config.frame_limit_mib * 1024 * 1024);
         }
-        assert!(movie.history.extra_bytes() <= config.frame_limit_mib * 1024 * 1024);
     }
     Ok(())
 }
@@ -1311,34 +1366,44 @@ fn paused_seek_can_prepare_the_previous_gop_and_cancel_on_forward_input() -> Res
     let display = &mut parent.presenter()?;
     let config = Config::default();
     let limit = config.frame_limit_mib * 1024 * 1024;
-    let movie = &mut Movie::open(&path, &config, display)?;
     let pts = |n: i64| ((n - 1) * 1_000_000 + 15) / 30;
     let settle = || std::thread::sleep(Duration::from_millis(175));
 
-    movie.restore_position(pts(485), display)?;
+    // Compare against the actual timestamps and pictures on both sides.
+    // Some inputs put frame 480 at the same PTS as the following key.
+    let mut forward = Movie::open(&path, &config, display)?;
+    forward.restore_position(pts(472), display)?;
     settle();
-    assert!(!movie.preroll_pending());
+    assert!(!forward.preroll_pending());
     let mut expected = Vec::new();
-    for n in 485..=496 {
-        if n != 485 {
-            movie.step(1, display)?;
+    for n in 472..=496 {
+        if n != 472 {
+            forward.step(1, display)?;
         }
-        expected.push((n, readback(display)?));
+        expected.push((forward.current().unwrap().stamp(), readback(display)?));
     }
-    movie.seek(0, display)?;
-    movie.seek(pts(485), display)?;
-    settle();
-    for _ in 0..8 {
-        assert!(movie.preroll_pending());
-        assert!(!movie.preroll(display));
+    drop(forward);
+
+    let movie = &mut Movie::open(&path, &config, display)?;
+    for number in [None, Some(485)] {
+        movie.seek(0, display)?;
+        movie.seek_occurrence(pts(485), 0, number, display)?;
+        settle();
+        for _ in 0..8 {
+            assert!(movie.preroll_pending());
+            assert!(!movie.preroll(display));
+        }
+        // A new keyframe separates the forward tail from the unfinished
+        // scan. Do not decode the preceding GOP just to resume playback.
+        movie.stop_reversing();
+        assert!(!movie.preroll_pending());
+        movie.step(1, display)?;
+        assert_eq!(movie.current().unwrap().us, pts(486));
+        if number.is_some() {
+            assert_eq!(movie.current().unwrap().number, Some(486));
+        }
+        assert!(readback(display)? == expected[486 - 472].1);
     }
-    // A new keyframe separates the forward tail from the unfinished
-    // scan. Do not decode the preceding GOP just to resume playback.
-    movie.stop_reversing();
-    assert!(!movie.preroll_pending());
-    movie.step(1, display)?;
-    assert_eq!(movie.current().unwrap().us, pts(486));
-    assert!(readback(display)? == expected[1].1);
 
     // Also prefer the new keyframe when the idle work is complete.
     movie.seek(0, display)?;
@@ -1350,7 +1415,7 @@ fn paused_seek_can_prepare_the_previous_gop_and_cancel_on_forward_input() -> Res
     movie.stop_reversing();
     assert!(!movie.preroll_pending());
     movie.step(1, display)?;
-    assert!(readback(display)? == expected[1].1);
+    assert!(readback(display)? == expected[486 - 472].1);
 
     movie.seek(0, display)?;
     movie.seek(pts(496), display)?;
@@ -1366,11 +1431,10 @@ fn paused_seek_can_prepare_the_previous_gop_and_cancel_on_forward_input() -> Res
             idle(movie, display);
             movie.step(-1, display)?;
         }
-        assert_eq!(movie.current().unwrap().us, pts(n));
+        let (stamp, pixels) = expected.pop().unwrap();
+        assert_eq!(movie.current().unwrap().stamp(), stamp, "frame {n}");
         assert!(movie.history.extra_bytes() <= limit);
-        if let Some((_, pixels)) = expected.pop() {
-            assert!(readback(display)? == pixels, "different image at {n}");
-        }
+        assert!(readback(display)? == pixels, "different image at {n}");
     }
     movie.seek(0, display)?;
     movie.seek(pts(485), display)?;

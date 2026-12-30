@@ -37,6 +37,7 @@ unsafe extern "C" {
     fn vcat_keyframe_before(decoder: *mut c_void, time_us: i64) -> i64;
     fn vcat_seek(decoder: *mut c_void, time_us: i64) -> c_int;
     fn vcat_check_boundary(decoder: *mut c_void, time_us: i64) -> i64;
+    fn vcat_clean_keyframe(frame: *const Frame) -> c_int;
     fn vcat_matches_boundary(frame: *const Frame, key: i64) -> c_int;
     fn vcat_has_audio(decoder: *mut c_void) -> c_int;
     fn vcat_chapter(
@@ -516,6 +517,12 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// An intact progressive D3D11 keyframe with an original presentation time.
+    pub fn is_clean_keyframe(&self) -> bool {
+        // SAFETY: self keeps the FFmpeg owner alive for this call.
+        unsafe { vcat_clean_keyframe(self) != 0 }
+    }
+
     /// Non-reference pictures were eligible for discard before the guard.
     pub fn pruned_prefix(&self) -> bool {
         self.pruned != 0

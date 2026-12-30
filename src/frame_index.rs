@@ -73,6 +73,11 @@ impl FrameIndex {
     pub fn time(&self, n: u64) -> Option<(i64, usize)> {
         stamp(&self.times, n)
     }
+    /// A partial index must include the successor to rule out a repeated PTS.
+    pub fn unique(&self, us: i64) -> bool {
+        let i = self.times.partition_point(|&t| t < us);
+        self.times.get(i) == Some(&us) && self.times.get(i + 1).is_some_and(|&next| next > us)
+    }
     pub fn cancel(&mut self) {
         // Already indexed timestamps remain valid for this movie.
         self.set_persistent(false);
@@ -315,6 +320,20 @@ mod tests {
             assert!(index.worker.is_none());
             assert!(index.target.is_none());
         }
+    }
+
+    #[test]
+    fn unique_time_requires_a_strictly_later_successor() {
+        let index = FrameIndex {
+            times: vec![0, 33_333, 33_333, 70_000, 100_000],
+            ..Default::default()
+        };
+        assert!(index.unique(0));
+        assert!(!index.unique(33_333));
+        assert!(!index.unique(60_000));
+        assert!(index.unique(70_000));
+        assert!(!index.unique(100_000));
+        assert!(!index.unique(100_001));
     }
 
     #[test]

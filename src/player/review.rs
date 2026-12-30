@@ -235,7 +235,7 @@ impl Player {
     fn jump_to(&mut self, us: i64, occurrence: usize, number: Option<u64>) -> Result<(), String> {
         let movie = self.movie.as_mut().ok_or("open a video first")?;
         let display = self.display.as_mut().ok_or("no display")?;
-        movie.seek_occurrence(us, occurrence, number, display)?;
+        movie.seek_with_index(us, occurrence, number, Some(&self.review.map), display)?;
         self.resolve_visible_frame()?;
         self.notify("seek");
         Ok(())

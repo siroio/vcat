@@ -1192,7 +1192,13 @@ impl Player {
                             && let Some((us, repeat)) = self.review.map.time(dest)
                         {
                             movie.pause();
-                            movie.seek_occurrence(us, repeat, Some(dest), display)?;
+                            movie.seek_with_index(
+                                us,
+                                repeat,
+                                Some(dest),
+                                Some(&self.review.map),
+                                display,
+                            )?;
                         } else {
                             let not_before = self.rewind.as_ref().and_then(|hold| hold.not_before);
                             movie.step_at(n, display, not_before)?;
