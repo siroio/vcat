@@ -257,7 +257,7 @@ fn aligned_window(depth: usize, capacity: usize, slots: usize) -> usize {
     if slots < 8 {
         return width;
     }
-    let minimum = capacity.max(width.div_ceil(2));
+    let minimum = capacity.max(width / 2);
     let left = depth.saturating_sub(width + 1);
     let take = if left > width { left - minimum } else { left };
     if take < minimum {
@@ -380,12 +380,11 @@ impl Scan {
             {
                 self.lead.pop_front();
             }
-            while !self.lead.is_empty() && movie.decoder.dependency_pool_full() {
-                self.lead.pop_front();
-            }
             let frame = movie
                 .decoder
-                .next_dependency(self.discard_before)?
+                .next_dependency_recycling(self.discard_before, &mut self.lead, |item| {
+                    &mut item.frame
+                })?
                 .ok_or("End of video before rewind anchor")?;
             let slots = self.slots.min(movie.decoder.rewind_slots());
             if movie.reverse.lead.len() + self.lead.len() > slots {
@@ -481,17 +480,19 @@ impl Scan {
         if !movie.history.finish_stage() {
             return Err("No frame before rewind anchor".into());
         }
-        // Only shorten a full contiguous window. Drop from the far end,
-        // so the stamp checked at the handoff is unchanged.
+        // Aim for a full final scan even if some earlier slices were
+        // reclaimed. Only drop pictures at the far end so the stamp
+        // checked at the handoff is unchanged.
         let capacity = movie.history.capacity();
         if self.slots > 0
             && self.first.is_some_and(|us| us > 0)
             && movie.history.before() == capacity
-            && self.lead.len() == self.slots
+            && !self.lead.is_empty()
         {
             let depth = self.depth(movie.decoder.fps()) as usize;
             let keep = aligned_window(depth, capacity, self.slots);
-            self.lead.drain(..capacity + self.slots - keep);
+            let retained = capacity + self.lead.len();
+            self.lead.drain(..retained.saturating_sub(keep));
         }
         movie.reverse.lead = std::mem::take(&mut self.lead);
         movie.reverse.validate_lead(
@@ -1203,6 +1204,15 @@ fn playback_can_see_a_long_gop_before_reaching_its_tail() {
 }
 
 #[test]
+fn a_tight_pool_can_leave_one_full_window_before_the_previous_gop() {
+    // The decoder retained only ten out of eleven possible slices.
+    // Keep ten history pictures here so that the next 21-picture scan
+    // still starts within this GOP, just after its keyframe.
+    assert_eq!(aligned_window(32, 10, 11), 10);
+    assert_eq!(aligned_window(22, 10, 11), 21);
+}
+
+#[test]
 fn the_last_window_stays_full_when_the_prefix_is_shortened() {
     // 5 copies + 13 borrowed surfaces. A 44-picture prefix used to leave
     // 8 pictures in the next GOP on every repeat of its expensive scan.
@@ -1216,7 +1226,7 @@ fn the_last_window_stays_full_when_the_prefix_is_shortened() {
         let mut left = depth;
         while left > width + 1 {
             let count = aligned_window(left, capacity, slots);
-            assert!((capacity.max(width.div_ceil(2))..=width).contains(&count));
+            assert!((capacity.max(width / 2)..=width).contains(&count));
             left -= count;
         }
         assert_eq!(left, width + 1);

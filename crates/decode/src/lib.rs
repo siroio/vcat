@@ -59,6 +59,8 @@ unsafe extern "C" {
         frame: *mut Frame,
         recent: *mut *mut Frame,
         count: usize,
+        output: VideoOutput,
+        before_us: i64,
     ) -> c_int;
     fn vcat_video(
         decoder: *mut c_void,
@@ -254,16 +256,36 @@ impl Decoder {
         &mut self,
         recent: &mut VecDeque<(T, Frame)>,
     ) -> Result<Option<Frame>, String> {
+        self.next_recycling(recent, |(_, f)| f, VideoOutput::DisplayFrame, 0)
+    }
+
+    /// Only lend speculative pictures from the new window. The decoder
+    /// may retire a prefix, even if a packet contains hidden references.
+    pub fn next_dependency_recycling<T>(
+        &mut self,
+        before_us: i64,
+        recent: &mut VecDeque<T>,
+        frame: impl Fn(&mut T) -> &mut Frame,
+    ) -> Result<Option<Frame>, String> {
+        self.next_recycling(recent, frame, VideoOutput::DependencyFrame, before_us)
+    }
+
+    fn next_recycling<T>(
+        &mut self,
+        recent: &mut VecDeque<T>,
+        frame: impl Fn(&mut T) -> &mut Frame,
+        kind: VideoOutput,
+        before_us: i64,
+    ) -> Result<Option<Frame>, String> {
+        if self.seek_target.is_some() || recent.len() > MAX_RECENT {
+            recent.clear();
+        }
         if recent.is_empty() {
-            return self.next_frame();
+            return self.next_video(kind, before_us);
         }
         let count = recent.len();
-        if self.seek_target.is_some() || count > MAX_RECENT {
-            recent.clear();
-            return self.next_frame();
-        }
         let mut frames = [ptr::null_mut(); MAX_RECENT];
-        for (slot, (_, frame)) in frames.iter_mut().zip(recent.iter_mut()) {
+        for (slot, frame) in frames.iter_mut().zip(recent.iter_mut().map(&frame)) {
             *slot = frame;
         }
         let mut output = Frame::default();
@@ -271,9 +293,19 @@ impl Decoder {
         // valid throughout this synchronous call. C releases and clears only
         // a contiguous prefix, including when decoding fails.
         let status = unsafe {
-            vcat_recycling_video(self.input.raw, &mut output, frames.as_mut_ptr(), count)
+            vcat_recycling_video(
+                self.input.raw,
+                &mut output,
+                frames.as_mut_ptr(),
+                count,
+                kind,
+                before_us,
+            )
         };
-        while recent.front().is_some_and(|(_, f)| f.owner.is_null()) {
+        while recent
+            .front_mut()
+            .is_some_and(|item| frame(item).owner.is_null())
+        {
             recent.pop_front();
         }
         Ok((check(status, "Decode video")? > 0).then_some(output))

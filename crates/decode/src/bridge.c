@@ -170,6 +170,11 @@ static int pool_full(const AVCodecContext *ctx) {
     return av_buffer_get_ref_count(ref) > pool->initial_pool_size;
 }
 
+static void recycle_output(VideoFrame *old) {
+    av_frame_free(&old->owner);
+    *old = (VideoFrame){0};
+}
+
 // A packet can contain several hidden pictures. Check the pool at actual
 // allocation time, while the single-threaded decoder has exclusive access
 // to the caller's disposable outputs. Leave allocation itself to FFmpeg.
@@ -178,10 +183,8 @@ static int playback_buffer(AVCodecContext *ctx, AVFrame *out, int flags) {
     if (ctx->hw_frames_ctx && ctx->thread_count == 1) {
         d->pool_hook = 1;
         while (d->recycle_count && pool_full(ctx)) {
-            VideoFrame *old = *d->recyclable++;
+            recycle_output(*d->recyclable++);
             d->recycle_count--;
-            av_frame_free(&old->owner);
-            *old = (VideoFrame){0};
         }
     }
     if (ctx->codec_id != AV_CODEC_ID_VP9 || ctx->thread_count != 1)
@@ -719,7 +722,7 @@ int vcat_dependency_pool_full(const Input *d) {
 
 int vcat_video(Input *d, VideoFrame *out, enum VideoOutput output, int64_t before_us) {
     int expanded = output == DEPENDENCY_FRAME && flexible_pool(d);
-    if (expanded && vcat_dependency_pool_full(d)) {
+    if (expanded && !d->recycle_count && vcat_dependency_pool_full(d)) {
         d->pool_limited = 1;
         d->rewind_slots = 0;
         return AVERROR(ENOMEM);
@@ -776,10 +779,21 @@ int vcat_video(Input *d, VideoFrame *out, enum VideoOutput output, int64_t befor
     return 1;
 }
 
-int vcat_recycling_video(Input *d, VideoFrame *out, VideoFrame **frames, size_t count) {
+int vcat_recycling_video(Input *d, VideoFrame *out, VideoFrame **frames, size_t count,
+                         enum VideoOutput output, int64_t before_us) {
+    // A VP9 packet can release an internal reference before it asks for
+    // a surface. Let get_buffer2 check again then, just as in playback.
+    // Other dependency scans keep the conservative pre-submit check.
+    if (output == DEPENDENCY_FRAME && (!d->vp9_count || d->pool_limited)) {
+        while (count && vcat_dependency_pool_full(d)) {
+            recycle_output(*frames++);
+            count--;
+        }
+        return vcat_video(d, out, output, before_us);
+    }
     d->recyclable = frames;
     d->recycle_count = count;
-    int ret = vcat_video(d, out, DISPLAY_FRAME, 0);
+    int ret = vcat_video(d, out, output, before_us);
     d->recycle_count = 0;
     d->recyclable = NULL;
     return ret;

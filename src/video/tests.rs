@@ -1072,6 +1072,48 @@ fn deep_time_seek_keeps_adjacent_outputs_only_while_inspecting() -> Result<(), S
 }
 
 #[test]
+#[ignore = "set VCAT_REVERSE_PROBE to a 4K 30 fps VP9 GOP 300 IP stream with D3D11VA support"]
+fn vp9_scans_use_the_surface_released_during_decode() -> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let movie = &mut Movie::open(&path, &Config::default(), display)?;
+    let pts = |n: i64| ((n - 1) * 1_000_000 + 15) / 30;
+    movie.seek(pts(890), display)?;
+    assert!(movie.decoder.hardware());
+    movie.prepare_rewind();
+    let mut checked = 0;
+    for n in (807..890).rev() {
+        let scans = movie.prerolls;
+        let mut turns = 0;
+        while movie.preroll_pending() && movie.prerolls == scans {
+            movie.preroll(display);
+            turns += 1;
+            assert!(turns < 500);
+        }
+        if movie.prerolls > scans {
+            // VP9 can release a reference while processing a packet.
+            // Waiting for the actual allocation saves one more output.
+            let window = movie.history.before() + movie.reverse.retained();
+            assert!(window >= 20, "only {window} adjacent pictures at {n}");
+            if checked == 0 {
+                assert_eq!(
+                    window,
+                    movie.history.capacity() + movie.decoder.rewind_slots()
+                );
+            }
+            checked += 1;
+        }
+        movie.step(-1, display)?;
+        assert_eq!(movie.current().unwrap().us, pts(n));
+    }
+    assert!(checked >= 3);
+    movie.step(1, display)?;
+    assert_eq!(movie.current().unwrap().us, pts(808));
+    Ok(())
+}
+
+#[test]
 #[ignore = "set VCAT_REVERSE_PROBE to a 4K 30 fps VP9 GOP 480 IP stream with D3D11VA support"]
 fn vp9_shared_references_leave_room_for_previous_gop_outputs() -> Result<(), String> {
     let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
