@@ -36,7 +36,13 @@ unsafe extern "C" {
     fn vcat_close(decoder: *mut c_void);
     fn vcat_keyframe_before(decoder: *mut c_void, time_us: i64) -> i64;
     fn vcat_seek(decoder: *mut c_void, time_us: i64) -> c_int;
-    fn vcat_check_boundary(decoder: *mut c_void, time_us: i64) -> i64;
+    fn vcat_check_tail(
+        decoder: *mut c_void,
+        seek_us: i64,
+        min_key_us: i64,
+        limit_us: i64,
+        saved_us: i64,
+    ) -> i64;
     fn vcat_previous_tick(decoder: *mut c_void, us: i64, duration_us: i64) -> i64;
     fn vcat_clean_keyframe(frame: *const Frame) -> c_int;
     fn vcat_matches_boundary(frame: *const Frame, key: i64) -> c_int;
@@ -370,29 +376,48 @@ impl Decoder {
         }
     }
 
-    /// For a paused jump immediately after an indexed keyframe. The
-    /// packet check can move the demuxer. Restore the requested seek on
-    /// both success and failure, before handing control to the caller.
+    /// Verify that the first keyframe does not share its PTS with a
+    /// preceding picture before including it in a paused jump's history.
     pub fn seek_boundary(
         &mut self,
         time_us: i64,
         window: std::ops::Range<i64>,
     ) -> Result<Option<SeekBoundary>, String> {
-        let nearby = |d: &Self| {
-            d.keyframe_hint(time_us)
-                .is_some_and(|key| key > 0 && window.contains(&key))
-        };
-        if !nearby(self) {
-            self.seek(time_us)?;
-            // Matroska may defer loading the cue table until the first seek.
-            if !nearby(self) {
-                return Ok(None);
-            }
-        }
+        self.seek_checked(time_us, window, None)
+            .map(|key| key.map(SeekBoundary))
+    }
+
+    /// Avoid a second long scan if the packets near a saved position
+    /// already show gaps or duplicate PTS. Still check the decoded tail.
+    pub fn seek_resume(
+        &mut self,
+        time_us: i64,
+        cutoff_us: i64,
+        saved_us: i64,
+    ) -> Result<bool, String> {
+        self.seek_checked(time_us, 1..cutoff_us, Some(saved_us))
+            .map(|end| end.is_some())
+    }
+
+    fn seek_checked(
+        &mut self,
+        time_us: i64,
+        window: std::ops::Range<i64>,
+        saved: Option<i64>,
+    ) -> Result<Option<i64>, String> {
         // SAFETY: this video decoder exclusively owns the open demuxer.
-        let key = unsafe { vcat_check_boundary(self.input.raw, time_us) };
+        // Restore the requested seek on both success and failure.
+        let end = unsafe {
+            vcat_check_tail(
+                self.input.raw,
+                time_us,
+                window.start,
+                window.end,
+                saved.unwrap_or(0),
+            )
+        };
         self.seek(time_us)?;
-        Ok((key >= 0).then_some(SeekBoundary(key)))
+        Ok((end >= 0).then_some(end))
     }
 
     /// Seek to a keyframe at or before the target. Decode forward for an exact position.

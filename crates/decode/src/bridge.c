@@ -32,6 +32,8 @@ typedef struct Input {
     AVBufferRef *vp9_surfaces[MAX_VP9_SURFACES];
     int vp9_count;
     int may_discard;
+    int primed;
+    int tried_cues;
     int pruned;
     AVRational frame_period;
     SwsContext *scale;
@@ -486,26 +488,57 @@ int64_t vcat_previous_tick(const Input *d, int64_t us, int64_t duration_us) {
     return av_rescale_q(n - 1, d->frame_period, d->stream->time_base) * 1000;
 }
 
-// The first key can share its PTS with a packet at the end of the
-// previous GOP. Check a bounded tail including the reorder window.
+enum { PROBE_PACKETS = 128, PROBE_BYTES = 8 * 1024 * 1024 };
+
+// Matroska can defer its cues until the first seek. Probe one tick
+// past the origin, where the first two cues can answer directly.
+// A timestamp search at the tail may read a whole cluster chain.
+static int matroska_cues(Input *d) {
+    AVStream *s = d->stream;
+    if (!d->hardware || d->rate || d->origin_us || s->start_time ||
+        s->time_base.num != 1 || s->time_base.den != 1000 ||
+        !d->file->pb || !(d->file->pb->seekable & AVIO_SEEKABLE_NORMAL) ||
+        !av_match_name("matroska", d->file->iformat->name))
+        return 0;
+    int count = avformat_index_get_entries_count(s);
+    if (count < 2 && !d->tried_cues) {
+        d->tried_cues = 1;
+        if (av_seek_frame(d->file, s->index, 1, AVSEEK_FLAG_BACKWARD) < 0)
+            return 0;
+        count = avformat_index_get_entries_count(s);
+    }
+    return count;
+}
+
+// Check a bounded run of samples without decoding. At a keyframe, rule
+// out a shared PTS from the preceding GOP. On resume, check the saved PTS
+// and the whole guard before starting an expensive dependency scan.
 // The caller must seek again, including on failure.
-int64_t vcat_check_boundary(Input *d, int64_t time_us) {
-    enum { CHECK = 32, TAIL = 16, BYTES = 8 * 1024 * 1024 };
+int64_t vcat_check_tail(Input *d, int64_t seek_us, int64_t min_key_us,
+                        int64_t limit_us, int64_t saved_us) {
+    enum { CHECK = 32, REORDER = 16, GUARD = 24 };
     AVStream *s = d->stream;
     AVRational tb = s->time_base;
     int delay = FFMAX(d->codec->has_b_frames, s->codecpar->video_delay);
     if (!d->hardware || d->origin_us || s->start_time || !d->file->pb ||
-        !(d->file->pb->seekable & AVIO_SEEKABLE_NORMAL) || delay < 0 || delay > TAIL)
+        !(d->file->pb->seekable & AVIO_SEEKABLE_NORMAL) || delay < 0 || delay > REORDER)
         return -1;
 
     int mkv = av_match_name("matroska", d->file->iformat->name);
+    if (mkv && matroska_cues(d) < 2)
+        return -1;
+    int64_t key_us = vcat_keyframe_before(d, seek_us);
+    if (key_us <= 0 || key_us < min_key_us || key_us >= limit_us)
+        return -1;
+    int resume = saved_us > 0;
+    int64_t time_us = resume ? saved_us : seek_us;
     int64_t tick = av_rescale_q(1, d->frame_period, tb);
-    int64_t k, key, from;
+    int64_t k, end, from;
     if (mkv) {
         // Cues locate keyframes only. Ask for a non-key landing and
         // reject the sample if the demuxer lands too far back.
-        key = vcat_keyframe_before(d, time_us) / 1000;
-        k = matroska_tick(d, key);
+        end = (resume ? saved_us : key_us) / 1000;
+        k = matroska_tick(d, end);
         if (k < CHECK + delay)
             return -1;
         from = av_rescale_q(k - CHECK, d->frame_period, tb);
@@ -515,64 +548,77 @@ int64_t vcat_check_boundary(Input *d, int64_t time_us) {
             av_compare_ts(tick, tb, 1, AV_TIME_BASE_Q) < 0 ||
             av_compare_ts(tick, tb, 1, d->frame_period))
             return -1;
-        int64_t target = av_rescale_q_rnd(time_us, AV_TIME_BASE_Q, tb, AV_ROUND_DOWN);
-        k = av_index_search_timestamp(s, target, AVSEEK_FLAG_BACKWARD);
+        int64_t target = av_rescale_q_rnd(time_us, AV_TIME_BASE_Q, tb,
+                                          resume ? AV_ROUND_NEAR_INF : AV_ROUND_DOWN);
+        int flags = AVSEEK_FLAG_BACKWARD | (resume ? AVSEEK_FLAG_ANY : 0);
+        k = av_index_search_timestamp(s, target, flags);
         if (k < CHECK + delay)
             return -1;
         // MP4 has one index entry per sample in decode order.
-        key = k * tick;
+        end = k * tick;
         const AVIndexEntry *entry = avformat_index_get_entry(s, (int)k);
-        if (!entry || entry->timestamp != key || entry->pos < 0 || !(entry->flags & AVINDEX_KEYFRAME))
+        if (!entry || entry->timestamp != end || entry->pos < 0 ||
+            (!resume && !(entry->flags & AVINDEX_KEYFRAME)))
             return -1;
-        int64_t end = entry->pos;
+        int64_t end_pos = entry->pos;
         const AVIndexEntry *start = avformat_index_get_entry(s, (int)k - CHECK);
-        if (!start || start->pos < 0 || end <= start->pos || end - start->pos > BYTES)
+        if (!start || start->pos < 0 || end_pos <= start->pos || end_pos - start->pos > PROBE_BYTES)
             return -1;
-        from = key - CHECK * tick;
+        from = end - CHECK * tick;
     }
+    if (resume && av_rescale_q(end, tb, AV_TIME_BASE_Q) != time_us)
+        return -1;
     if (av_seek_frame(d->file, s->index, from, AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_ANY) < 0)
         return -1;
 
-    // One bit per presentation interval before the key. Require a
-    // complete tail even if some earlier samples are in decode order.
-    const uint64_t tail = (UINT64_C(1) << TAIL) - 1;
+    // Bit zero represents the endpoint. A non-key reference can precede
+    // earlier B pictures in decode order, so wait for the entire guard.
+    const uint64_t tail = (UINT64_C(1) << (1 + (resume ? GUARD : REORDER))) - 1;
     uint64_t seen = 0;
     int64_t result = -1;
     int64_t i = k - CHECK, last_pos = -1;
     AVPacket *p = d->packet;
-    int64_t left = BYTES;
-    for (int n = 0; n < 128; ++n) {
+    int64_t left = PROBE_BYTES;
+    for (int n = 0; n < PROBE_PACKETS; ++n) {
         av_packet_unref(p);
         if (av_read_frame(d->file, p) < 0 || (left -= p->size) < 0)
             break;
         if (p->stream_index != s->index)
             continue;
-        if (p->pos < 0 || p->pts < 0 || p->pts > key ||
+        if (p->pos < 0 || p->pts < 0 ||
             (p->flags & (AV_PKT_FLAG_DISCARD | AV_PKT_FLAG_CORRUPT)))
             break;
         if (mkv) {
             if (p->pos <= last_pos || !matroska_duration(d, p->duration) ||
-                ((p->flags & AV_PKT_FLAG_KEY) && p->pts != key))
+                ((p->flags & AV_PKT_FLAG_KEY) && p->pts != end))
                 break;
             last_pos = p->pos;
         } else {
+            if (i >= s->nb_frames)
+                break;
             const AVIndexEntry *item = avformat_index_get_entry(s, (int)i);
             if (!item || p->pos != item->pos || item->timestamp != i * tick ||
                 p->dts != (i - delay) * tick || p->duration != tick || p->pts % tick)
                 break;
         }
-        if (mkv ? p->pts == key : i == k) {
-            if ((p->flags & AV_PKT_FLAG_KEY) && p->pts == key && (seen & tail) == tail)
-                result = key;
-            break;
-        }
         int64_t slot = mkv ? matroska_tick(d, p->pts) : p->pts / tick;
-        if (slot < 0 || slot >= k || k - slot > CHECK + TAIL)
+        if (slot < 0 || k - slot > CHECK + REORDER || slot - k > REORDER)
             break;
-        uint64_t bit = UINT64_C(1) << (k - slot - 1);
-        if (seen & bit)
+        if (!resume && (slot > k || (!mkv && (i == k) != (slot == k)) ||
+                        (slot == k && !(p->flags & AV_PKT_FLAG_KEY))))
             break;
-        seen |= bit;
+        if (slot <= k) {
+            uint64_t bit = UINT64_C(1) << (k - slot);
+            if (seen & bit)
+                break;
+            seen |= bit;
+            if ((seen & tail) == tail) {
+                result = end;
+                break;
+            }
+            if (!resume && slot == k)
+                break;
+        }
         ++i;
     }
     av_packet_unref(p);
@@ -590,7 +636,49 @@ int vcat_matches_boundary(const VideoFrame *frame, int64_t key) {
     return vcat_clean_keyframe(frame) && frame->owner->pts == key;
 }
 
+// The final Matroska cue has no successor to bound a timestamp
+// search. Try its byte position only when the first video packet at
+// that cluster confirms the indexed keyframe. Keep that packet for
+// receive(), or discard it and let the demuxer seek normally.
+static int seek_last_cluster(Input *d, int64_t target) {
+    AVStream *s = d->stream;
+    if (target <= 0 || (d->file->iformat->flags & AVFMT_NO_BYTE_SEEK))
+        return 0;
+    int count = matroska_cues(d);
+    if (count < 2)
+        return 0;
+    const AVIndexEntry *entry = avformat_index_get_entry(s, count - 1);
+    if (!entry || entry->pos <= 0 || !(entry->flags & AVINDEX_KEYFRAME) ||
+        (entry->flags & AVINDEX_DISCARD_FRAME) || entry->timestamp <= 0 ||
+        entry->timestamp > target || target - entry->timestamp > 30000)
+        return 0;
+    int64_t key = entry->timestamp, pos = entry->pos;
+    const AVIndexEntry *prev = avformat_index_get_entry(s, count - 2);
+    if (!prev || prev->timestamp < 0 || target - key > key - prev->timestamp)
+        return 0;
+    if (av_seek_frame(d->file, s->index, pos, AVSEEK_FLAG_BYTE) < 0)
+        return 0;
+    AVPacket *p = d->packet;
+    int64_t left = PROBE_BYTES;
+    for (int i = 0; i < PROBE_PACKETS; ++i) {
+        av_packet_unref(p);
+        if (av_read_frame(d->file, p) < 0 || (left -= p->size) < 0 ||
+            p->pos < pos || p->pos - pos > PROBE_BYTES)
+            break;
+        if (p->stream_index != s->index)
+            continue;
+        if (p->pts == key && p->size > 0 && (p->flags & AV_PKT_FLAG_KEY) &&
+            !(p->flags & (AV_PKT_FLAG_DISCARD | AV_PKT_FLAG_CORRUPT)))
+            return 1;
+        break;
+    }
+    av_packet_unref(p);
+    return 0;
+}
+
 int vcat_seek(Input *d, int64_t time_us) {
+    av_packet_unref(d->packet);
+    d->primed = 0;
     int64_t target = av_rescale_q_rnd(av_sat_add64(time_us, d->origin_us),
                                       AV_TIME_BASE_Q, d->stream->time_base, AV_ROUND_DOWN);
     target = FFMAX(target, d->stream->start_time);
@@ -602,6 +690,9 @@ int vcat_seek(Input *d, int64_t time_us) {
         // so even a seek to the first PTS can skip the initial keyframe.
         ret = av_seek_frame(d->file, -1, 0, AVSEEK_FLAG_BYTE);
         time_us = 0;
+    } else if (seek_last_cluster(d, target)) {
+        d->primed = 1;
+        ret = 0;
     } else {
         ret = av_seek_frame(d->file, d->stream->index, target, AVSEEK_FLAG_BACKWARD);
     }
@@ -610,7 +701,6 @@ int vcat_seek(Input *d, int64_t time_us) {
     avcodec_flush_buffers(d->codec);
     d->may_discard = 1;
     d->pruned = 0;
-    av_packet_unref(d->packet);
     av_frame_unref(d->frame);
     if (d->resample)
         swr_close(d->resample);
@@ -631,11 +721,16 @@ static int receive(Input *d, int64_t before_us) {
             return 0;
         if (ret != AVERROR(EAGAIN))
             return ret;
-        for (;;) {
-            ret = av_read_frame(d->file, d->packet);
-            if (ret < 0 || d->packet->stream_index == d->stream->index)
-                break;
-            av_packet_unref(d->packet);
+        if (d->primed) {
+            d->primed = 0;
+            ret = 0;
+        } else {
+            for (;;) {
+                ret = av_read_frame(d->file, d->packet);
+                if (ret < 0 || d->packet->stream_index == d->stream->index)
+                    break;
+                av_packet_unref(d->packet);
+            }
         }
         if (ret < 0 && ret != AVERROR_EOF)
             return ret;

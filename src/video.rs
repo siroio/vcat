@@ -33,11 +33,12 @@ impl Stamp {
     }
 }
 
-// A paused jump can use some of the pictures it skips. Restoring a
-// bookmark or seeking during playback must keep the normal startup cost.
+// Only a paused jump can retain disposable decoder outputs. A saved
+// position needs no speculative scan or borrowed surfaces.
 #[derive(Clone, Copy)]
 enum Refill<'a> {
     Playback,
+    Resume,
     Inspect(Option<&'a FrameIndex>),
     Before,
 }
@@ -48,6 +49,8 @@ pub struct Sample {
     pub duration: i64,
     pub number: Option<u64>,
     pub transfer: i32,
+    #[cfg(test)]
+    pruned: bool,
     repeat: usize,
 }
 
@@ -348,6 +351,8 @@ impl Movie {
         image.set_hdr_info(frame.color_trc, frame.color_primaries, frame.peak_nits);
         Ok(Sample {
             transfer: frame.color_trc,
+            #[cfg(test)]
+            pruned: frame.pruned_prefix(),
             image,
             us: frame.pts_us,
             duration: frame.duration_us,
@@ -470,7 +475,7 @@ impl Movie {
         let capacity = self.history.capacity();
         let before = matches!(kind, Refill::Before);
         let (slots, long_jump) = match kind {
-            Refill::Playback => (0, false),
+            Refill::Playback | Refill::Resume => (0, false),
             Refill::Before => (self.rewind_slots(display), false),
             Refill::Inspect(_) => self.jump_window(display, target.us, number.is_some()),
         };
@@ -499,12 +504,13 @@ impl Movie {
             (if before { keep_from.us } else { target.us }).saturating_sub(1)
         }
         .max(0);
-        // A paused jump deep into a long GOP can skip non-reference
+        // A jump deep into a long GOP can skip non-reference
         // pictures before the history window. Leave a further guard beyond
         // the borrowed outputs. Numbered jumps need a complete index to the
         // target so the entire retained tail can be checked against it.
         let inspect = long_jump && slots > 0 && target.repeat == 0;
-        let mut prune_before = if inspect && (number.is_none() || index.is_some()) {
+        let resume = matches!(kind, Refill::Resume) && self.long_prunable_seek(target.us);
+        let mut prune_before = if resume || (inspect && (number.is_none() || index.is_some())) {
             self.keep_from(target, None, capacity + slots + 7).us
         } else {
             0
@@ -518,6 +524,11 @@ impl Movie {
             self.pending = None;
             let checked_key = if inspect && index.is_none() {
                 self.decoder.seek_boundary(start, keep_from.us..target.us)?
+            } else if resume && prune_before > 0 {
+                if !self.decoder.seek_resume(start, prune_before, target.us)? {
+                    prune_before = 0;
+                }
+                None
             } else {
                 self.decoder.seek(start)?;
                 None
@@ -652,7 +663,7 @@ impl Movie {
     }
 
     pub fn restore_position(&mut self, us: i64, display: &mut Presenter) -> Result<(), String> {
-        self.seek_to(us, 0, None, Refill::Playback, display)
+        self.seek_to(us, 0, None, Refill::Resume, display)
     }
 
     pub fn seek_occurrence(

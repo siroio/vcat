@@ -1253,6 +1253,108 @@ fn fixture_time(path: &Path, n: i64) -> i64 {
 }
 
 #[test]
+#[ignore = "requires VCAT_REVERSE_PROBE with two GOPs of 480 frames in a 30 fps MKV"]
+fn seeking_to_the_last_cluster_preserves_the_first_packet_and_can_be_superseded()
+-> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let config = Config::default();
+    let mut movie = Movie::open(&path, &config, display)?;
+    let head = readback(display)?;
+    // Use sequential output for the reference. Cover the key itself,
+    // its first dependants and the tail of the same cluster chain.
+    let check = [480, 481, 482, 483, 948, 949, 950];
+    let mut expected = Vec::new();
+    for n in 2..=950 {
+        let frame = movie.decoder.next_frame()?.unwrap();
+        if check.contains(&n) {
+            let us = frame.pts_us;
+            movie.append(frame, display)?;
+            movie.show(display)?;
+            expected.push((us, readback(display)?));
+        }
+    }
+    drop(movie);
+    let mut movie = Movie::open(&path, &config, display)?;
+    movie.decoder.seek(expected[6].0)?;
+    movie.decoder.seek(0)?;
+    let first = movie.decoder.next_frame()?.unwrap();
+    assert_eq!(first.pts_us, 0);
+    movie.append(first, display)?;
+    movie.show(display)?;
+    assert!(readback(display)? == head);
+    for (&n, (us, pixels)) in check.iter().zip(expected) {
+        if n == 480 || n == 482 || n == 948 {
+            movie.seek_to(us, 0, None, Refill::Playback, display)?;
+        } else {
+            movie.step(1, display)?;
+        }
+        assert_eq!(movie.current().unwrap().us, us, "frame {n}");
+        assert!(readback(display)? == pixels, "frame {n}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA H.264 or HEVC, B frames, 30 fps, GOP 480"]
+fn saved_position_checks_the_tail_before_pruning_a_long_gop() -> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let mut config = Config::default();
+    let pts = |n| fixture_time(&path, n);
+    let mut reference = Movie::open(&path, &config, display)?;
+    reference.seek_to(pts(940), 0, None, Refill::Playback, display)?;
+    let mut regular = true;
+    let mut pictures = Vec::new();
+    for n in 940..=952 {
+        if n != 940 {
+            reference.step(1, display)?;
+        }
+        let stamp = reference.current().unwrap().stamp();
+        regular &= stamp.us == pts(n) && stamp.repeat == 0;
+        pictures.push((stamp, readback(display)?));
+    }
+    assert_eq!(
+        reference
+            .decoder
+            .seek_resume(pts(950) - 1, pts(940), pts(950))?,
+        regular
+    );
+    drop(reference);
+    for budget in [config.frame_limit_mib, 0] {
+        config.frame_limit_mib = budget;
+        let (decoder, first) = Movie::read_first(&path, config.hwdec, display.decoder_device())?;
+        let mut movie = Movie::from_first(decoder, first, &config, Some(pts(950)), display)?;
+        assert_eq!(movie.current().unwrap().pruned, regular);
+        assert_eq!(movie.reverse.retained(), 0);
+        assert!(!movie.preroll_pending());
+        let before = movie.history.before();
+        for n in 950..=952 {
+            if n > 950 {
+                movie.step(1, display)?;
+            }
+            let (stamp, pixels) = &pictures[n - 940];
+            assert_eq!(movie.current().unwrap().stamp(), *stamp, "frame {n}");
+            assert!(readback(display)? == *pixels, "frame {n}");
+            assert!(movie.history.extra_bytes() <= budget * 1024 * 1024);
+        }
+        if budget != 0 {
+            assert!(before > 0);
+            for n in (942..952).rev() {
+                movie.step(-1, display)?;
+                let (stamp, pixels) = &pictures[n - 940];
+                assert_eq!(movie.current().unwrap().stamp(), *stamp, "frame {n}");
+                assert!(readback(display)? == *pixels, "frame {n}");
+                assert!(movie.history.extra_bytes() <= budget * 1024 * 1024);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA H.264 or HEVC, B frames, 30 fps, GOP 480"]
 fn deep_time_seek_checks_the_unindexed_tail_before_using_it() -> Result<(), String> {
     let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
@@ -1260,9 +1362,9 @@ fn deep_time_seek_checks_the_unindexed_tail_before_using_it() -> Result<(), Stri
     let display = &mut parent.presenter()?;
     let movie = &mut Movie::open(&path, &Config::default(), display)?;
     let pts = |n| fixture_time(&path, n);
-    // Use the unpruned resume path and advance in presentation order.
+    // Use an unpruned playback seek and advance in presentation order.
     // Test both CFR and a file with a gap or duplicate PTS at picture 943.
-    movie.restore_position(pts(940), display)?;
+    movie.seek_to(pts(940), 0, None, Refill::Playback, display)?;
     let mut expected = Vec::new();
     let mut regular = true;
     for n in 940..=950 {
@@ -1311,7 +1413,13 @@ fn indexed_jumps_check_the_retained_tail_in_presentation_order() -> Result<(), S
     for dest in [470, 950] {
         let first = dest - 13;
         let mut forward = Movie::open(&path, &config, display)?;
-        forward.restore_position(index.time(first).unwrap().0, display)?;
+        forward.seek_to(
+            index.time(first).unwrap().0,
+            0,
+            None,
+            Refill::Playback,
+            display,
+        )?;
         let mut pictures = Vec::new();
         for n in first..=dest {
             if n != first {
