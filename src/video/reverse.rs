@@ -509,7 +509,6 @@ impl Movie {
         if self.companion.is_some()
             || !(5..=BORROW_WINDOW).contains(&capacity)
             || slots < 6
-            || decoder.step_slots() < 4
             || !current.image.recyclable()
             || !self.reverse.lead.is_empty()
             || self.reverse.scan.is_some()
@@ -577,7 +576,9 @@ impl Movie {
     // Never borrow more than the single-step limit outside a checked scan.
     pub(super) fn jump_slots(&self, display: &Presenter, target: i64, numbered: bool) -> usize {
         let slots = self.decoder.step_slots();
-        if slots >= 4
+        // Reordering limits this jump to one or two slices on some
+        // codecs. Eligibility depends on the pool, retention on step_slots.
+        if self.decoder.rewind_slots() >= 4
             && (5..=BORROW_WINDOW).contains(&self.history.capacity())
             && self.companion.is_none()
             && self.prefix_exceeds(target, 240)

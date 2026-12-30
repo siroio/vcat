@@ -1032,7 +1032,8 @@ fn deep_time_seek_keeps_adjacent_outputs_only_while_inspecting() -> Result<(), S
     movie.seek(deep, display)?;
     assert_eq!(movie.current().unwrap().us, deep);
     assert!(movie.current().unwrap().number.is_none());
-    assert!(movie.decoder.step_slots() >= 4);
+    assert!(movie.decoder.rewind_slots() >= 4);
+    assert!(movie.decoder.step_slots() > 0);
     assert_eq!(movie.reverse.retained(), movie.decoder.step_slots());
     let cached = movie.history.before() + movie.reverse.retained();
     let hits = movie.cache_hits;
@@ -1100,7 +1101,7 @@ fn late_playback_keeps_the_previous_gop_across_the_keyframe() -> Result<(), Stri
         let overlap = movie.history.before();
         assert_eq!(overlap, if review { capacity } else { 1 });
         let recent = movie.reverse.retained();
-        if movie.decoder.step_slots() > 4 {
+        if movie.decoder.playback_slots() > capacity + 1 {
             assert!(recent > capacity + 1, "lost long GOP history at 483");
         }
         movie.step(-1, display)?;
