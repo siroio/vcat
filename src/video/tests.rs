@@ -1179,12 +1179,20 @@ fn deep_time_seek_keeps_adjacent_outputs_only_while_inspecting() -> Result<(), S
     assert_eq!(movie.reverse.retained(), 0);
     movie.seek(pts(30), display)?;
     assert_eq!(movie.reverse.retained(), 0);
+    // Keep two outputs alive across the seek. The decoder may recycle
+    // only the oldest slices from the new jump.
+    let held = [
+        movie.decoder.next_frame()?.unwrap(),
+        movie.decoder.next_frame()?.unwrap(),
+    ];
     movie.seek(deep, display)?;
     assert_eq!(movie.current().unwrap().us, deep);
     assert!(movie.current().unwrap().number.is_none());
     assert!(movie.decoder.rewind_slots() >= 4);
     assert!(movie.decoder.step_slots() > 0);
-    assert_eq!(movie.reverse.retained(), movie.decoder.step_slots());
+    assert!(movie.reverse.retained() > movie.decoder.step_slots());
+    assert!(movie.reverse.retained() <= movie.decoder.rewind_slots());
+    drop(held);
     let cached = movie.history.before() + movie.reverse.retained();
     let hits = movie.cache_hits;
     movie.prepare_rewind();

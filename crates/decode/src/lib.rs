@@ -10,8 +10,8 @@ use std::{
     ptr, slice,
 };
 
-// The widest handoff uses 14 earlier outputs plus two that are already
-// in display history. Only pointers live on this call's stack.
+// Up to 18 speculative outputs or 16 playback outputs. Only pointers
+// live on the stack while FFmpeg decides which to release.
 const MAX_RECENT: usize = 18;
 
 #[derive(Clone, Copy)]
@@ -320,12 +320,6 @@ impl Decoder {
             recent.pop_front();
         }
         Ok((check(status, "Decode video")? > 0).then_some(output))
-    }
-
-    /// Only for dependency scans that verify the retained sequence.
-    /// Non-reference packets earlier than the cutoff may yield no picture.
-    pub fn next_dependency(&mut self, before_us: i64) -> Result<Option<Frame>, String> {
-        self.next_video(VideoOutput::DependencyFrame, before_us)
     }
 
     /// Advance one frame in the same order as `next_frame`, returning only its

@@ -617,7 +617,14 @@ impl Movie {
         duration: i64,
         expected: &mut Option<impl Iterator<Item = i64>>,
     ) -> Option<Frame> {
-        let frame = self.decoder.next_dependency(cutoff).ok()??;
+        // These earlier outputs are disposable until the jump succeeds.
+        let frame = self
+            .decoder
+            .next_dependency_recycling(cutoff, &mut self.reverse.lead, |s| &mut s.frame)
+            .ok()??;
+        if cutoff == 0 {
+            return Some(frame);
+        }
         if let Some(times) = expected {
             return (frame.pts_us < cutoff || times.next() == Some(frame.pts_us)).then_some(frame);
         }
@@ -671,7 +678,7 @@ impl Movie {
 
     // A deep jump has already decoded the neighbours that would otherwise
     // require another full prefix scan after just a few reverse steps.
-    // Never borrow more than the single-step limit outside a checked scan.
+    // Only a restartable jump can retain more than the step limit.
     // Report eligibility separately: a short numbered seek can borrow
     // a few outputs without starting any work on the previous GOP.
     pub(super) fn jump_window(
@@ -688,7 +695,14 @@ impl Movie {
             && self.companion.is_none()
             && self.near_long_gop(target)
         {
-            (self.limit_slots(display, slots, true), true)
+            // For very deep jumps, prepare the full first window while
+            // the decoder is already passing through its pictures.
+            let limit = if self.prefix_exceeds(target, 300) {
+                self.decoder.rewind_slots()
+            } else {
+                slots
+            };
+            (self.limit_slots(display, limit, true), true)
         } else if numbered {
             (self.limit_slots(display, slots, false), false)
         } else {

@@ -474,7 +474,7 @@ impl Movie {
         self.reverse = Reverse::default();
         let capacity = self.history.capacity();
         let before = matches!(kind, Refill::Before);
-        let (slots, long_jump) = match kind {
+        let (mut slots, long_jump) = match kind {
             Refill::Playback | Refill::Resume => (0, false),
             Refill::Before => (self.rewind_slots(display), false),
             Refill::Inspect(_) => self.jump_window(display, target.us, number.is_some()),
@@ -515,6 +515,7 @@ impl Movie {
             && self.near_long_gop(target.us);
         let mut exact_key = None;
         let mut check = resume || inspect;
+        let mut recycle = inspect && slots > self.decoder.step_slots();
         let mut prune_before = if (resume && self.long_prunable_seek(target.us))
             || (inspect && self.decoder.can_prune() && (number.is_none() || index.is_some()))
         {
@@ -564,13 +565,16 @@ impl Movie {
             let mut distant: Option<(Frame, Option<u64>, usize)> = None;
             let mut partial = None;
             loop {
-                let frame = if cutoff > 0 {
+                let frame = if recycle || cutoff > 0 {
                     let Some(frame) =
                         self.guarded_dependency(previous, cutoff, duration, &mut expected)
                     else {
-                        // The cutoff was consumed. Retry once from the same
-                        // keyframe with every packet and no speculative tail.
+                        // Retry once without skipped pictures or borrowed
+                        // outputs, including on decoder pool pressure.
                         self.reverse = Reverse::default();
+                        recycle = false;
+                        slots = 0;
+                        prune_before = 0;
                         continue 'seek;
                     };
                     frame
@@ -630,8 +634,12 @@ impl Movie {
                     && slots > 0
                     && (cutoff == 0 || prior.0.pts_us >= cutoff)
                 {
-                    self.reverse
-                        .defer(prior, stamp, slots.min(self.decoder.step_slots()));
+                    let available = if recycle {
+                        self.decoder.rewind_slots()
+                    } else {
+                        self.decoder.step_slots()
+                    };
+                    self.reverse.defer(prior, stamp, slots.min(available));
                 }
                 let n = self.number(stamp.us);
                 if stamp < target
@@ -803,7 +811,9 @@ impl Movie {
             // below still advances one decoded picture at a time.
             let from = self.current().map_or(0, |s| s.us);
             let span = (count as f64 * 1e6 / self.decoder.fps()).round() as i64;
-            self.jump_window(display, from.saturating_add(span), true).0
+            self.jump_window(display, from.saturating_add(span), true)
+                .0
+                .min(self.decoder.step_slots())
         } else {
             0
         };
