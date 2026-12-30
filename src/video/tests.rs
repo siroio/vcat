@@ -1211,6 +1211,17 @@ fn late_playback_keeps_the_previous_gop_across_the_keyframe() -> Result<(), Stri
     Ok(())
 }
 
+// These CFR fixtures use 1/1000 s for Matroska and 1/15360 s or
+// another exact multiple of the frame rate for MP4.
+fn fixture_time(path: &Path, n: i64) -> i64 {
+    let scale = if path.extension().is_some_and(|e| e == "mkv") {
+        1_000
+    } else {
+        1_000_000
+    };
+    ((n - 1) * scale + 15) / 30 * (1_000_000 / scale)
+}
+
 #[test]
 #[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA H.264 or HEVC, B frames, 30 fps, GOP 480"]
 fn deep_time_seek_checks_the_unindexed_tail_before_using_it() -> Result<(), String> {
@@ -1218,7 +1229,7 @@ fn deep_time_seek_checks_the_unindexed_tail_before_using_it() -> Result<(), Stri
     let parent = Hidden::new()?;
     let display = &mut parent.presenter()?;
     let movie = &mut Movie::open(&path, &Config::default(), display)?;
-    let pts = |n: i64| ((n - 1) * 1_000_000 + 15) / 30;
+    let pts = |n| fixture_time(&path, n);
     // Use the unpruned resume path and advance in presentation order.
     // Test both CFR and a file with a gap or duplicate PTS at picture 943.
     movie.restore_position(pts(940), display)?;
@@ -1361,14 +1372,14 @@ fn numbered_seek_uses_the_index_at_a_keyframe() -> Result<(), String> {
 }
 
 #[test]
-#[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA, 30 fps MP4, GOP 480"]
+#[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA, 30 fps MP4 or MKV, GOP 480"]
 fn paused_seek_checks_the_previous_samples_before_caching_a_keyframe() -> Result<(), String> {
     let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
     let parent = Hidden::new()?;
     let display = &mut parent.presenter()?;
     let config = Config::default();
     let mut movie = Movie::open(&path, &config, display)?;
-    let pts = |n: i64| ((n - 1) * 1_000_000 + 15) / 30;
+    let pts = |n| fixture_time(&path, n);
 
     // Reference from a forward decode including the last reordered packets.
     // A second fixture puts picture 480 at the same PTS as the keyframe.
@@ -1422,7 +1433,7 @@ fn paused_seek_can_prepare_the_previous_gop_and_cancel_on_forward_input() -> Res
     let display = &mut parent.presenter()?;
     let config = Config::default();
     let limit = config.frame_limit_mib * 1024 * 1024;
-    let pts = |n: i64| ((n - 1) * 1_000_000 + 15) / 30;
+    let pts = |n| fixture_time(&path, n);
     let settle = || std::thread::sleep(Duration::from_millis(175));
 
     // Compare against the actual timestamps and pictures on both sides.

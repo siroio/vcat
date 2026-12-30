@@ -37,6 +37,7 @@ unsafe extern "C" {
     fn vcat_keyframe_before(decoder: *mut c_void, time_us: i64) -> i64;
     fn vcat_seek(decoder: *mut c_void, time_us: i64) -> c_int;
     fn vcat_check_boundary(decoder: *mut c_void, time_us: i64) -> i64;
+    fn vcat_previous_tick(decoder: *mut c_void, us: i64, duration_us: i64) -> i64;
     fn vcat_clean_keyframe(frame: *const Frame) -> c_int;
     fn vcat_matches_boundary(frame: *const Frame, key: i64) -> c_int;
     fn vcat_has_audio(decoder: *mut c_void) -> c_int;
@@ -371,7 +372,22 @@ impl Decoder {
     /// For a paused jump immediately after an indexed keyframe. The
     /// packet check can move the demuxer. Restore the requested seek on
     /// both success and failure, before handing control to the caller.
-    pub fn seek_boundary(&mut self, time_us: i64) -> Result<Option<SeekBoundary>, String> {
+    pub fn seek_boundary(
+        &mut self,
+        time_us: i64,
+        window: std::ops::Range<i64>,
+    ) -> Result<Option<SeekBoundary>, String> {
+        let nearby = |d: &Self| {
+            d.keyframe_hint(time_us)
+                .is_some_and(|key| key > 0 && window.contains(&key))
+        };
+        if !nearby(self) {
+            self.seek(time_us)?;
+            // Matroska may defer loading the cue table until the first seek.
+            if !nearby(self) {
+                return Ok(None);
+            }
+        }
         // SAFETY: this video decoder exclusively owns the open demuxer.
         let key = unsafe { vcat_check_boundary(self.input.raw, time_us) };
         self.seek(time_us)?;
@@ -463,6 +479,14 @@ impl Decoder {
     pub fn keyframe_hint(&self, time_us: i64) -> Option<i64> {
         let time = unsafe { vcat_keyframe_before(self.input.raw, time_us) };
         (time >= 0).then_some(time)
+    }
+
+    /// Expected preceding tick for validating a rounded Matroska interval.
+    /// Do not use this prediction for frame selection or numbering.
+    pub fn previous_tick(&self, us: i64, duration_us: i64) -> Option<i64> {
+        // SAFETY: the input and its stream are borrowed for this call.
+        let t = unsafe { vcat_previous_tick(self.input.raw, us, duration_us) };
+        (t >= 0).then_some(t)
     }
 
     /// Whether another speculative decode first needs a free output slice.

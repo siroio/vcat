@@ -506,14 +506,8 @@ impl Movie {
             let mut cutoff = 0;
             let mut duration = 0;
             self.pending = None;
-            let checked_key = if inspect
-                && index.is_none()
-                && self
-                    .decoder
-                    .keyframe_hint(start)
-                    .is_some_and(|key| key > 0 && key >= keep_from.us && key < target.us)
-            {
-                self.decoder.seek_boundary(start)?
+            let checked_key = if inspect && index.is_none() {
+                self.decoder.seek_boundary(start, keep_from.us..target.us)?
             } else {
                 self.decoder.seek(start)?;
                 None

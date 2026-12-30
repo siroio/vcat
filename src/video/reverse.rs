@@ -226,6 +226,27 @@ fn consecutive_after_cutoff(last: Option<Stamp>, stamp: Stamp, cutoff: i64, dura
     }
 }
 
+// A 30 fps Matroska track can carry a 33 ms duration on every packet,
+// while consecutive timestamps alternate between 33 and 34 ms intervals.
+// Require an exact match on both rounded ticks, never a wider tolerance.
+fn verified_interval(
+    decoder: &vcat_decode::Decoder,
+    last: Option<Stamp>,
+    stamp: Stamp,
+    cutoff: i64,
+    duration: i64,
+) -> bool {
+    if consecutive_after_cutoff(last, stamp, cutoff, duration) {
+        return true;
+    }
+    let Some(prev) = last.filter(|_| stamp.repeat == 0) else {
+        return false;
+    };
+    decoder
+        .previous_tick(stamp.us, duration)
+        .is_some_and(|tick| prev.us == tick || (prev.us < tick && tick < cutoff))
+}
+
 // A pruned B-frame prefix can return one picture for several source
 // intervals. Pace by the time it covered so the GPU queue doesn't fill
 // ahead of the next draw. Frame selection never uses this estimate.
@@ -407,7 +428,8 @@ impl Scan {
             };
             if frame.pruned_prefix()
                 && self.expected.is_none()
-                && !consecutive_after_cutoff(
+                && !verified_interval(
+                    &movie.decoder,
                     self.last,
                     stamp,
                     self.discard_before,
@@ -587,8 +609,9 @@ impl Movie {
             return (frame.pts_us < cutoff || times.next() == Some(frame.pts_us)).then_some(frame);
         }
         let stamp = Stamp::next(previous, frame.pts_us);
-        (!frame.pruned_prefix() || consecutive_after_cutoff(previous, stamp, cutoff, duration))
-            .then_some(frame)
+        (!frame.pruned_prefix()
+            || verified_interval(&self.decoder, previous, stamp, cutoff, duration))
+        .then_some(frame)
     }
 
     fn prefix_exceeds(&self, target: i64, count: u32) -> bool {
