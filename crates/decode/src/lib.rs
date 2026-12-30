@@ -12,7 +12,7 @@ use std::{
 
 // The widest handoff uses 14 earlier outputs plus two that are already
 // in display history. Only pointers live on this call's stack.
-const MAX_RECENT: usize = 16;
+const MAX_RECENT: usize = 18;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -258,7 +258,7 @@ impl Decoder {
     /// Output slices available for disposable playback history, including
     /// the current picture. Zero if the active decoder bypasses get_buffer2.
     pub fn playback_slots(&self) -> usize {
-        unsafe { vcat_playback_slots(self.input.raw) as usize }.min(MAX_RECENT)
+        unsafe { vcat_playback_slots(self.input.raw) as usize }.min(16)
     }
 
     /// Decode one picture, allowing the decoder to recycle earlier output

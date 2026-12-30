@@ -796,6 +796,55 @@ fn vp9_pressure_releases_speculative_slices_without_losing_order() -> Result<(),
 }
 
 #[test]
+#[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA H.264 or HEVC Main, 30 fps, GOP >= 300"]
+fn a_sustained_scan_recycles_only_disposable_decoder_outputs() -> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let config = Config::default();
+    let mut movie = Movie::open(&path, &config, display)?;
+    assert!(movie.decoder.hardware());
+    assert_eq!(movie.history.capacity(), 10);
+    movie.step(213, display)?;
+    let mut expected = Vec::new();
+    for n in 215..=290 {
+        movie.step(1, display)?;
+        if n % 7 == 0 {
+            expected.push((n, readback(display)?));
+        }
+    }
+    let playback = movie.decoder.playback_slots();
+    movie.prepare_rewind();
+    let slots = movie.rewind_slots(display);
+    assert!(slots >= 15);
+    assert!(movie.decoder.step_slots() <= 6);
+    // Simulate additional references which survive avcodec_flush_buffers.
+    // Never evict an image in the current window to satisfy this pressure.
+    let pressure = [
+        movie.decoder.next_frame()?.unwrap(),
+        movie.decoder.next_frame()?.unwrap(),
+    ];
+    for n in (215..290).rev() {
+        movie.step(-1, display)?;
+        at(&movie, n, fixture_time(&path, n as i64), 0);
+        if expected.last().is_some_and(|(k, _)| *k == n) {
+            assert!(readback(display)? == expected.pop().unwrap().1);
+        }
+        idle(&mut movie, display);
+        assert_eq!(movie.decoder.rewind_slots(), slots, "aborted a scan at {n}");
+        assert_eq!(movie.decoder.playback_slots(), playback);
+        assert!(movie.history.extra_bytes() <= config.frame_limit_mib * 1024 * 1024);
+    }
+    assert!(expected.is_empty());
+    assert!(movie.preroll_hits >= 2);
+    drop(pressure);
+    movie.suspend_rewind();
+    movie.step(8, display)?;
+    at(&movie, 223, fixture_time(&path, 223), 0);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires VCAT_REVERSE_PROBE with D3D11VA 4K Main 10, level 5, 30 fps, GOP >= 210"]
 fn main10_borrows_only_available_surfaces_and_can_change_direction() -> Result<(), String> {
     let clip = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());

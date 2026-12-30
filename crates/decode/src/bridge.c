@@ -12,7 +12,7 @@
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 
-enum { MAX_VP9_SURFACES = 16 };
+enum { MAX_TRACKED_SURFACES = 20 };
 
 typedef struct Input {
     AVFormatContext *file;
@@ -29,8 +29,8 @@ typedef struct Input {
     struct VideoFrame **recyclable;
     size_t recycle_count;
     int pool_limited;
-    AVBufferRef *vp9_surfaces[MAX_VP9_SURFACES];
-    int vp9_count;
+    AVBufferRef *surfaces[MAX_TRACKED_SURFACES];
+    int surface_count;
     int may_discard;
     int primed;
     int tried_cues;
@@ -66,11 +66,11 @@ typedef struct VideoFrame {
 
 // One reference per D3D11 allocation, not per picture referencing it.
 // Return every unowned surface to FFmpeg before the next allocation.
-static void release_vp9_surfaces(Input *d, int all) {
-    for (int i = d->vp9_count - 1; i >= 0; --i) {
-        if (all || av_buffer_get_ref_count(d->vp9_surfaces[i]) == 1) {
-            av_buffer_unref(&d->vp9_surfaces[i]);
-            d->vp9_surfaces[i] = d->vp9_surfaces[--d->vp9_count];
+static void release_surfaces(Input *d, int all) {
+    for (int i = d->surface_count - 1; i >= 0; --i) {
+        if (all || av_buffer_get_ref_count(d->surfaces[i]) == 1) {
+            av_buffer_unref(&d->surfaces[i]);
+            d->surfaces[i] = d->surfaces[--d->surface_count];
         }
     }
 }
@@ -78,7 +78,7 @@ static void release_vp9_surfaces(Input *d, int all) {
 void vcat_close(Input *d) {
     if (!d)
         return;
-    release_vp9_surfaces(d, 1);
+    release_surfaces(d, 1);
     av_frame_free(&d->audio);
     swr_free(&d->resample);
     sws_free_context(&d->scale);
@@ -156,16 +156,16 @@ static int small_hevc_dpb(int level, int width, int height) {
            (int64_t)width * height > 8912896 * 3 / 4;
 }
 
-// A VP9 picture can occupy multiple reference slots. Counting references
-// to hw_frames_ctx would evict the oldest outputs several frames too soon.
+// Several decoded pictures and our saved outputs may reference the
+// same slice. Counting references to hw_frames_ctx overestimates usage.
 static int pool_full(const AVCodecContext *ctx) {
     const Input *d = ctx->opaque;
     AVBufferRef *ref = ctx->hw_frames_ctx;
     const AVHWFramesContext *pool = (const AVHWFramesContext *)ref->data;
-    if (d && d->vp9_count && !d->pool_limited) {
+    if (d && d->surface_count && !d->pool_limited) {
         int live = 0;
-        for (int i = 0; i < d->vp9_count; ++i)
-            live += av_buffer_get_ref_count(d->vp9_surfaces[i]) > 1;
+        for (int i = 0; i < d->surface_count; ++i)
+            live += av_buffer_get_ref_count(d->surfaces[i]) > 1;
         return live >= pool->initial_pool_size;
     }
     // The context owns one reference. Overcounting is safe.
@@ -189,21 +189,22 @@ static int playback_buffer(AVCodecContext *ctx, AVFrame *out, int flags) {
             d->recycle_count--;
         }
     }
-    if (ctx->codec_id != AV_CODEC_ID_VP9 || ctx->thread_count != 1)
+    if (ctx->thread_count != 1 ||
+        (ctx->codec_id != AV_CODEC_ID_VP9 && ctx->codec_id != AV_CODEC_ID_H264))
         return avcodec_default_get_buffer2(ctx, out, flags);
 
-    release_vp9_surfaces(d, d->pool_limited);
+    release_surfaces(d, d->pool_limited);
     int ret = avcodec_default_get_buffer2(ctx, out, flags);
     if (ret >= 0 && ctx->hw_frames_ctx && !d->pool_limited) {
         const AVHWFramesContext *pool = (const AVHWFramesContext *)ctx->hw_frames_ctx->data;
         if (out->format == AV_PIX_FMT_D3D11 && out->buf[0] &&
-            pool->initial_pool_size > 0 && pool->initial_pool_size <= MAX_VP9_SURFACES &&
-            d->vp9_count < MAX_VP9_SURFACES &&
-            (d->vp9_surfaces[d->vp9_count] = av_buffer_ref(out->buf[0]))) {
-            d->vp9_count++;
+            pool->initial_pool_size > 0 && pool->initial_pool_size <= MAX_TRACKED_SURFACES &&
+            d->surface_count < MAX_TRACKED_SURFACES &&
+            (d->surfaces[d->surface_count] = av_buffer_ref(out->buf[0]))) {
+            d->surface_count++;
         } else {
             // Never rely on a partial count. Keep the decoded output.
-            release_vp9_surfaces(d, 1);
+            release_surfaces(d, 1);
             d->pool_limited = 1;
         }
     }
@@ -403,7 +404,7 @@ int vcat_start(Input *d, ID3D11Device *device, int rate, int *track,
         return AVERROR(ENOMEM);
     int ret = open_codec(d, codec, device, mode);
     if (ret < 0 && d->hardware) {
-        release_vp9_surfaces(d, 1);
+        release_surfaces(d, 1);
         avcodec_free_context(&d->codec);
         ret = open_codec(d, codec, NULL, mode);
     }
@@ -421,8 +422,26 @@ int vcat_can_prune(const Input *d) {
 }
 
 int vcat_rewind_slots(const Input *d, int sustained) {
-    if (sustained)
+    if (sustained) {
+        // During a restartable scan, count existing output surfaces at
+        // each allocation. Leave the playback and single-step limits alone.
+        const AVCodecContext *c = d->codec;
+        if (d->hardware && !d->pool_limited && d->pool_hook && c->hw_frames_ctx) {
+            const AVHWFramesContext *pool = (const AVHWFramesContext *)c->hw_frames_ctx->data;
+            if (pool->initial_pool_size >= 20) {
+                if (c->codec_id == AV_CODEC_ID_H264 && d->surface_count && d->rewind_slots >= 9) {
+                    int reorder = FFMAX(c->has_b_frames, d->stream->codecpar->video_delay);
+                    // Keep room for the pending output, the next picture
+                    // and any reordering at the start of the next GOP.
+                    return av_clip(18 - FFMAX(0, reorder), d->rewind_slots, 18);
+                }
+                if (c->codec_id == AV_CODEC_ID_HEVC && d->rewind_slots == 12 &&
+                    c->profile == AV_PROFILE_HEVC_MAIN && small_hevc_dpb(c->level, c->width, c->height))
+                    return 15;
+            }
+        }
         return d->rewind_slots;
+    }
     // A single jump does not run the speculative scan's pressure check.
     int limit = 6;
     if (d->codec->codec_id == AV_CODEC_ID_VP9)
@@ -934,7 +953,7 @@ static int read_video(Input *d, VideoFrame *out, int64_t before_us) {
             // constrained, reserve all eight slots for the rest of the file.
             if (d->pool_limited)
                 d->rewind_slots = av_clip(room - 8, 0, 4);
-            else if (d->vp9_count)
+            else if (d->surface_count)
                 d->rewind_slots = av_clip(room - 1, 0, 11);
             else
                 d->rewind_slots = av_clip(room - 3, 0, 9);
@@ -948,7 +967,7 @@ enum VideoOutput { TIMESTAMP_ONLY, DISPLAY_FRAME, THUMBNAIL_START, DEPENDENCY_FR
 static int flexible_pool(const Input *d) {
     return d->hardware && !d->pool_limited && d->codec->hw_frames_ctx &&
            (d->codec->codec_id == AV_CODEC_ID_VP9 ||
-            (d->codec->codec_id == AV_CODEC_ID_HEVC && d->rewind_slots > 12));
+            vcat_rewind_slots(d, 1) > 12);
 }
 
 // Make room for the next dependency before submitting another packet.
@@ -1019,10 +1038,10 @@ int vcat_video(Input *d, VideoFrame *out, enum VideoOutput output, int64_t befor
 
 int vcat_recycling_video(Input *d, VideoFrame *out, VideoFrame **frames, size_t count,
                          enum VideoOutput output, int64_t before_us) {
-    // A VP9 packet can release an internal reference before it asks for
-    // a surface. Let get_buffer2 check again then, just as in playback.
+    // A packet may release an internal reference before asking for a
+    // surface. With individual slices tracked, check at get_buffer2.
     // Other dependency scans keep the conservative pre-submit check.
-    if (output == DEPENDENCY_FRAME && (!d->vp9_count || d->pool_limited)) {
+    if (output == DEPENDENCY_FRAME && (!d->surface_count || d->pool_limited)) {
         while (count && vcat_dependency_pool_full(d)) {
             recycle_output(*frames++);
             count--;

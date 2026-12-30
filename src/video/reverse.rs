@@ -11,6 +11,7 @@ use std::{
 // A larger user-selected history can cover the first GOP scan on slower GPUs.
 // Avoid borrowing additional decoder slices when that window is already large.
 pub(super) const LOOKAHEAD: usize = 24;
+const SCAN_HORIZON: usize = 28;
 const BORROW_WINDOW: usize = 12;
 
 struct Deferred {
@@ -49,7 +50,7 @@ fn hold_limit(capacity: usize, bytes: usize, slots: usize, available: usize) -> 
 }
 
 // Only use existing surfaces. A full UHD history can overlap a long
-// dependency scan with up to 15 already allocated decoder slices. Reserve
+// dependency scan with up to 18 already allocated decoder slices. Reserve
 // the history first and account for drivers charging LOCAL per active slice.
 fn paced_limit(capacity: usize, bytes: usize, slots: usize, available: usize) -> usize {
     if !(5..=BORROW_WINDOW).contains(&capacity) || bytes == 0 || slots <= 1 {
@@ -59,8 +60,11 @@ fn paced_limit(capacity: usize, bytes: usize, slots: usize, available: usize) ->
     let full = capacity >= 128 * MIB / bytes;
     let max_slots = if full {
         // Cap the combined window at the horizon used by the scan clock.
-        let limit = if bytes > 16 * MIB { 15 } else { 14 };
-        limit.min(LOOKAHEAD - capacity)
+        if bytes > 16 * MIB {
+            15.min(LOOKAHEAD - capacity)
+        } else {
+            18.min(SCAN_HORIZON - capacity)
+        }
     } else {
         capacity.min(7)
     };
@@ -259,7 +263,7 @@ fn scan_delay(budget: Duration, left: u64, stride: u32) -> Duration {
 // Distribute a slow prefix over the remaining flips. Time estimates only
 // schedule work. Frame selection always uses the full stamp.
 fn behind_quota(horizon: usize, ready: usize, advanced: i64, total: i64) -> bool {
-    if !(1..=LOOKAHEAD).contains(&horizon) || ready > horizon || total <= 0 {
+    if !(1..=SCAN_HORIZON).contains(&horizon) || ready > horizon || total <= 0 {
         return false;
     }
     // Leave half a turn for the last dependency and texture copies.
@@ -1464,15 +1468,17 @@ fn held_rewind_only_borrows_spare_slices_with_headroom() {
     assert_eq!(paced_limit(5, 2 * frame, 13, 432 * MIB - 1), 12);
     assert_eq!(paced_limit(5, 2 * frame, 13, 432 * MIB), 13);
     assert_eq!(paced_limit(5, 2 * frame, 12, 264 * MIB), 6);
-    // A 10-picture NV12 history can cover one 24-picture interval on
-    // low-delay H.264. Extra history, pressure and smaller decoder pools
-    // must each reduce the number of borrowed slices.
-    assert_eq!(paced_limit(10, frame, 16, usize::MAX), 14);
+    // The larger window is reserved for a checked decoder and enough
+    // headroom for both the history and the active slices.
+    assert_eq!(paced_limit(10, frame, 16, usize::MAX), 16);
+    assert_eq!(paced_limit(10, frame, 18, 336 * MIB), 18);
+    assert_eq!(paced_limit(10, frame, 18, 336 * MIB - 1), 17);
+    assert_eq!(paced_limit(10, frame, 18, 288 * MIB), 14);
     assert_eq!(paced_limit(10, frame, 14, 288 * MIB), 14);
     assert_eq!(paced_limit(10, frame, 14, 288 * MIB - 1), 13);
     assert_eq!(paced_limit(10, frame, 13, usize::MAX), 13);
-    assert_eq!(paced_limit(11, frame, 14, usize::MAX), 13);
-    assert_eq!(paced_limit(12, frame, 14, usize::MAX), 12);
+    assert_eq!(paced_limit(11, frame, 18, usize::MAX), 17);
+    assert_eq!(paced_limit(12, frame, 18, usize::MAX), 16);
     for capacity in 2..(128 * MIB / frame) {
         // A smaller user-selected window must also limit retained slices.
         assert!(paced_limit(capacity, frame, 12, usize::MAX) <= capacity);
