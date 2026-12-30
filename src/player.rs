@@ -1360,10 +1360,7 @@ impl Player {
                     }
                 }
                 #[cfg(test)]
-                Ok(Action::ObserveRewind(tx)) => {
-                    tx.send(tests::Presentation::read(self)).unwrap();
-                    self.observer = Some(tx);
-                }
+                Ok(Action::ObserveRewind(tx)) => self.observer = Some(tx),
                 Ok(Action::Command(cmd, reply)) => {
                     if !matches!(cmd, Command::Get(_) | Command::Status | Command::Rewind(_)) {
                         self.stop_rewind();
@@ -1384,8 +1381,10 @@ impl Player {
                         self.repeat_rewind();
                     } else if let Some(m) = &mut self.movie
                         && m.preroll_pending()
+                        && let Some(display) = &mut self.display
+                        && m.reserve_preroll(display)
                     {
-                        m.preroll(self.display.as_mut().unwrap());
+                        m.preroll(display);
                     }
                 }
             }

@@ -1171,6 +1171,84 @@ fn deep_time_seek_checks_the_unindexed_tail_before_using_it() -> Result<(), Stri
 }
 
 #[test]
+#[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA, 30 fps, GOP 480"]
+fn paused_seek_can_prepare_the_previous_gop_and_cancel_on_forward_input() -> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let config = Config::default();
+    let limit = config.frame_limit_mib * 1024 * 1024;
+    let movie = &mut Movie::open(&path, &config, display)?;
+    let pts = |n: i64| ((n - 1) * 1_000_000 + 15) / 30;
+    let settle = || std::thread::sleep(Duration::from_millis(175));
+
+    movie.restore_position(pts(485), display)?;
+    settle();
+    assert!(!movie.preroll_pending());
+    let mut expected = Vec::new();
+    for n in 485..=496 {
+        if n != 485 {
+            movie.step(1, display)?;
+        }
+        expected.push((n, readback(display)?));
+    }
+    movie.seek(0, display)?;
+    movie.seek(pts(485), display)?;
+    settle();
+    for _ in 0..8 {
+        assert!(movie.preroll_pending());
+        assert!(!movie.preroll(display));
+    }
+    // A new keyframe separates the forward tail from the unfinished
+    // scan. Do not decode the preceding GOP just to resume playback.
+    movie.stop_reversing();
+    assert!(!movie.preroll_pending());
+    movie.step(1, display)?;
+    assert_eq!(movie.current().unwrap().us, pts(486));
+    assert!(readback(display)? == expected[1].1);
+
+    // Also prefer the new keyframe when the idle work is complete.
+    movie.seek(0, display)?;
+    movie.seek(pts(485), display)?;
+    let before = movie.history.extra_bytes();
+    settle();
+    idle(movie, display);
+    assert_eq!(movie.history.extra_bytes(), before);
+    movie.stop_reversing();
+    assert!(!movie.preroll_pending());
+    movie.step(1, display)?;
+    assert!(readback(display)? == expected[1].1);
+
+    movie.seek(0, display)?;
+    movie.seek(pts(496), display)?;
+    assert!(movie.reverse.retained() > 0);
+    let bytes = movie.history.extra_bytes();
+    settle();
+    idle(movie, display);
+    assert_eq!(movie.history.extra_bytes(), bytes);
+    assert_eq!(movie.current().unwrap().us, pts(496));
+    movie.prepare_rewind();
+    for n in (472..=496).rev() {
+        if n != 496 {
+            idle(movie, display);
+            movie.step(-1, display)?;
+        }
+        assert_eq!(movie.current().unwrap().us, pts(n));
+        assert!(movie.history.extra_bytes() <= limit);
+        if let Some((_, pixels)) = expected.pop() {
+            assert!(readback(display)? == pixels, "different image at {n}");
+        }
+    }
+    movie.seek(0, display)?;
+    movie.seek(pts(485), display)?;
+    movie.set_history_budget(0);
+    settle();
+    assert!(!movie.preroll_pending());
+    assert_eq!(movie.history.extra_bytes(), 0);
+    Ok(())
+}
+
+#[test]
 fn playback_can_step_back_into_the_reusable_surface_within_budget() -> Result<(), String> {
     let clip = Clip::generate("playback-spare", &["-c:v", "libopenh264", "-g", "100"]);
     let parent = Hidden::new()?;

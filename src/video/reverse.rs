@@ -3,7 +3,10 @@
 
 use super::{Frame, Movie, Presenter, Refill, Stamp};
 use crate::history::available_history;
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 // A larger user-selected history can cover the first GOP scan on slower GPUs.
 // Avoid borrowing additional decoder slices when that window is already large.
@@ -130,6 +133,15 @@ enum Input {
     Idle,
     Single,
     Continuous,
+    // A paused time jump just past a keyframe has little or no history.
+    // Allow one prefix scan after the user stops scrubbing.
+    Priming(Instant),
+}
+
+impl Input {
+    fn use_rewind_window(self) -> bool {
+        matches!(self, Self::Priming(_) | Self::Continuous)
+    }
 }
 
 #[derive(Default)]
@@ -600,7 +612,18 @@ impl Movie {
         if self.decoder.rewind_slots() >= 4
             && (5..=BORROW_WINDOW).contains(&self.history.capacity())
             && self.companion.is_none()
-            && self.prefix_exceeds(target, 240)
+            && (self.prefix_exceeds(target, 240) || {
+                // A jump can just cross the boundary of a long GOP.
+                let recent = self.keep_from(
+                    Stamp {
+                        us: target,
+                        repeat: 0,
+                    },
+                    None,
+                    LOOKAHEAD,
+                );
+                self.prefix_exceeds(recent.us, 240)
+            })
         {
             self.limit_slots(display, slots, true)
         } else if numbered {
@@ -610,8 +633,27 @@ impl Movie {
         }
     }
 
+    // The previous GOP may still dominate the first rewind after
+    // landing a few pictures past a new keyframe.
+    pub(super) fn prime_boundary(&mut self, display: &Presenter) {
+        let Some((anchor, None)) = self.rewind_anchor() else {
+            return;
+        };
+        if anchor.us <= 0
+            || self.prefix_exceeds(anchor.us, 120)
+            || (!self.reverse.lead.is_empty() && self.history.can_stage())
+        {
+            return;
+        }
+        let slots = self.limit_slots(display, self.decoder.rewind_slots(), true);
+        let from = self.keep_from(anchor, None, self.history.capacity() + slots);
+        if slots > 0 && self.prefix_exceeds(from.us, 240) {
+            self.reverse.input = Input::Priming(Instant::now() + Duration::from_millis(110));
+        }
+    }
+
     pub(super) fn rewind_slots(&self, display: &Presenter) -> usize {
-        if self.reverse.input == Input::Continuous {
+        if self.reverse.input.use_rewind_window() {
             self.limit_slots(display, self.decoder.rewind_slots(), true)
         } else {
             self.limit_slots(display, self.decoder.step_slots(), false)
@@ -645,6 +687,9 @@ impl Movie {
                 ..Reverse::default()
             };
         } else if self.history.capacity() != previous {
+            if matches!(self.reverse.input, Input::Priming(_)) {
+                self.reverse.input = Input::Idle;
+            }
             self.reverse.played.clear();
             self.reverse.lead.clear();
         }
@@ -688,7 +733,15 @@ impl Movie {
 
     // A deep scan can otherwise fill a whole driver queue before
     // the next draw. Smaller pools and short scans already bound it.
-    pub fn throttle_preroll(&self) -> bool {
+    pub fn reserve_preroll(&self, display: &mut Presenter) -> bool {
+        if self.throttle_preroll() && !display.reserve_decode() {
+            std::thread::sleep(Duration::from_micros(350));
+            return false;
+        }
+        true
+    }
+
+    fn throttle_preroll(&self) -> bool {
         !self.reverse.rejoin
             && self
                 .reverse
@@ -753,8 +806,22 @@ impl Movie {
         if self.reverse.rejoin {
             return self.reverse.scan.is_some();
         }
-        if self.reverse.input == Input::Idle {
-            return false;
+        match self.reverse.input {
+            Input::Idle => return false,
+            Input::Priming(at) => {
+                // Do not upload extra history or fill the output queue
+                // until the user actually asks to go backwards.
+                if self.reverse.ready
+                    || self.companion.is_some()
+                    || Instant::now() < at
+                    || self.reverse.scan.as_ref().is_some_and(|s| {
+                        s.at_anchor || s.last.is_some_and(|last| last >= s.borrow_from)
+                    })
+                {
+                    return false;
+                }
+            }
+            _ => (),
         }
         if let Some(scan) = &self.reverse.scan {
             // These slices already belong to the current window. Wait for
@@ -806,7 +873,13 @@ impl Movie {
                 self.prerolls += 1;
                 true
             }
-            Ok(false) => false,
+            Ok(false) => {
+                if matches!(self.reverse.input, Input::Priming(_)) && !self.preroll_pending() {
+                    self.reverse.input = Input::Idle;
+                    display.finish_preroll();
+                }
+                false
+            }
             Err(_) => {
                 self.history.cancel_stage();
                 self.reverse = Reverse {
@@ -880,7 +953,7 @@ impl Movie {
             scan
         } else {
             let slots = self.rewind_slots(display);
-            let accelerate = self.reverse.input == Input::Continuous && slots > 0;
+            let accelerate = self.reverse.input.use_rewind_window() && slots > 0;
             while self.reverse.lead.len() > slots {
                 self.reverse.lead.pop_front();
             }
@@ -940,6 +1013,15 @@ impl Movie {
                 scan.last = Some(scan.anchor);
             }
             self.reverse.rejoin = true;
+            // A forward request can arrive halfway through preparing
+            // the preceding GOP. Rejoin from a nearer indexed keyframe
+            // to avoid decoding across the whole boundary.
+            if let Some(tail) = self.history.last()
+                && let Some(key) = self.decoder.keyframe_hint(tail.us.saturating_sub(1))
+                && scan.last.is_some_and(|s| s.us < key)
+            {
+                self.reverse.scan = None;
+            }
         }
     }
 
@@ -1022,7 +1104,7 @@ impl Movie {
                 && (self.reverse.scan.is_some()
                     || !self.reverse.lead.is_empty()
                     || (count == 1
-                        && self.reverse.input == Input::Continuous
+                        && self.reverse.input.use_rewind_window()
                         && self.rewind_slots(display) > 0))
             {
                 while let Ok(done) = self.scan_one(display) {

@@ -186,6 +186,11 @@ impl Presenter {
         self.gpu.inspection_complete(submit).unwrap_or(true)
     }
 
+    /// Submit the last batch before pausing a speculative reverse scan.
+    pub fn finish_preroll(&mut self) {
+        self.gpu.finish_preroll();
+    }
+
     /// Reserve one video command during a long reverse scan. A full
     /// queue is a request to poll the player before trying again.
     pub fn reserve_decode(&mut self) -> bool {

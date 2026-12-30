@@ -420,16 +420,30 @@ fn measure_rewind_hold() {
     assert!((start..=latest).contains(&actual_start));
     assert_eq!(paused.position, pts(actual_start));
     let start = actual_start;
+    if let Ok(ms) = env::var("VCAT_REVERSE_PAUSE_MS") {
+        let pause = Duration::from_millis(ms.parse().unwrap());
+        let now = Instant::now();
+        while now.elapsed() < pause {
+            p.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
     let (tx, rx) = mpsc::channel();
     p.handle.tx.send(Action::ObserveRewind(tx)).unwrap();
+    let key = Instant::now();
+    p.handle.rewind(true);
     let baseline = rx.recv_timeout(LIMIT).expect("initial presentation");
     assert_eq!(baseline.position, expected(start));
     if from != "time" {
         assert_eq!(baseline.frame, Some(start));
     }
+    if env::var_os("VCAT_REVERSE_TRACE").is_some() {
+        eprintln!(
+            "start={start} frame={} gpu={} cache={}",
+            baseline.count, baseline.local, baseline.history
+        );
+    }
     let mut count = baseline.count;
-    let key = Instant::now();
-    p.handle.rewind(true);
     let mut points = Vec::new();
     for n in (start - steps..start).rev() {
         let deadline = Instant::now() + LIMIT;

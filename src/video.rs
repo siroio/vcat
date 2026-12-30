@@ -481,12 +481,13 @@ impl Movie {
         // A paused time jump deep into a long GOP can skip non-reference
         // pictures before the history window. Leave a further guard beyond
         // the borrowed outputs. Never skip while building the frame index.
-        let mut prune_before =
-            if kind == Refill::Inspect && slots > 0 && number.is_none() && target.repeat == 0 {
-                self.keep_from(target, None, capacity + slots + 7).us
-            } else {
-                0
-            };
+        let inspect =
+            kind == Refill::Inspect && slots > 0 && number.is_none() && target.repeat == 0;
+        let mut prune_before = if inspect {
+            self.keep_from(target, None, capacity + slots + 7).us
+        } else {
+            0
+        };
         'seek: loop {
             let mut cutoff = 0;
             let mut duration = 0;
@@ -593,6 +594,8 @@ impl Movie {
             if let Some(n) = number {
                 self.seed_tail(n);
             }
+        } else if inspect {
+            self.prime_boundary(display);
         }
         Ok(())
     }

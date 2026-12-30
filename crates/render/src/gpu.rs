@@ -547,6 +547,24 @@ impl Gpu {
         })))
     }
 
+    // An idle prefix scan has no flip to flush its last partial video
+    // batch. Submit it and the graphics queue before waiting for input,
+    // so the next tap need not submit old work on both engines.
+    pub fn finish_preroll(&mut self) {
+        if let Some((ctx, _)) = self
+            .video_batch
+            .as_ref()
+            .and_then(|batch| batch.sync.as_ref())
+        {
+            // SAFETY: submit without queuing a new event. The existing
+            // batch's event remains owned by the device.
+            unsafe { ctx.Flush1(D3D11_CONTEXT_TYPE_VIDEO, None) };
+        }
+        // As with the other speculative queries, the next real draw
+        // handles any device failure.
+        let _ = self.finish_inspection(false);
+    }
+
     pub fn reserve_decode(&mut self) -> bool {
         self.video_batch
             .get_or_insert_with(|| VideoBatch::new(&self.context))

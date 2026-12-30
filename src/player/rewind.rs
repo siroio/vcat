@@ -131,8 +131,7 @@ impl Rewind {
     }
 
     fn scan_one(&mut self, movie: &mut Movie, display: &mut Presenter, now: Instant) -> bool {
-        if movie.throttle_preroll() && !display.reserve_decode() {
-            std::thread::sleep(Duration::from_micros(350));
+        if !movie.reserve_preroll(display) {
             return false;
         }
         if self.first {
@@ -168,11 +167,12 @@ impl Rewind {
                 Duration::from_millis(70),
             )
         };
-        // A short handoff after playback can run out of cached pictures
-        // in a very long GOP. Share the cost beyond 300 source pictures,
-        // capped at 900 ms in total and 240 ms on any individual flip.
+        // A very long GOP can outlast the remaining history. Share up
+        // to 900 ms among the cached pictures. With only one left, split
+        // the remaining work between that flip and the window change.
         let extra = per_picture * depth.saturating_sub(300).min(180) / n;
-        late < limit.max(extra.min(Duration::from_millis(240)))
+        let cap = if n == 1 { 650 } else { 240 };
+        late < limit.max(extra.min(Duration::from_millis(cap)))
     }
 
     // Prioritize a sustained hold over competing normal work. Leave taps
@@ -251,6 +251,13 @@ impl Player {
     pub(super) fn start_rewind(&mut self) -> Answer {
         if self.rewind.is_some() {
             return Ok(String::new());
+        }
+        // Sample on the player thread immediately before the first step.
+        // A pending seek can still present between arming the observer
+        // and processing the press. That flip belongs to the setup.
+        #[cfg(test)]
+        if let Some(tx) = &self.observer {
+            tx.send(super::tests::Presentation::read(self)).unwrap();
         }
         self.rewind = Some(Rewind::new(Instant::now(), self.config.backstep_rate));
         self.rewind_one()
@@ -428,6 +435,8 @@ fn an_expensive_prefix_shares_time_even_with_a_short_playback_history() {
     assert!(hold.wait_for_scan(late, 2, Some((3, 470))));
     assert!(!hold.wait_for_scan(late, 5, Some((20, 470))));
     assert!(!hold.wait_for_scan(Duration::from_millis(240), 1, Some((2, u32::MAX))));
+    assert!(hold.wait_for_scan(Duration::from_millis(350), 1, Some((1, 480))));
+    assert!(!hold.wait_for_scan(Duration::from_millis(650), 1, Some((1, 480))));
     assert!(!hold.wait_for_scan(late, 1, None));
     hold.switched = true;
     assert!(!hold.wait_for_scan(late, 1, Some((2, 470))));
