@@ -1431,6 +1431,39 @@ fn restoring_a_checked_keyframe_does_not_scan_the_previous_gop() -> Result<(), S
         }
     }
     drop(reference);
+
+    // The index can stop exactly at the keyframe. Check the preceding
+    // packets even when there is no indexed successor yet.
+    let mut partial = FrameIndex::default();
+    partial.request(&path, Target::Number(481), false)?;
+    wait_index(&mut partial)?;
+    assert_eq!(partial.len(), 481);
+    partial.cancel();
+    let (us, occurrence) = partial.time(481).unwrap();
+    for numbered in [false, true] {
+        let mut movie = Movie::open(&path, &config, display)?;
+        let i = if numbered {
+            movie.seek_with_index(us, occurrence, Some(481), Some(&partial), display)?;
+            at(&movie, 481, us, occurrence);
+            2
+        } else {
+            movie.seek(pts(481), display)?;
+            expected.iter().position(|(s, _)| s.us >= pts(481)).unwrap()
+        };
+        if regular {
+            assert_eq!(movie.history.before(), 0);
+            assert_eq!(movie.prefix.len(), 1);
+        }
+        assert_eq!(movie.current().unwrap().stamp(), expected[i].0);
+        assert!(readback(display)? == expected[i].1);
+        movie.step(1, display)?;
+        assert!(readback(display)? == expected[i + 1].1);
+        movie.step(-2, display)?;
+        assert_eq!(movie.current().unwrap().stamp(), expected[i - 1].0);
+        assert!(readback(display)? == expected[i - 1].1);
+        assert!(movie.history.extra_bytes() <= config.frame_limit_mib * 1024 * 1024);
+    }
+
     for n in [481, 482] {
         let (decoder, first) = Movie::read_first(&path, config.hwdec, display.decoder_device())?;
         let movie = &mut Movie::from_first(decoder, first, &config, Some(pts(n)), display)?;
@@ -1510,8 +1543,10 @@ fn saved_position_checks_the_tail_before_pruning_a_long_gop() -> Result<(), Stri
         }
         assert_eq!(
             matches!(
-                reference.decoder.seek_resume(pts(10), pts(0), pts(-7))?,
-                ResumeSeek::Prune
+                reference
+                    .decoder
+                    .seek_checked(pts(10) - 1, pts(0)..=pts(10), pts(-7))?,
+                CheckedSeek::Prune
             ),
             regular
         );
@@ -1552,6 +1587,53 @@ fn saved_position_checks_the_tail_before_pruning_a_long_gop() -> Result<(), Stri
                     assert!(movie.history.extra_bytes() <= budget * 1024 * 1024);
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA H.264 or HEVC, B frames, 30 fps, GOP 480"]
+fn unindexed_time_seek_can_start_in_the_first_or_last_gop() -> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let config = Config::default();
+    for start in [460_i64, 940] {
+        let pts = |n: i64| fixture_time(&path, start + n);
+        let mut reference = Movie::open(&path, &config, display)?;
+        reference.seek_to(pts(0), 0, None, Refill::Playback, display)?;
+        let mut expected = Vec::new();
+        let mut regular = true;
+        for n in 0..=11 {
+            if n > 0 {
+                reference.step(1, display)?;
+            }
+            let stamp = reference.current().unwrap().stamp();
+            regular &= stamp.us == pts(n) && stamp.repeat == 0;
+            expected.push((stamp, readback(display)?));
+        }
+        drop(reference);
+        for offset in [0, -10_000] {
+            let mut movie = Movie::open(&path, &config, display)?;
+            movie.seek(pts(10) + offset, display)?;
+            let mut pruned = movie.reverse.pruned_lead();
+            assert_eq!(pruned, regular);
+            assert_eq!(movie.current().unwrap().us, pts(10));
+            for (n, (stamp, pixels)) in expected.iter().enumerate().take(11).rev() {
+                if n != 10 {
+                    movie.step(-1, display)?;
+                }
+                let sample = movie.current().unwrap();
+                assert_eq!(sample.stamp(), *stamp);
+                assert!(readback(display)? == *pixels);
+                pruned |= sample.pruned;
+                assert!(movie.history.extra_bytes() <= config.frame_limit_mib * 1024 * 1024);
+            }
+            assert_eq!(pruned, regular);
+            movie.step(11, display)?;
+            assert_eq!(movie.current().unwrap().stamp(), expected[11].0);
+            assert!(readback(display)? == expected[11].1);
         }
     }
     Ok(())

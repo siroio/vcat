@@ -41,7 +41,7 @@ unsafe extern "C" {
         seek_us: i64,
         min_key_us: i64,
         limit_us: i64,
-        saved_us: i64,
+        guard_us: i64,
     ) -> i64;
     fn vcat_previous_tick(decoder: *mut c_void, us: i64, duration_us: i64) -> i64;
     fn vcat_clean_keyframe(frame: *const Frame) -> c_int;
@@ -376,55 +376,41 @@ impl Decoder {
         }
     }
 
-    /// Verify that the first keyframe does not share its PTS with a
-    /// preceding picture before including it in a paused jump's history.
-    pub fn seek_boundary(
+    /// Check the previous samples before retaining an adjacent keyframe
+    /// or skipping distant non-reference pictures. Only a decoded key
+    /// matching both the packet and requested PTS can be used directly.
+    pub fn seek_checked(
         &mut self,
-        time_us: i64,
-        window: std::ops::Range<i64>,
-    ) -> Result<Option<SeekBoundary>, String> {
-        let key = self.check_tail(time_us, window, None);
-        self.seek(time_us)?;
-        Ok(key.map(SeekBoundary))
-    }
-
-    /// Restore a saved PTS without assuming it belongs to a unique picture.
-    /// Test an adjacent key first, then the dependency cutoff. Do not use
-    /// the nominal key until it also matches the decoded picture.
-    pub fn seek_resume(
-        &mut self,
-        saved_us: i64,
-        keep_from_us: i64,
+        start_us: i64,
+        history: std::ops::RangeInclusive<i64>,
         cutoff_us: i64,
-    ) -> Result<ResumeSeek, String> {
-        let before = saved_us.saturating_sub(1).max(0);
-        let nearby = keep_from_us..saved_us.saturating_add(1);
-        if let Some(key) = self.check_tail(saved_us, nearby, None).map(SeekBoundary) {
-            if self.keyframe_hint(saved_us) != Some(saved_us) {
-                self.seek(before)?;
-                return Ok(ResumeSeek::Full(Some(key)));
+    ) -> Result<CheckedSeek, String> {
+        let (keep_from_us, target_us) = history.into_inner();
+        let nearby = keep_from_us..target_us.saturating_add(1);
+        if let Some(key) = self.check_tail(target_us, nearby, None).map(SeekBoundary) {
+            if self.keyframe_hint(target_us) != Some(target_us) {
+                self.seek(start_us)?;
+                return Ok(CheckedSeek::Start(Some(key)));
             }
-            if self.seek(saved_us).is_ok()
+            if self.seek(target_us).is_ok()
                 && let Ok(Some(frame)) = self.next_frame()
-                && frame.pts_us == saved_us
+                && frame.pts_us == target_us
                 && key.matches(&frame)
             {
-                return Ok(ResumeSeek::Exact(frame));
+                return Ok(CheckedSeek::Exact(frame));
             }
-            self.seek(before)?;
-            return Ok(ResumeSeek::Full(None));
+            self.seek(start_us)?;
+            return Ok(CheckedSeek::Start(None));
         }
-        // Avoid a second long scan on a known gap or duplicate PTS.
-        // The caller must still verify the decoded tail.
         let prune = cutoff_us > 0
             && self
-                .check_tail(before, 0..cutoff_us, Some(saved_us))
+                .check_tail(start_us, 0..cutoff_us, Some(target_us))
                 .is_some();
-        self.seek(before)?;
+        self.seek(start_us)?;
         Ok(if prune {
-            ResumeSeek::Prune
+            CheckedSeek::Prune
         } else {
-            ResumeSeek::Full(None)
+            CheckedSeek::Start(None)
         })
     }
 
@@ -433,7 +419,7 @@ impl Decoder {
         &mut self,
         time_us: i64,
         window: std::ops::Range<i64>,
-        saved: Option<i64>,
+        guard: Option<i64>,
     ) -> Option<i64> {
         // SAFETY: this video decoder exclusively owns the open demuxer.
         let end = unsafe {
@@ -442,7 +428,7 @@ impl Decoder {
                 time_us,
                 window.start,
                 window.end,
-                saved.unwrap_or(0),
+                guard.unwrap_or(0),
             )
         };
         (end >= 0).then_some(end)
@@ -560,10 +546,10 @@ impl Decoder {
     }
 }
 
-/// A verified starting point for resuming from a timestamp.
-pub enum ResumeSeek {
+/// The permitted shortcut after a timestamp or saved-position seek.
+pub enum CheckedSeek {
     Exact(Frame),
-    Full(Option<SeekBoundary>),
+    Start(Option<SeekBoundary>),
     Prune,
 }
 

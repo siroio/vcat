@@ -530,11 +530,11 @@ static int matroska_cues(Input *d) {
 }
 
 // Check a bounded run of samples without decoding. At a keyframe, rule
-// out a shared PTS from the preceding GOP. On resume, check the saved PTS
+// out a shared PTS from the preceding GOP. On a deep jump, check the target
 // and the whole guard before starting an expensive dependency scan.
 // The caller must seek again, including on failure.
 int64_t vcat_check_tail(Input *d, int64_t seek_us, int64_t min_key_us,
-                        int64_t limit_us, int64_t saved_us) {
+                        int64_t limit_us, int64_t guard_us) {
     enum { CHECK = 32, REORDER = 16, GUARD = 24 };
     AVStream *s = d->stream;
     AVRational tb = s->time_base;
@@ -547,16 +547,24 @@ int64_t vcat_check_tail(Input *d, int64_t seek_us, int64_t min_key_us,
     if (mkv && matroska_cues(d) < 2)
         return -1;
     int64_t key_us = vcat_keyframe_before(d, seek_us);
-    if (key_us < 0 || (!saved_us && key_us == 0) || key_us < min_key_us || key_us >= limit_us)
+    if (key_us < 0 || (!guard_us && key_us == 0) || key_us < min_key_us || key_us >= limit_us)
         return -1;
-    int resume = saved_us > 0;
-    int64_t time_us = resume ? saved_us : seek_us;
+    int guard = guard_us > 0;
+    // The target may be between pictures. Probe around the nearest
+    // nominal frame, then verify decoded timestamps at the actual target.
+    int64_t probe = 0;
+    if (guard) {
+        int64_t slot = av_rescale_q(guard_us, AV_TIME_BASE_Q, d->frame_period);
+        probe = av_rescale_q(slot, d->frame_period, tb);
+        if (slot <= 0 || probe <= 0)
+            return -1;
+    }
     int64_t tick = av_rescale_q(1, d->frame_period, tb);
     int64_t k, end, from;
     if (mkv) {
         // Cues locate keyframes only. Ask for a non-key landing and
         // reject the sample if the demuxer lands too far back.
-        end = (resume ? saved_us : key_us) / 1000;
+        end = guard ? probe : key_us / 1000;
         k = matroska_tick(d, end);
         if (k < CHECK + delay)
             return -1;
@@ -567,9 +575,9 @@ int64_t vcat_check_tail(Input *d, int64_t seek_us, int64_t min_key_us,
             av_compare_ts(tick, tb, 1, AV_TIME_BASE_Q) < 0 ||
             av_compare_ts(tick, tb, 1, d->frame_period))
             return -1;
-        int64_t target = av_rescale_q_rnd(time_us, AV_TIME_BASE_Q, tb,
-                                          resume ? AV_ROUND_NEAR_INF : AV_ROUND_DOWN);
-        int flags = AVSEEK_FLAG_BACKWARD | (resume ? AVSEEK_FLAG_ANY : 0);
+        int64_t target = guard ? probe : av_rescale_q_rnd(seek_us, AV_TIME_BASE_Q, tb,
+                                                           AV_ROUND_DOWN);
+        int flags = AVSEEK_FLAG_BACKWARD | (guard ? AVSEEK_FLAG_ANY : 0);
         k = av_index_search_timestamp(s, target, flags);
         if (k < CHECK + delay)
             return -1;
@@ -577,7 +585,7 @@ int64_t vcat_check_tail(Input *d, int64_t seek_us, int64_t min_key_us,
         end = k * tick;
         const AVIndexEntry *entry = avformat_index_get_entry(s, (int)k);
         if (!entry || entry->timestamp != end || entry->pos < 0 ||
-            (!resume && !(entry->flags & AVINDEX_KEYFRAME)))
+            (!guard && !(entry->flags & AVINDEX_KEYFRAME)))
             return -1;
         int64_t end_pos = entry->pos;
         const AVIndexEntry *start = avformat_index_get_entry(s, (int)k - CHECK);
@@ -585,14 +593,14 @@ int64_t vcat_check_tail(Input *d, int64_t seek_us, int64_t min_key_us,
             return -1;
         from = end - CHECK * tick;
     }
-    if (resume && av_rescale_q(end, tb, AV_TIME_BASE_Q) != time_us)
+    if (guard && end != probe)
         return -1;
     if (av_seek_frame(d->file, s->index, from, AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_ANY) < 0)
         return -1;
 
     // Bit zero represents the endpoint. A non-key reference can precede
     // earlier B pictures in decode order, so wait for the entire guard.
-    const uint64_t tail = (UINT64_C(1) << (1 + (resume ? GUARD : REORDER))) - 1;
+    const uint64_t tail = (UINT64_C(1) << (1 + (guard ? GUARD : REORDER))) - 1;
     uint64_t seen = 0;
     int64_t result = -1;
     int64_t i = k - CHECK, last_pos = -1;
@@ -623,7 +631,7 @@ int64_t vcat_check_tail(Input *d, int64_t seek_us, int64_t min_key_us,
         int64_t slot = mkv ? matroska_tick(d, p->pts) : p->pts / tick;
         if (slot < 0 || k - slot > CHECK + REORDER || slot - k > REORDER)
             break;
-        if (!resume && (slot > k || (!mkv && (i == k) != (slot == k)) ||
+        if (!guard && (slot > k || (!mkv && (i == k) != (slot == k)) ||
                         (slot == k && !(p->flags & AV_PKT_FLAG_KEY))))
             break;
         if (slot <= k) {
@@ -635,7 +643,7 @@ int64_t vcat_check_tail(Input *d, int64_t seek_us, int64_t min_key_us,
                 result = end;
                 break;
             }
-            if (!resume && slot == k)
+            if (!guard && slot == k)
                 break;
         }
         ++i;

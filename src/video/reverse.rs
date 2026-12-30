@@ -157,7 +157,7 @@ pub(super) struct Reverse {
     scan: Option<Scan>,
     ready: bool,
     rejoin: bool,
-    restored_key: Option<Stamp>,
+    exact_key: Option<Stamp>,
     lead: VecDeque<Deferred>,
 }
 
@@ -696,18 +696,9 @@ impl Movie {
         }
     }
 
-    // A direct resume at a checked keyframe has no predecessor in
-    // history. Prepare only if still paused after the scrub delay.
-    pub(super) fn prime_restored_key(&mut self, target: Stamp, display: &Presenter) {
-        self.prime_boundary(display);
-        if matches!(self.reverse.input, Input::Priming(_)) {
-            self.reverse.restored_key = Some(target);
-        }
-    }
-
     // The previous GOP may still dominate the first rewind after
     // landing a few pictures past a new keyframe.
-    pub(super) fn prime_boundary(&mut self, display: &Presenter) {
+    pub(super) fn prime_boundary(&mut self, display: &Presenter, exact_key: Option<Stamp>) {
         let Some((anchor, number)) = self.rewind_anchor() else {
             return;
         };
@@ -721,6 +712,7 @@ impl Movie {
         let slots = self.limit_slots(display, self.decoder.rewind_slots(), true);
         let from = self.keep_from(anchor, number, self.history.capacity() + slots);
         if slots > 0 && self.prefix_exceeds(from.us, Self::LONG_PREFIX) {
+            self.reverse.exact_key = exact_key;
             self.reverse.input = Input::Priming(Instant::now() + Duration::from_millis(110));
         }
     }
@@ -1110,7 +1102,7 @@ impl Movie {
         let tail = self.history.last().ok_or("No forward history")?.stamp();
         // A verified keyframe has no earlier picture at the same time.
         // Rejoin there even if the preceding GOP is only partly decoded.
-        let exact = self.reverse.restored_key.take() == Some(tail);
+        let exact = self.reverse.exact_key.take() == Some(tail);
         if exact || self.reverse.scan.is_none() {
             self.decoder.seek(if exact {
                 tail.us

@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 use vcat_controls::{Config, Track};
-use vcat_decode::{Decoder, Frame, ResumeSeek, Source};
+use vcat_decode::{CheckedSeek, Decoder, Frame, Source};
 use vcat_render::{Delivery, Picture, Presenter};
 use windows::{Win32::Graphics::Direct3D11::ID3D11Device, core::Interface};
 
@@ -509,12 +509,14 @@ impl Movie {
         // the borrowed outputs. Numbered jumps need a complete index to the
         // target so the entire retained tail can be checked against it.
         let inspect = long_jump && slots > 0 && target.repeat == 0;
-        let mut resume = matches!(kind, Refill::Resume)
+        let resume = matches!(kind, Refill::Resume)
             && !known_unique
             && self.decoder.hardware()
             && self.near_long_gop(target.us);
+        let mut exact_key = None;
+        let mut check = resume || inspect;
         let mut prune_before = if (resume && self.long_prunable_seek(target.us))
-            || (inspect && (number.is_none() || index.is_some()))
+            || (inspect && self.decoder.can_prune() && (number.is_none() || index.is_some()))
         {
             self.keep_from(target, None, capacity + slots + 7).us
         } else {
@@ -527,25 +529,31 @@ impl Movie {
             let mut cutoff = 0;
             let mut duration = 0;
             self.pending = None;
-            let checked_key = if inspect && index.is_none() {
-                self.decoder.seek_boundary(start, keep_from.us..target.us)?
-            } else if std::mem::take(&mut resume) {
-                match self
-                    .decoder
-                    .seek_resume(target.us, keep_from.us, prune_before)?
-                {
-                    ResumeSeek::Exact(frame) => {
+            let checked_key = if std::mem::take(&mut check) {
+                // A partial index verifies earlier pictures, but may end
+                // at the requested keyframe. Ask the demuxer only about
+                // that timestamp. Matroska may load its cues at this seek.
+                let checked = if index.is_some() {
+                    self.decoder.seek_checked(start, target.us..=target.us, 0)?
+                } else {
+                    self.decoder
+                        .seek_checked(start, keep_from.us..=target.us, prune_before)?
+                };
+                match checked {
+                    CheckedSeek::Exact(frame) => {
                         self.history.clear();
                         self.next_number = self.known_number(target);
                         self.append(frame, display)?;
-                        self.prime_restored_key(target, display);
+                        exact_key = Some(target);
                         break;
                     }
-                    ResumeSeek::Full(key) => {
-                        prune_before = 0;
+                    CheckedSeek::Start(key) => {
+                        if index.is_none() {
+                            prune_before = 0;
+                        }
                         key
                     }
-                    ResumeSeek::Prune => None,
+                    CheckedSeek::Prune => None,
                 }
             } else {
                 self.decoder.seek(start)?;
@@ -607,9 +615,7 @@ impl Movie {
                     && start > 0
                     && stamp.us < prune_before
                     && (index.is_some()
-                        || (matches!(kind, Refill::Resume)
-                            && stamp.us == 0
-                            && self.prefix.len() == 1)
+                        || (stamp.us == 0 && self.prefix.len() == 1)
                         || (stamp.us > 0 && self.prefix.last().is_none_or(|p| *p < stamp.us)))
                 {
                     cutoff = std::mem::take(&mut prune_before);
@@ -673,8 +679,8 @@ impl Movie {
                 self.seed_tail(n);
             }
         }
-        if inspect {
-            self.prime_boundary(display);
+        if inspect || exact_key.is_some() {
+            self.prime_boundary(display, exact_key);
         }
         Ok(())
     }
