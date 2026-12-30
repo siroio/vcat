@@ -1128,6 +1128,49 @@ fn late_playback_keeps_the_previous_gop_across_the_keyframe() -> Result<(), Stri
 }
 
 #[test]
+#[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA H.264 or HEVC, B frames, 30 fps, GOP 480"]
+fn deep_time_seek_checks_the_unindexed_tail_before_using_it() -> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let movie = &mut Movie::open(&path, &Config::default(), display)?;
+    let pts = |n: i64| ((n - 1) * 1_000_000 + 15) / 30;
+    // Use the unpruned resume path and advance in presentation order.
+    // Test both CFR and a file with a gap or duplicate PTS at picture 943.
+    movie.restore_position(pts(940), display)?;
+    let mut expected = Vec::new();
+    let mut regular = true;
+    for n in 940..=950 {
+        if n != 940 {
+            movie.step(1, display)?;
+        }
+        let stamp = movie.current().unwrap().stamp();
+        regular &= stamp.us == pts(n) && stamp.repeat == 0;
+        expected.push((stamp, readback(display)?));
+    }
+    assert_eq!(movie.current().unwrap().us, pts(950));
+    movie.seek(0, display)?;
+    movie.seek(pts(950), display)?;
+    assert!(movie.reverse.retained() > 0);
+    assert_eq!(movie.reverse.pruned_lead(), regular);
+    for (n, (stamp, pixels)) in (940..=950).rev().zip(expected.into_iter().rev()) {
+        if n != 950 {
+            movie.step(-1, display)?;
+        }
+        assert_eq!(movie.current().unwrap().stamp(), stamp);
+        assert!(readback(display)? == pixels, "different image at {n}");
+    }
+
+    movie.seek(0, display)?;
+    movie.step(949, display)?;
+    movie.seek(0, display)?;
+    movie.seek(pts(950), display)?;
+    assert_eq!(movie.current().unwrap().number, Some(950));
+    assert!(!movie.reverse.pruned_lead());
+    Ok(())
+}
+
+#[test]
 fn playback_can_step_back_into_the_reusable_surface_within_budget() -> Result<(), String> {
     let clip = Clip::generate("playback-spare", &["-c:v", "libopenh264", "-g", "100"]);
     let parent = Hidden::new()?;

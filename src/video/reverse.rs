@@ -164,6 +164,11 @@ impl Reverse {
     }
 
     #[cfg(test)]
+    pub(super) fn pruned_lead(&self) -> bool {
+        self.lead.iter().any(|item| item.frame.pruned_prefix())
+    }
+
+    #[cfg(test)]
     pub(super) fn retained(&self) -> usize {
         self.played.len() + self.lead.len() + self.scan.as_ref().map_or(0, |scan| scan.lead.len())
     }
@@ -549,6 +554,20 @@ impl Movie {
         while recent.len() > slots {
             recent.pop_front();
         }
+    }
+
+    // An unindexed jump must prove that the retained suffix is contiguous.
+    // A gap, ambiguous PTS, EOF or a decoder error requires a full reread.
+    pub(super) fn guarded_dependency(
+        &mut self,
+        previous: Option<Stamp>,
+        cutoff: i64,
+        duration: i64,
+    ) -> Option<Frame> {
+        let frame = self.decoder.next_dependency(cutoff).ok()??;
+        let stamp = Stamp::next(previous, frame.pts_us);
+        (!frame.pruned_prefix() || consecutive_after_cutoff(previous, stamp, cutoff, duration))
+            .then_some(frame)
     }
 
     fn prefix_exceeds(&self, target: i64, count: u32) -> bool {

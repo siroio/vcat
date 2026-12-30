@@ -478,22 +478,60 @@ impl Movie {
             (if before { keep_from.us } else { target.us }).saturating_sub(1)
         }
         .max(0);
-        loop {
+        // A paused time jump deep into a long GOP can skip non-reference
+        // pictures before the history window. Leave a further guard beyond
+        // the borrowed outputs. Never skip while building the frame index.
+        let mut prune_before =
+            if kind == Refill::Inspect && slots > 0 && number.is_none() && target.repeat == 0 {
+                self.keep_from(target, None, capacity + slots + 7).us
+            } else {
+                0
+            };
+        'seek: loop {
+            let mut cutoff = 0;
+            let mut duration = 0;
             self.pending = None;
             self.decoder.seek(start)?;
             self.history.clear();
             let mut previous = None;
             let mut distant: Option<(Frame, Option<u64>, usize)> = None;
             let mut partial = None;
-            while let Some(frame) = self.decoder.next_frame()? {
+            loop {
+                let frame = if cutoff > 0 {
+                    let Some(frame) = self.guarded_dependency(previous, cutoff, duration) else {
+                        // The cutoff was consumed. Retry once from the same
+                        // keyframe with every packet and no speculative tail.
+                        self.reverse = Reverse::default();
+                        continue 'seek;
+                    };
+                    frame
+                } else if let Some(frame) = self.decoder.next_frame()? {
+                    frame
+                } else {
+                    break;
+                };
                 let stamp = Stamp::next(previous, frame.pts_us);
+                duration = frame.duration_us;
+                // The pruned scan can submit pictures much faster than the
+                // video engine consumes them. Bound the driver's temporary
+                // queue as we already do during a sustained rewind.
+                if frame.pruned_prefix() {
+                    while !display.reserve_decode() {
+                        std::thread::sleep(Duration::from_micros(350));
+                    }
+                }
                 if previous.is_none() && start > 0 && stamp.us > 0 && stamp.us < target.us {
                     // The first keyframe may start partway through a PTS
                     // group. Don't extend the prefix from a guessed ordinal.
                     self.next_number = None;
                     partial = Some(stamp.us);
-                } else if previous.is_none()
-                    || previous.is_some_and(|prev| partial == Some(prev.us) && prev.us != stamp.us)
+                    if stamp.us < prune_before && self.prefix.last().is_none_or(|p| *p < stamp.us) {
+                        cutoff = std::mem::take(&mut prune_before);
+                    }
+                } else if cutoff == 0
+                    && (previous.is_none()
+                        || previous
+                            .is_some_and(|prev| partial == Some(prev.us) && prev.us != stamp.us))
                 {
                     self.next_number = self.known_number(stamp);
                 }
@@ -505,6 +543,7 @@ impl Movie {
                 if let Some(prior) = distant.take()
                     && partial != Some(prior.0.pts_us)
                     && slots > 0
+                    && (cutoff == 0 || prior.0.pts_us >= cutoff)
                 {
                     self.reverse
                         .defer(prior, stamp, slots.min(self.decoder.step_slots()));
