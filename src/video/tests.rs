@@ -135,6 +135,32 @@ fn remove_test_cache(dir: &Path) {
 }
 
 #[test]
+fn opening_with_a_saved_position_presents_only_the_selected_picture() -> Result<(), String> {
+    let clip = Clip::generate("saved-start", &["-c:v", "ffv1", "-g", "25"]);
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let config = Config::default();
+    for (saved, expected) in [
+        (Some(1_040_000), 1_040_000),
+        (None, 0),
+        (Some(9_000_000), 0),
+    ] {
+        let (decoder, first) = Movie::read_first(&clip.0, false, display.decoder_device())?;
+        let before = display.present_count()?;
+        let movie = Movie::from_first(decoder, first, &config, saved, display)?;
+        assert_eq!(movie.current().unwrap().us, expected);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while display.present_pending() {
+            assert!(Instant::now() < deadline, "pending presentation");
+            display.pump()?;
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(display.present_count()?.wrapping_sub(before), 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn index_matches_decoded_order_and_resumes_in_a_duplicate_group() -> Result<(), String> {
     for (name, options) in [
         ("h264", &["-c:v", "libopenh264", "-g", "50"][..]),

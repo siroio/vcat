@@ -773,11 +773,19 @@ impl Player {
         self.caption.clear();
         // Keep the second D3D device, video child and swap chain off the idle
         // startup path. The GPUI thread owns hwnd and keeps pumping messages.
+        let resume = |path: &std::path::Path| {
+            if !auto && self.config.resume {
+                self.positions.lookup(path)
+            } else {
+                None
+            }
+        };
         let mut initial = None;
         if self.display.is_none() {
             let probe = if matches!(self.parent, Parent::Waiting(_)) {
                 let path = self.playlist.as_ref().ok_or("no playlist")?.current();
-                let source = vcat_decode::Source::probe(path);
+                // Read the saved position alongside the file probe, while GPUI starts.
+                let source = vcat_decode::Source::probe(path).map(|input| (input, resume(path)));
                 self.parent.receive(&mut self.video_rect)?;
                 Some(source)
             } else {
@@ -786,8 +794,9 @@ impl Player {
             let prepared = Presenter::prepare()?;
             // Preserve the normal playlist skip policy for probe and decode errors.
             if let Some(source) = probe {
-                initial = Some(source.and_then(|source| {
+                initial = Some(source.and_then(|(source, saved)| {
                     Movie::decode_first(source, self.config.hwdec, prepared.decoder_device())
+                        .map(|(decoder, first)| (decoder, first, saved))
                 }));
             }
             let hwnd = self.parent.wait(&mut self.video_rect)?;
@@ -803,10 +812,11 @@ impl Player {
         display.set_native_hdr(self.config.native_hdr)?;
         let list = self.playlist.as_mut().ok_or("no playlist")?;
         let wrap = auto && self.config.repeat == vcat_controls::Repeat::All;
-        let (decoder, first) = loop {
+        let (decoder, first, saved) = loop {
             let path = list.current();
             match initial.take().unwrap_or_else(|| {
                 Movie::read_first(path, self.config.hwdec, display.decoder_device())
+                    .map(|(decoder, first)| (decoder, first, resume(path)))
             }) {
                 Ok(source) => break source,
                 Err(reason) => {
@@ -829,19 +839,14 @@ impl Player {
             }
         };
         let path = list.current();
-        let movie = self
-            .movie
-            .insert(Movie::from_first(decoder, first, &self.config, display)?);
+        let movie = self.movie.insert(Movie::from_first(
+            decoder,
+            first,
+            &self.config,
+            saved,
+            display,
+        )?);
         movie.review_mode = self.dock == Dock::Review;
-        if !auto
-            && self.config.resume
-            && let Some(pos) = self.positions.lookup(path)
-            && movie.decoder.duration_us().is_none_or(|d| pos < d)
-            && let Err(e) = movie.restore_position(pos, display)
-        {
-            eprintln!("Resume: {e}");
-            movie.seek(0, display)?;
-        }
         // Submit the first image without waiting for the UI's next poll.
         // Its exact caption/layout bounds will be reconciled in View::render.
         if let Some((top, w, h)) = self.video_rect {

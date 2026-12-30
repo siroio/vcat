@@ -93,7 +93,7 @@ pub struct Movie {
 impl Movie {
     pub fn open(path: &Path, config: &Config, display: &mut Presenter) -> Result<Self, String> {
         let (decoder, first) = Self::read_first(path, config.hwdec, display.decoder_device())?;
-        Self::from_first(decoder, first, config, display)
+        Self::from_first(decoder, first, config, None, display)
     }
 
     /// Only failures up to the first decoded picture can be skipped by the
@@ -136,6 +136,7 @@ impl Movie {
         decoder: Decoder,
         first: Frame,
         config: &Config,
+        saved: Option<i64>,
         display: &mut Presenter,
     ) -> Result<Self, String> {
         let audio_tracks = decoder.audio_tracks().into();
@@ -163,7 +164,16 @@ impl Movie {
             ended: false,
         };
         movie.append(first, display)?;
-        movie.show(display)?;
+        // Establish the image layout and prefix with frame one, but only
+        // submit the picture selected by a valid resume position.
+        if let Some(pos) = saved.filter(|&us| movie.decoder.duration_us().is_none_or(|d| us < d)) {
+            if let Err(e) = movie.restore_position(pos, display) {
+                eprintln!("Resume: {e}");
+                movie.seek(0, display)?;
+            }
+        } else {
+            movie.show(display)?;
+        }
         Ok(movie)
     }
 
