@@ -55,7 +55,19 @@ impl Rewind {
         // grace period. Otherwise extend only while measured progress says
         // the current window would empty before the scan can finish.
         let deadline = if self.first && pending {
-            let grace = if movie.history.before() <= 1 {
+            // Immediately past a keyframe, the entire preceding GOP can
+            // fall on the first uncached step. Share that wait with the
+            // first repeat while the press is still interruptible.
+            let shallow = movie.history.before();
+            let grace = if (1..=3).contains(&shallow)
+                && now >= self.next
+                && movie.rewind_depth() > 300
+                && self.scan_started.is_some_and(|at| {
+                    // Cancel the 20% drawing reserve for this estimate.
+                    movie.needs_rewind_headroom(now - at, (now - self.next) * 5 / 4)
+                }) {
+                500
+            } else if shallow <= 1 {
                 120
             } else if now >= self.next
                 && self
@@ -171,8 +183,7 @@ impl Rewind {
         // to 900 ms among the cached pictures. With only one left, split
         // the remaining work between that flip and the window change.
         let extra = per_picture * depth.saturating_sub(300).min(180) / n;
-        let cap = if n == 1 { 650 } else { 240 };
-        late < limit.max(extra.min(Duration::from_millis(cap)))
+        late < limit.max(extra.min(Duration::from_millis(650)))
     }
 
     // Prioritize a sustained hold over competing normal work. Leave taps
@@ -434,7 +445,10 @@ fn an_expensive_prefix_shares_time_even_with_a_short_playback_history() {
     assert!(hold.wait_for_scan(late, 5, Some((7, 470))));
     assert!(hold.wait_for_scan(late, 2, Some((3, 470))));
     assert!(!hold.wait_for_scan(late, 5, Some((20, 470))));
-    assert!(!hold.wait_for_scan(Duration::from_millis(240), 1, Some((2, u32::MAX))));
+    assert!(hold.wait_for_scan(Duration::from_millis(260), 1, Some((2, 480))));
+    assert!(!hold.wait_for_scan(Duration::from_millis(450), 1, Some((2, u32::MAX))));
+    assert!(hold.wait_for_scan(Duration::from_millis(275), 2, Some((3, 480))));
+    assert!(!hold.wait_for_scan(Duration::from_millis(300), 2, Some((3, u32::MAX))));
     assert!(hold.wait_for_scan(Duration::from_millis(350), 1, Some((1, 480))));
     assert!(!hold.wait_for_scan(Duration::from_millis(650), 1, Some((1, 480))));
     assert!(!hold.wait_for_scan(late, 1, None));
