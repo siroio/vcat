@@ -32,6 +32,15 @@ impl Stamp {
     }
 }
 
+// A paused jump can use some of the pictures it skips. Restoring a
+// bookmark or seeking during playback must keep the normal startup cost.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refill {
+    Playback,
+    Inspect,
+    Before,
+}
+
 pub struct Sample {
     pub image: Picture,
     pub us: i64,
@@ -441,19 +450,18 @@ impl Movie {
     fn refill(
         &mut self,
         target: Stamp,
-        before: bool,
+        kind: Refill,
         number: Option<u64>,
         display: &mut Presenter,
     ) -> Result<(), String> {
         self.refills += 1;
         self.reverse = Reverse::default();
         let capacity = self.history.capacity();
-        // A resume or ordinary time seek must not activate the larger
-        // reverse window. Numbered jumps and actual backsteps can use it.
-        let slots = if before || number.is_some() {
-            self.rewind_slots(display)
-        } else {
-            0
+        let before = kind == Refill::Before;
+        let slots = match kind {
+            Refill::Playback => 0,
+            Refill::Before => self.rewind_slots(display),
+            Refill::Inspect => self.jump_slots(display, target.us, number.is_some()),
         };
         let keep_from = self.keep_from(target, number, capacity + usize::from(before));
         // An index can point to a later keyframe with the same PTS. Start
@@ -499,7 +507,7 @@ impl Movie {
                     && slots > 0
                 {
                     self.reverse
-                        .defer(prior, stamp, slots.min(self.decoder.rewind_slots()));
+                        .defer(prior, stamp, slots.min(self.decoder.step_slots()));
                 }
                 let n = self.number(stamp.us);
                 if stamp < target
@@ -554,11 +562,31 @@ impl Movie {
         self.seek_occurrence(us, 0, None, display)
     }
 
+    pub fn restore_position(&mut self, us: i64, display: &mut Presenter) -> Result<(), String> {
+        self.seek_to(us, 0, None, Refill::Playback, display)
+    }
+
     pub fn seek_occurrence(
         &mut self,
         us: i64,
         repeat: usize,
         number: Option<u64>,
+        display: &mut Presenter,
+    ) -> Result<(), String> {
+        let kind = if self.playing() {
+            Refill::Playback
+        } else {
+            Refill::Inspect
+        };
+        self.seek_to(us, repeat, number, kind, display)
+    }
+
+    fn seek_to(
+        &mut self,
+        us: i64,
+        repeat: usize,
+        number: Option<u64>,
+        kind: Refill,
         display: &mut Presenter,
     ) -> Result<(), String> {
         if number.is_some_and(|n| n == 0 || n <= repeat as u64) {
@@ -593,7 +621,7 @@ impl Movie {
             }
             self.cache_hits += 1;
         } else {
-            self.refill(target, false, number, display)?;
+            self.refill(target, kind, number, display)?;
         }
         self.show(display)?;
         if playing {
@@ -633,7 +661,11 @@ impl Movie {
         }
         let capacity = self.history.capacity();
         let slots = if count > capacity.saturating_add(1) {
-            self.rewind_slots(display)
+            // Estimate only how many existing outputs to keep. The loop
+            // below still advances one decoded picture at a time.
+            let from = self.current().map_or(0, |s| s.us);
+            let span = (count as f64 * 1e6 / self.decoder.fps()).round() as i64;
+            self.jump_slots(display, from.saturating_add(span), true)
         } else {
             0
         };
@@ -654,12 +686,12 @@ impl Movie {
                     && count <= capacity.saturating_add(slots)
                 {
                     self.reverse
-                        .defer(prior, stamp, slots.min(self.decoder.rewind_slots()));
+                        .defer(prior, stamp, slots.min(self.decoder.step_slots()));
                 }
             } else {
                 if let Some(prior) = skipped.take() {
                     self.reverse
-                        .defer(prior, stamp, slots.min(self.decoder.rewind_slots()));
+                        .defer(prior, stamp, slots.min(self.decoder.step_slots()));
                     self.history.clear();
                 }
                 self.cache(frame, number, stamp.repeat, display)?;

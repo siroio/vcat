@@ -1015,6 +1015,61 @@ fn long_playback_hands_recent_frames_to_rewind_and_honors_budget_changes() -> Re
 }
 
 #[test]
+#[ignore = "set VCAT_REVERSE_PROBE to a 4K 30 fps GOP 480 MP4 with D3D11VA support"]
+fn deep_time_seek_keeps_adjacent_outputs_only_while_inspecting() -> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let movie = &mut Movie::open(&path, &Config::default(), display)?;
+    let limit = Config::default().frame_limit_mib * 1024 * 1024;
+    let pts = |n: u64| (((n - 1) * 1_000_000 + 15) / 30) as i64;
+    let deep = pts(950);
+    movie.restore_position(deep, display)?;
+    assert_eq!(movie.current().unwrap().us, deep);
+    assert_eq!(movie.reverse.retained(), 0);
+    movie.seek(pts(30), display)?;
+    assert_eq!(movie.reverse.retained(), 0);
+    movie.seek(deep, display)?;
+    assert_eq!(movie.current().unwrap().us, deep);
+    assert!(movie.current().unwrap().number.is_none());
+    assert!(movie.decoder.step_slots() >= 4);
+    assert_eq!(movie.reverse.retained(), movie.decoder.step_slots());
+    let cached = movie.history.before() + movie.reverse.retained();
+    let hits = movie.cache_hits;
+    movie.prepare_rewind();
+    for n in (950 - cached as u64 - 3..950).rev() {
+        idle(movie, display);
+        movie.step(-1, display)?;
+        assert_eq!(movie.current().unwrap().us, pts(n));
+        assert!(movie.history.extra_bytes() <= limit);
+    }
+    assert!(movie.cache_hits >= hits + cached);
+    movie.step(1, display)?;
+    assert_eq!(movie.current().unwrap().us, pts(948 - cached as u64));
+    assert_eq!(movie.reverse.retained(), 0);
+
+    movie.seek(0, display)?;
+    movie.step(469, display)?;
+    assert_eq!(movie.reverse.retained(), movie.decoder.step_slots());
+    movie.play();
+    assert_eq!(movie.reverse.retained(), 0);
+    movie.seek(deep, display)?;
+    assert!(movie.playing());
+    assert_eq!(movie.reverse.retained(), 0);
+    movie.pause();
+    movie.seek(0, display)?;
+    movie.seek(deep, display)?;
+    assert!(movie.reverse.retained() > 0);
+    movie.set_history_budget(0);
+    assert_eq!(movie.history.extra_bytes(), 0);
+    assert_eq!(movie.reverse.retained(), 0);
+    movie.seek(pts(470), display)?;
+    assert_eq!(movie.reverse.retained(), 0);
+    assert_eq!(movie.history.extra_bytes(), 0);
+    Ok(())
+}
+
+#[test]
 fn playback_can_step_back_into_the_reusable_surface_within_budget() -> Result<(), String> {
     let clip = Clip::generate("playback-spare", &["-c:v", "libopenh264", "-g", "100"]);
     let parent = Hidden::new()?;

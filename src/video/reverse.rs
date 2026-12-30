@@ -1,7 +1,7 @@
 //! Cooperative reverse playback. One decoder, one existing texture budget,
 //! and at most one new decoded picture per idle turn of the playback thread.
 
-use super::{Frame, Movie, Presenter, Stamp};
+use super::{Frame, Movie, Presenter, Refill, Stamp};
 use crate::history::available_history;
 use std::{collections::VecDeque, time::Duration};
 
@@ -523,13 +523,38 @@ impl Movie {
         }
     }
 
-    pub(super) fn rewind_slots(&self, display: &Presenter) -> usize {
-        let sustained = self.reverse.input == Input::Continuous;
-        let slots = if sustained {
-            self.decoder.rewind_slots()
+    // A deep jump has already decoded the neighbours that would otherwise
+    // require another full prefix scan after just a few reverse steps.
+    // Never borrow more than the single-step limit outside a checked scan.
+    pub(super) fn jump_slots(&self, display: &Presenter, target: i64, numbered: bool) -> usize {
+        let slots = self.decoder.step_slots();
+        if slots >= 4
+            && (5..=BORROW_WINDOW).contains(&self.history.capacity())
+            && self.companion.is_none()
+            && self
+                .decoder
+                .keyframe_hint(target.saturating_sub(1))
+                .is_some_and(|key| {
+                    target.saturating_sub(key) as f64 * self.decoder.fps() > 240.0 * 1e6
+                })
+        {
+            self.limit_slots(display, slots, true)
+        } else if numbered {
+            self.limit_slots(display, slots, false)
         } else {
-            self.decoder.step_slots()
-        };
+            0
+        }
+    }
+
+    pub(super) fn rewind_slots(&self, display: &Presenter) -> usize {
+        if self.reverse.input == Input::Continuous {
+            self.limit_slots(display, self.decoder.rewind_slots(), true)
+        } else {
+            self.limit_slots(display, self.decoder.step_slots(), false)
+        }
+    }
+
+    fn limit_slots(&self, display: &Presenter, slots: usize, wide: bool) -> usize {
         let capacity = self.history.capacity();
         if slots == 0 || !(2..=BORROW_WINDOW).contains(&capacity) {
             return 0;
@@ -543,7 +568,7 @@ impl Movie {
                 m.usage_bytes,
             )
         });
-        if sustained {
+        if wide {
             paced_limit(capacity, bytes, slots, available)
         } else {
             hold_limit(capacity, bytes, slots, available)
@@ -913,7 +938,7 @@ impl Movie {
         {
             let dest = n.saturating_sub(count as u64).max(1);
             if let Some(stamp) = self.known_stamp(dest) {
-                return self.refill(stamp, false, Some(dest), display);
+                return self.refill(stamp, Refill::Inspect, Some(dest), display);
             }
         }
         self.reverse.input = match self.reverse.input {
@@ -954,7 +979,7 @@ impl Movie {
                 }
             }
             let input = self.reverse.input;
-            self.refill(stamp, true, number, display)?;
+            self.refill(stamp, Refill::Before, number, display)?;
             self.reverse.input = input;
         }
         Ok(())

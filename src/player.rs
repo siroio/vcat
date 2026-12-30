@@ -837,7 +837,7 @@ impl Player {
             && self.config.resume
             && let Some(pos) = self.positions.lookup(path)
             && movie.decoder.duration_us().is_none_or(|d| pos < d)
-            && let Err(e) = movie.seek(pos, display)
+            && let Err(e) = movie.restore_position(pos, display)
         {
             eprintln!("Resume: {e}");
             movie.seek(0, display)?;
