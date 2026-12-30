@@ -10,8 +10,9 @@ use std::{
     ptr, slice,
 };
 
-// Ten UHD NV12 pictures fit in 128 MiB, plus the current picture.
-const MAX_RECENT: usize = 11;
+// The widest handoff uses 14 earlier outputs plus two that are already
+// in display history. Only pointers live on this call's stack.
+const MAX_RECENT: usize = 16;
 
 #[derive(Clone, Copy)]
 #[repr(C)]

@@ -166,7 +166,10 @@ static int playback_buffer(AVCodecContext *ctx, AVFrame *out, int flags) {
 int vcat_playback_slots(const Input *d) {
     if (!d->pool_hook || d->pool_limited || !d->hardware || !d->codec->hw_frames_ctx)
         return 0;
-    return d->rewind_slots;
+    // A dependency scan reserves two surfaces for its candidate and the
+    // next output. During playback these are disposable too: get_buffer2
+    // can release the oldest pictures before allocating another one.
+    return d->rewind_slots > 0 ? d->rewind_slots + 2 : 0;
 }
 
 enum DecoderMode { DECODE_NORMAL, DECODE_WORKER, DECODE_INDEX };

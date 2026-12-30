@@ -1070,6 +1070,63 @@ fn deep_time_seek_keeps_adjacent_outputs_only_while_inspecting() -> Result<(), S
 }
 
 #[test]
+#[ignore = "set VCAT_REVERSE_PROBE to a 4K 30 fps GOP 480 MP4 with D3D11VA support"]
+fn late_playback_keeps_the_previous_gop_across_the_keyframe() -> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let config = Config::default();
+    let limit = config.frame_limit_mib * 1024 * 1024;
+    let pts = |n: u64| (((n - 1) * 1_000_000 + 15) / 30) as i64;
+    for review in [false, true] {
+        let movie = &mut Movie::open(&path, &config, display)?;
+        let capacity = movie.history.capacity();
+        let mut expected = Vec::new();
+        movie.review_mode = review;
+        movie.clock = Some((Instant::now(), 20_000_000));
+        for n in 2..=483 {
+            assert_eq!(movie.tick(display, None)?, Some(Duration::ZERO));
+            assert!(movie.history.extra_bytes() <= limit);
+            assert!(movie.reverse.retained() <= movie.decoder.playback_slots());
+            at(movie, n, pts(n), 0);
+            if n == 270 {
+                assert!(movie.reverse.retained() <= if review { 0 } else { capacity + 1 });
+            }
+            if [465, 470, 474, 479, 480, 481].contains(&n) {
+                expected.push((n, readback(display)?));
+            }
+        }
+        movie.pause();
+        let overlap = movie.history.before();
+        assert_eq!(overlap, if review { capacity } else { 1 });
+        let recent = movie.reverse.retained();
+        if movie.decoder.step_slots() > 4 {
+            assert!(recent > capacity + 1, "lost long GOP history at 483");
+        }
+        movie.step(-1, display)?;
+        at(movie, 482, pts(482), 0);
+        assert_eq!(movie.reverse.retained(), recent.saturating_sub(overlap + 1));
+        assert!(movie.reverse.retained() <= movie.decoder.rewind_slots());
+        movie.prepare_rewind();
+        for n in (465..=481).rev() {
+            idle(movie, display);
+            movie.step(-1, display)?;
+            at(movie, n, pts(n), 0);
+            assert!(movie.history.extra_bytes() <= limit);
+            if expected.last().is_some_and(|(number, _)| *number == n) {
+                let (_, pixels) = expected.pop().unwrap();
+                assert!(readback(display)? == pixels, "different image at {n}");
+            }
+        }
+        assert!(expected.is_empty());
+        movie.set_history_budget(0);
+        assert_eq!(movie.reverse.retained(), 0);
+        assert_eq!(movie.history.extra_bytes(), 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn playback_can_step_back_into_the_reusable_surface_within_budget() -> Result<(), String> {
     let clip = Clip::generate("playback-spare", &["-c:v", "libopenh264", "-g", "100"]);
     let parent = Hidden::new()?;

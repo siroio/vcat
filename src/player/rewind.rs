@@ -152,24 +152,27 @@ impl Rewind {
         if self.first || self.switched {
             return false;
         }
-        // Right after normal play, the remaining scan may have only a
-        // single cached step before the handoff. Share that cost too.
-        let limit = match overdue {
-            None | Some((0, _)) => return false,
-            Some((n @ 1..=3, _)) => Duration::from_millis(240) / n as u32,
-            Some((n, depth)) => {
-                // A fixed cutoff can leave hundreds of milliseconds of
-                // decoding on the final picture of a very deep window.
-                // Allow up to 5 ms per source picture in this flip's share.
-                // Recheck the actual quota and user input after each decode.
-                let share = Duration::from_millis(5) * depth.div_ceil(n as u32);
-                share.saturating_sub(self.interval).clamp(
-                    self.interval.min(Duration::from_millis(27)),
-                    Duration::from_millis(70),
-                )
-            }
+        let Some((n @ 1.., depth)) = overdue else {
+            return false;
         };
-        late < limit
+        // The scan horizon is bounded by the size of one reverse window.
+        let n = u32::try_from(n).unwrap_or(u32::MAX);
+        // Recheck the actual quota and user input after every decode.
+        let per_picture = Duration::from_millis(5);
+        let limit = if n <= 3 {
+            Duration::from_millis(240) / n
+        } else {
+            let share = per_picture * depth.div_ceil(n);
+            share.saturating_sub(self.interval).clamp(
+                self.interval.min(Duration::from_millis(27)),
+                Duration::from_millis(70),
+            )
+        };
+        // A short handoff after playback can run out of cached pictures
+        // in a very long GOP. Share the cost beyond 300 source pictures,
+        // capped at 900 ms in total and 240 ms on any individual flip.
+        let extra = per_picture * depth.saturating_sub(300).min(180) / n;
+        late < limit.max(extra.min(Duration::from_millis(240)))
     }
 
     // Prioritize a sustained hold over competing normal work. Leave taps
@@ -413,6 +416,21 @@ fn a_deep_prefix_gets_more_time_before_the_last_cached_flip() {
     assert!(!hold.wait_for_scan(Duration::from_millis(70), 10, Some((24, u32::MAX))));
     hold.switched = true;
     assert!(!hold.wait_for_scan(late, 10, Some((24, 480))));
+}
+
+#[test]
+fn an_expensive_prefix_shares_time_even_with_a_short_playback_history() {
+    let mut hold = Rewind::new(Instant::now(), 30);
+    hold.advance(hold.next, Duration::ZERO);
+    let late = Duration::from_millis(100);
+    assert!(!hold.wait_for_scan(late, 5, Some((7, 300))));
+    assert!(hold.wait_for_scan(late, 5, Some((7, 470))));
+    assert!(hold.wait_for_scan(late, 2, Some((3, 470))));
+    assert!(!hold.wait_for_scan(late, 5, Some((20, 470))));
+    assert!(!hold.wait_for_scan(Duration::from_millis(240), 1, Some((2, u32::MAX))));
+    assert!(!hold.wait_for_scan(late, 1, None));
+    hold.switched = true;
+    assert!(!hold.wait_for_scan(late, 1, Some((2, 470))));
 }
 
 #[test]

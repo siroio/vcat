@@ -68,6 +68,29 @@ fn paced_limit(capacity: usize, bytes: usize, slots: usize, available: usize) ->
     slots.min(max_slots).min(spare / per_slice)
 }
 
+// Normal playback already has a copy of the current and previous
+// pictures. Drop that overlap at handoff. Keep the usual limit of eleven
+// outputs unless a very long prefix calls for up to two windows.
+// A smaller user budget never enables the extended playback window.
+fn played_limit(
+    capacity: usize,
+    bytes: usize,
+    slots: usize,
+    available: usize,
+    deep: bool,
+) -> usize {
+    if !(5..=BORROW_WINDOW).contains(&capacity) || bytes == 0 {
+        return 0;
+    }
+    let normal = slots.saturating_sub(2).min(11).min(capacity + 1);
+    let wanted = if deep && capacity >= 128 * 1024 * 1024 / bytes {
+        slots.min(2 * (capacity + 1)).min(LOOKAHEAD + 2 - capacity)
+    } else {
+        normal
+    };
+    wanted.min((available / bytes).saturating_sub(capacity))
+}
+
 // Use the small window when two successive scans can fit comfortably.
 // A preceding GOP of 120 pictures leaves room for both windows (up to
 // 48 pictures) and reordering in the measured 180-picture allowance.
@@ -482,31 +505,37 @@ impl Movie {
         let stamp = current.stamp();
         let capacity = self.history.capacity();
         let decoder = &self.decoder;
-        let slots = decoder.playback_slots().min(capacity.saturating_add(1));
-        if self.review_mode
-            || self.companion.is_some()
+        let slots = decoder.playback_slots();
+        if self.companion.is_some()
             || !(5..=BORROW_WINDOW).contains(&capacity)
             || slots < 6
             || decoder.step_slots() < 4
             || !current.image.recyclable()
             || !self.reverse.lead.is_empty()
             || self.reverse.scan.is_some()
-            // Include the preceding GOP. The first step after a new keyframe
-            // can depend on the last, most expensive picture of that GOP.
-            || short_scan(stamp.us, stamp.us, decoder.fps(), decoder.duration_us(), |us| {
-                decoder.keyframe_hint(us)
-            })
-            || display.memory_budget().is_none_or(|m| {
-                // Some drivers only charge LOCAL as each slice is touched.
-                let available = available_history(
-                    usize::MAX,
-                    self.history.extra_bytes(),
-                    m.budget_bytes,
-                    m.usage_bytes,
-                );
-                available < (capacity + slots).saturating_mul(current.image.bytes())
-            })
+            || short_scan(
+                stamp.us,
+                stamp.us,
+                decoder.fps(),
+                decoder.duration_us(),
+                |us| decoder.keyframe_hint(us),
+            )
         {
+            self.reverse.played.clear();
+            return;
+        }
+        // Probe one window behind the playhead so the expensive tail
+        // survives until the next GOP has enough pictures of its own.
+        let prior = self.keep_from(stamp, current.number, LOOKAHEAD);
+        let deep = self.prefix_exceeds(prior.us, 300);
+        let slots = played_limit(
+            capacity,
+            current.image.bytes(),
+            slots,
+            self.history_headroom(display),
+            deep,
+        );
+        if slots < 6 || (self.review_mode && slots <= capacity + 1) {
             self.reverse.played.clear();
             return;
         }
@@ -523,6 +552,26 @@ impl Movie {
         }
     }
 
+    fn prefix_exceeds(&self, target: i64, count: u32) -> bool {
+        self.decoder
+            .keyframe_hint(target.saturating_sub(1))
+            .is_some_and(|key| {
+                let span = target.saturating_sub(key);
+                (span as f64 * self.decoder.fps() / 1e6).round() > f64::from(count)
+            })
+    }
+
+    fn history_headroom(&self, display: &Presenter) -> usize {
+        display.memory_budget().map_or(0, |m| {
+            available_history(
+                usize::MAX,
+                self.history.extra_bytes(),
+                m.budget_bytes,
+                m.usage_bytes,
+            )
+        })
+    }
+
     // A deep jump has already decoded the neighbours that would otherwise
     // require another full prefix scan after just a few reverse steps.
     // Never borrow more than the single-step limit outside a checked scan.
@@ -531,12 +580,7 @@ impl Movie {
         if slots >= 4
             && (5..=BORROW_WINDOW).contains(&self.history.capacity())
             && self.companion.is_none()
-            && self
-                .decoder
-                .keyframe_hint(target.saturating_sub(1))
-                .is_some_and(|key| {
-                    target.saturating_sub(key) as f64 * self.decoder.fps() > 240.0 * 1e6
-                })
+            && self.prefix_exceeds(target, 240)
         {
             self.limit_slots(display, slots, true)
         } else if numbered {
@@ -560,14 +604,7 @@ impl Movie {
             return 0;
         }
         let bytes = self.history.first().unwrap().image.bytes();
-        let available = display.memory_budget().map_or(0, |m| {
-            available_history(
-                usize::MAX,
-                self.history.extra_bytes(),
-                m.budget_bytes,
-                m.usage_bytes,
-            )
-        });
+        let available = self.history_headroom(display);
         if wide {
             paced_limit(capacity, bytes, slots, available)
         } else {
@@ -1208,6 +1245,31 @@ fn borrowed_slices_respect_decoder_limits_and_reserved_memory() {
     assert_eq!(hold_limit(4, frame, 6, usize::MAX), 3);
     assert_eq!(hold_limit(10, frame, 2, usize::MAX), 2);
     assert_eq!(hold_limit(10, 32 * MIB, 6, usize::MAX), 3);
+}
+
+#[test]
+fn normal_and_deep_playback_leave_room_for_the_history_and_decoder() {
+    const MIB: usize = 1024 * 1024;
+    let nv12 = 12 * MIB;
+    let p010 = 24 * MIB;
+    for (capacity, bytes, slots, normal, deep) in [
+        (10, nv12, 16, 11, 16),
+        (10, nv12, 11, 9, 11),
+        (5, p010, 16, 6, 12),
+        (5, nv12, 16, 6, 6),
+        (12, nv12, 16, 11, 14),
+        (4, p010, 16, 0, 0),
+        (10, nv12, 0, 0, 0),
+    ] {
+        assert_eq!(
+            played_limit(capacity, bytes, slots, usize::MAX, false),
+            normal
+        );
+        assert_eq!(played_limit(capacity, bytes, slots, usize::MAX, true), deep);
+    }
+    assert_eq!(played_limit(5, p010, 16, 5 * p010, true), 0);
+    assert_eq!(played_limit(5, p010, 16, 13 * p010 - 1, true), 7);
+    assert_eq!(played_limit(10, nv12, 16, 24 * nv12, true), 14);
 }
 
 #[test]
