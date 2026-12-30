@@ -157,6 +157,7 @@ pub(super) struct Reverse {
     scan: Option<Scan>,
     ready: bool,
     rejoin: bool,
+    retired_tail: bool,
     exact_key: Option<Stamp>,
     lead: VecDeque<Deferred>,
 }
@@ -1006,8 +1007,9 @@ impl Movie {
     }
 
     fn scan_one(&mut self, display: &mut Presenter) -> Result<bool, String> {
-        // The decoder will seek below. Only now may we retire the far
-        // end of the cached future to make room for the preceding picture.
+        // A new scan normally realigns the decoder after we retire
+        // a future picture. At frame one there is no next scan.
+        let mut retired = false;
         if self.history.can_stage()
             && let Some(Deferred { frame, stamp, next }) = self.reverse.lead.pop_back()
         {
@@ -1022,7 +1024,7 @@ impl Movie {
                 return Err("Rewind history is no longer adjacent".into());
             }
             let expected = first.image.bytes();
-            self.history.reserve_stage();
+            retired = self.history.reserve_stage();
             let sample = Movie::upload(&frame, number, stamp.repeat, display)?;
             let bytes = sample.image.bytes();
             if bytes != expected {
@@ -1047,7 +1049,9 @@ impl Movie {
             }
             let (anchor, number) = self.rewind_anchor().ok_or("No reverse history")?;
             if number == Some(1) {
-                // There may still be slices to transfer, but no earlier GOP.
+                // Finish transferring the remaining slices before rejoining
+                // on the next forward request, even if the user stops early.
+                self.reverse.retired_tail |= retired;
                 return Ok(false);
             }
             let capacity = self.history.capacity();
@@ -1058,6 +1062,7 @@ impl Movie {
             };
             let keep_from = self.keep_from(anchor, number, capacity);
             self.pending = None;
+            self.reverse.retired_tail = false;
             let start = if accelerate {
                 self.keep_from(anchor, number, capacity + slots)
             } else {
@@ -1097,6 +1102,10 @@ impl Movie {
         self.reverse.lead.clear();
         self.reverse.input = Input::Idle;
         self.reverse.ready = false;
+        if std::mem::take(&mut self.reverse.retired_tail) {
+            self.pending = None;
+            self.reverse.rejoin = true;
+        }
         if let Some(scan) = self.reverse.scan.as_mut() {
             self.history.cancel_stage();
             scan.candidate = None;

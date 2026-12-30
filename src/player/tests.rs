@@ -377,6 +377,7 @@ fn measure_rewind_hold() {
     let p = Session::with_size(cfg, None, 3840, 2160);
     p.run(&format!("open {}", clip.display()));
     p.frame(1, 0);
+    let locating = Instant::now();
     match from.as_str() {
         "play" | "review" => {
             if from == "review" {
@@ -400,9 +401,12 @@ fn measure_rewind_hold() {
         "time" => {
             p.run(&format!("seek {:.6}", pts(start) as f64 / 1e6));
             p.until(|s| s.position == pts(start));
-            assert_eq!(p.run("get indexed-frames"), "0");
         }
         _ => panic!("unexpected start mode"),
+    }
+    let located = locating.elapsed();
+    if from == "time" {
+        assert_eq!(p.run("get indexed-frames"), "0");
     }
     // The OS can deschedule the polling thread across the target picture.
     // Freeze and validate the real starting point before issuing the press.
@@ -438,6 +442,7 @@ fn measure_rewind_hold() {
         assert_eq!(baseline.frame, Some(start));
     }
     if env::var_os("VCAT_REVERSE_TRACE").is_some() {
+        eprintln!("located={:.3}ms", located.as_secs_f64() * 1000.);
         eprintln!(
             "start={start} frame={} gpu={} cache={}",
             baseline.count, baseline.local, baseline.history
@@ -507,6 +512,10 @@ fn measure_rewind_hold() {
             );
         }
         points.push(sample);
+    }
+    if start - steps == 1 {
+        assert_eq!(points.last().unwrap().frame, Some(1));
+        assert_eq!(p.run("get rewinding"), "false", "repeated first picture");
     }
     p.handle.rewind(false);
     p.run("get position");

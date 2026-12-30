@@ -413,7 +413,10 @@ fn reverse_after_time_seek_matches_forward_pixels_across_duplicate_keyframes() -
             movie.step(-1, display)?;
         }
     }
+    // Refill past the cached future after a borrowed slice displaced
+    // the old tail. Check the occurrence as well as the resulting pixels.
     movie.step(45, display)?;
+    at(&movie, 46, reference[45].0.us, reference[45].0.repeat);
     assert!(capture(display)? == reference[45].1);
     Ok(())
 }
@@ -574,6 +577,8 @@ fn rewinding_an_unindexed_seek_recognizes_the_first_picture() -> Result<(), Stri
         assert!(!movie.preroll_pending());
         movie.step(1, display)?;
         at(&movie, 2, 40_000, 0);
+        movie.step(11, display)?;
+        at(&movie, 13, 12 * 40_000, 0);
     }
 
     // The first two pictures share timestamp zero. Stop after both.
@@ -612,6 +617,8 @@ fn rewinding_an_unindexed_seek_recognizes_the_first_picture() -> Result<(), Stri
     assert!(!movie.preroll_pending());
     movie.step(1, display)?;
     at(&movie, 2, 0, 1);
+    movie.step(11, display)?;
+    at(&movie, 13, 6 * 80_000, 0);
     Ok(())
 }
 
@@ -1391,6 +1398,67 @@ fn fixture_time(path: &Path, n: i64) -> i64 {
         1_000_000
     };
     ((n - 1) * scale + 15) / 30 * (1_000_000 / scale)
+}
+
+#[test]
+#[ignore = "requires VCAT_REVERSE_PROBE, VCAT_REVERSE_START, VCAT_REVERSE_PAUSE_MS and VCAT_REVERSE_SIGN"]
+fn measure_rewind_after_resume() -> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let config = Config::default();
+    let n: i64 = env::var("VCAT_REVERSE_START").unwrap().parse().unwrap();
+    let delta: i32 = env::var("VCAT_REVERSE_SIGN").unwrap().parse().unwrap();
+    let delay: u64 = env::var("VCAT_REVERSE_PAUSE_MS").unwrap().parse().unwrap();
+    let pts = |n| fixture_time(&path, n);
+    assert!(n > 1 && delta.unsigned_abs() == 1);
+    let flush = |display: &mut Presenter| -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while display.present_pending() {
+            assert!(Instant::now() < deadline, "pending presentation");
+            display.pump()?;
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    };
+    let initial = display.present_count()?;
+    let start = Instant::now();
+    let (decoder, first) = Movie::read_first(&path, config.hwdec, display.decoder_device())?;
+    let mut movie = Movie::from_first(decoder, first, &config, Some(pts(n)), display)?;
+    flush(display)?;
+    let ready = Instant::now();
+    let accepted = display.present_count()?;
+    assert_eq!(accepted.wrapping_sub(initial), 1);
+    assert_eq!(movie.current().unwrap().us, pts(n));
+    let history = movie.history.before();
+    let mut work = 0;
+    while ready.elapsed() < Duration::from_millis(delay) {
+        display.pump()?;
+        if movie.preroll_pending() {
+            if movie.reserve_preroll(display) {
+                movie.preroll(display);
+                work += 1;
+            }
+        } else {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let input = Instant::now();
+    movie.step(delta, display)?;
+    flush(display)?;
+    let end = Instant::now();
+    assert_eq!(display.present_count()?.wrapping_sub(accepted), 1);
+    assert_eq!(movie.current().unwrap().us, pts(n + i64::from(delta)));
+    eprintln!(
+        "RESTORED {:.3} {:.3} {:.3} {} {} {}",
+        (ready - start).as_secs_f64() * 1e3,
+        (input - ready).as_secs_f64() * 1e3,
+        (end - input).as_secs_f64() * 1e3,
+        work,
+        history,
+        movie.history.extra_bytes()
+    );
+    Ok(())
 }
 
 #[test]

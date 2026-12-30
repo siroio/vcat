@@ -123,8 +123,8 @@ impl<T> History<T> {
     }
 
     /// Retire the farthest future picture *before* the next upload so its
-    /// texture can be reused. Calling this again in stage is harmless.
-    pub fn reserve_stage(&mut self) {
+    /// texture can be reused. Returns true if the forward tail changed.
+    pub fn reserve_stage(&mut self) -> bool {
         if self.can_stage()
             && !self.at_end()
             && self
@@ -133,7 +133,9 @@ impl<T> History<T> {
                 .is_some_and(|(_, bytes)| self.extra_bytes().saturating_add(*bytes) > self.budget)
         {
             self.bytes -= self.frames.pop_back().unwrap().1;
+            return true;
         }
+        false
     }
 
     pub fn extend_front(&mut self, frame: T, bytes: usize) {
@@ -271,11 +273,11 @@ mod tests {
             h.append(n, 2);
         }
         assert!(h.advance(true));
-        h.reserve_stage();
+        assert!(!h.reserve_stage());
         assert_eq!(h.last(), Some(&9));
         assert!(h.advance(true));
-        h.reserve_stage();
-        h.reserve_stage();
+        assert!(h.reserve_stage());
+        assert!(!h.reserve_stage());
         assert_eq!(h.current(), Some(&7));
         assert_eq!(h.next(), Some(&8));
         assert_eq!(h.last(), Some(&8));
