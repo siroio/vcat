@@ -235,6 +235,11 @@ impl Player {
     fn jump_to(&mut self, us: i64, occurrence: usize, number: Option<u64>) -> Result<(), String> {
         let movie = self.movie.as_mut().ok_or("open a video first")?;
         let display = self.display.as_mut().ok_or("no display")?;
+        // The shorter GPU scan can now fill the history before the idle
+        // CPU index decoder would time out. Keep its timestamps only.
+        if number.is_some() && movie.long_prunable_seek(us) {
+            self.review.map.release_idle();
+        }
         movie.seek_with_index(us, occurrence, number, Some(&self.review.map), display)?;
         self.resolve_visible_frame()?;
         self.notify("seek");

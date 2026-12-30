@@ -89,6 +89,18 @@ impl FrameIndex {
         self.worker = None;
         self.target = None;
     }
+    /// Keep indexed timestamps while dropping the request sender to wake
+    /// the worker. A final batch can arrive just before its Ready message.
+    pub fn release_idle(&mut self) {
+        if let Some(target) = self.target {
+            let n = self.len();
+            if self.time(n).is_none_or(|stamp| !target.reached(n, stamp)) {
+                return;
+            }
+            self.target = None;
+        }
+        self.worker = None;
+    }
     pub fn set_persistent(&self, enabled: bool) {
         if let Some(w) = &self.worker {
             w.persistent.store(enabled, Ordering::Release);
@@ -256,6 +268,7 @@ fn scan(
                     continue;
                 }
                 Err(_) => {
+                    drop(decoder);
                     if let Some(cache) = &mut cache {
                         let _ = cache.finish(&path);
                     }
@@ -324,6 +337,36 @@ mod tests {
             assert!(index.request(Path::new("unused"), t, false).is_err());
             assert!(index.worker.is_none());
             assert!(index.target.is_none());
+        }
+    }
+
+    #[test]
+    fn reversing_releases_only_an_idle_worker_and_keeps_the_index() {
+        for ready in [false, true] {
+            let (requests, rx) = mpsc::channel();
+            let (tx, updates) = mpsc::sync_channel(4);
+            let target = Target::Number(3);
+            let mut index = FrameIndex {
+                target: Some(target),
+                worker: Some(Worker {
+                    requests,
+                    updates,
+                    persistent: Arc::new(AtomicBool::new(false)),
+                }),
+                ..Default::default()
+            };
+            index.release_idle();
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+            tx.send(Update::Times(vec![0, 40_000, 40_000])).unwrap();
+            if ready {
+                tx.send(Update::Ready(target)).unwrap();
+            }
+            assert!(index.poll().unwrap());
+            index.release_idle();
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+            assert!(index.target.is_none());
+            assert_eq!(index.time(3), Some((40_000, 1)));
+            assert_eq!(index.number(40_000, 0), Some(2));
         }
     }
 

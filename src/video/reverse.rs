@@ -623,6 +623,12 @@ impl Movie {
             })
     }
 
+    pub fn long_prunable_seek(&self, target: i64) -> bool {
+        self.history.capacity() <= BORROW_WINDOW
+            && self.decoder.can_prune()
+            && self.prefix_exceeds(target, Self::LONG_PREFIX)
+    }
+
     fn history_headroom(&self, display: &Presenter) -> usize {
         display.memory_budget().map_or(0, |m| {
             available_history(

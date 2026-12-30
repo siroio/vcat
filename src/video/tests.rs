@@ -192,6 +192,10 @@ fn index_matches_decoded_order_and_resumes_in_a_duplicate_group() -> Result<(), 
         private.request_with_cache(&clip.0, Target::Number(2), None)?;
         wait_index(&mut private)?;
         assert_eq!(private.len(), 2);
+        private.release_idle();
+        private.request_with_cache(&clip.0, Target::Number(51), None)?;
+        wait_index(&mut private)?;
+        assert_eq!(private.time(51).unwrap().0, reference[50]);
         drop(private);
         remove_test_cache(&dir);
     }

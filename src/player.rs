@@ -1185,6 +1185,9 @@ impl Player {
                         // Large backwards jumps can reuse an index even when the
                         // regular playback prefix ended before the last seek.
                         let count = n.unsigned_abs() as usize;
+                        if n < 0 {
+                            self.review.map.release_idle();
+                        }
                         if n < -1
                             && count > movie.history.before()
                             && let Some(number) = movie.current().and_then(|s| s.number)

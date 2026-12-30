@@ -55,6 +55,7 @@ unsafe extern "C" {
         name: *mut *const c_char,
     ) -> c_int;
     fn vcat_hardware(decoder: *mut c_void) -> c_int;
+    fn vcat_can_prune(decoder: *mut c_void) -> c_int;
     fn vcat_rewind_slots(decoder: *mut c_void, sustained: c_int) -> c_int;
     fn vcat_dependency_pool_full(decoder: *mut c_void) -> c_int;
     fn vcat_playback_slots(decoder: *mut c_void) -> c_int;
@@ -466,6 +467,12 @@ impl Decoder {
     /// After that, reports the actual most recent frame format.
     pub fn hardware(&self) -> bool {
         unsafe { vcat_hardware(self.input.raw) != 0 }
+    }
+
+    /// Whether a dependency scan can skip non-reference pictures.
+    pub fn can_prune(&self) -> bool {
+        // SAFETY: this only reads the live decoder and stream.
+        unsafe { vcat_can_prune(self.input.raw) != 0 }
     }
 
     /// How many earlier D3D11 output slices may be retained across decodes,

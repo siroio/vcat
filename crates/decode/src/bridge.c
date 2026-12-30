@@ -235,6 +235,10 @@ static int open_codec(Input *d, const AVCodec *codec, ID3D11Device *device, enum
     if (mode == DECODE_INDEX && av_opt_set_int(ctx, "skip_pred", AVDISCARD_ALL, 0) >= 0) {
         ctx->skip_idct = AVDISCARD_ALL;
         ctx->skip_loop_filter = AVDISCARD_ALL;
+        // These decoders can report timestamps without reconstructing
+        // pixels. Frame threading then mostly adds queued reference buffers.
+        if (ctx->codec_id == AV_CODEC_ID_H264 || ctx->codec_id == AV_CODEC_ID_HEVC)
+            ctx->thread_count = 1;
     }
     if (device)
         ctx->hw_device_ctx = wrap_device(device, codec);
@@ -406,6 +410,12 @@ int vcat_start(Input *d, ID3D11Device *device, int rate, int *track,
 
 int vcat_hardware(const Input *d) {
     return d->hardware;
+}
+
+int vcat_can_prune(const Input *d) {
+    return d->hardware && d->codec->has_b_frames &&
+           !(d->file->iformat->flags & AVFMT_NOTIMESTAMPS) &&
+           (d->codec->codec_id == AV_CODEC_ID_H264 || d->codec->codec_id == AV_CODEC_ID_HEVC);
 }
 
 int vcat_rewind_slots(const Input *d, int sustained) {
@@ -632,9 +642,7 @@ static int receive(Input *d, int64_t before_us) {
         // FFmpeg snapshots skip_frame per packet. Stop at the first packet
         // that reaches the guard, even when later B pictures have lower PTS.
         enum AVDiscard saved = d->codec->skip_frame;
-        if (before_us > 0 && ret >= 0 && d->may_discard && d->hardware &&
-            d->codec->has_b_frames && !(d->file->iformat->flags & AVFMT_NOTIMESTAMPS) &&
-            (d->codec->codec_id == AV_CODEC_ID_H264 || d->codec->codec_id == AV_CODEC_ID_HEVC)) {
+        if (before_us > 0 && ret >= 0 && d->may_discard && vcat_can_prune(d)) {
             if (d->packet->pts == AV_NOPTS_VALUE ||
                 av_compare_ts(d->packet->pts, d->stream->time_base,
                               av_sat_add64(d->origin_us, before_us), AV_TIME_BASE_Q) >= 0) {
