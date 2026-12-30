@@ -528,7 +528,7 @@ int64_t vcat_check_tail(Input *d, int64_t seek_us, int64_t min_key_us,
     if (mkv && matroska_cues(d) < 2)
         return -1;
     int64_t key_us = vcat_keyframe_before(d, seek_us);
-    if (key_us <= 0 || key_us < min_key_us || key_us >= limit_us)
+    if (key_us < 0 || (!saved_us && key_us == 0) || key_us < min_key_us || key_us >= limit_us)
         return -1;
     int resume = saved_us > 0;
     int64_t time_us = resume ? saved_us : seek_us;

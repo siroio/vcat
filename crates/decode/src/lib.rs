@@ -383,30 +383,59 @@ impl Decoder {
         time_us: i64,
         window: std::ops::Range<i64>,
     ) -> Result<Option<SeekBoundary>, String> {
-        self.seek_checked(time_us, window, None)
-            .map(|key| key.map(SeekBoundary))
+        let key = self.check_tail(time_us, window, None);
+        self.seek(time_us)?;
+        Ok(key.map(SeekBoundary))
     }
 
-    /// Avoid a second long scan if the packets near a saved position
-    /// already show gaps or duplicate PTS. Still check the decoded tail.
+    /// Restore a saved PTS without assuming it belongs to a unique picture.
+    /// Test an adjacent key first, then the dependency cutoff. Do not use
+    /// the nominal key until it also matches the decoded picture.
     pub fn seek_resume(
         &mut self,
-        time_us: i64,
-        cutoff_us: i64,
         saved_us: i64,
-    ) -> Result<bool, String> {
-        self.seek_checked(time_us, 1..cutoff_us, Some(saved_us))
-            .map(|end| end.is_some())
+        keep_from_us: i64,
+        cutoff_us: i64,
+    ) -> Result<ResumeSeek, String> {
+        let before = saved_us.saturating_sub(1).max(0);
+        let nearby = keep_from_us..saved_us.saturating_add(1);
+        if let Some(key) = self.check_tail(saved_us, nearby, None).map(SeekBoundary) {
+            if self.keyframe_hint(saved_us) != Some(saved_us) {
+                self.seek(before)?;
+                return Ok(ResumeSeek::Full(Some(key)));
+            }
+            if self.seek(saved_us).is_ok()
+                && let Ok(Some(frame)) = self.next_frame()
+                && frame.pts_us == saved_us
+                && key.matches(&frame)
+            {
+                return Ok(ResumeSeek::Exact(frame));
+            }
+            self.seek(before)?;
+            return Ok(ResumeSeek::Full(None));
+        }
+        // Avoid a second long scan on a known gap or duplicate PTS.
+        // The caller must still verify the decoded tail.
+        let prune = cutoff_us > 0
+            && self
+                .check_tail(before, 0..cutoff_us, Some(saved_us))
+                .is_some();
+        self.seek(before)?;
+        Ok(if prune {
+            ResumeSeek::Prune
+        } else {
+            ResumeSeek::Full(None)
+        })
     }
 
-    fn seek_checked(
+    // May move the demuxer. Always seek afterwards, even on failure.
+    fn check_tail(
         &mut self,
         time_us: i64,
         window: std::ops::Range<i64>,
         saved: Option<i64>,
-    ) -> Result<Option<i64>, String> {
+    ) -> Option<i64> {
         // SAFETY: this video decoder exclusively owns the open demuxer.
-        // Restore the requested seek on both success and failure.
         let end = unsafe {
             vcat_check_tail(
                 self.input.raw,
@@ -416,8 +445,7 @@ impl Decoder {
                 saved.unwrap_or(0),
             )
         };
-        self.seek(time_us)?;
-        Ok((end >= 0).then_some(end))
+        (end >= 0).then_some(end)
     }
 
     /// Seek to a keyframe at or before the target. Decode forward for an exact position.
@@ -530,6 +558,13 @@ impl Decoder {
     pub fn step_slots(&self) -> usize {
         unsafe { vcat_rewind_slots(self.input.raw, 0) as usize }
     }
+}
+
+/// A verified starting point for resuming from a timestamp.
+pub enum ResumeSeek {
+    Exact(Frame),
+    Full(Option<SeekBoundary>),
+    Prune,
 }
 
 /// Candidate from the demuxer, in the stream's own time base.

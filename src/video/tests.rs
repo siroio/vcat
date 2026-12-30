@@ -1297,57 +1297,148 @@ fn seeking_to_the_last_cluster_preserves_the_first_packet_and_can_be_superseded(
 }
 
 #[test]
+#[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA, 30 fps, GOP 480"]
+fn restoring_a_checked_keyframe_does_not_scan_the_previous_gop() -> Result<(), String> {
+    let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
+    let parent = Hidden::new()?;
+    let display = &mut parent.presenter()?;
+    let config = Config::default();
+    let pts = |n| fixture_time(&path, n);
+    let mut reference = Movie::open(&path, &config, display)?;
+    reference.seek_to(pts(449), 0, None, Refill::Playback, display)?;
+    let mut regular = true;
+    let mut expected = Vec::new();
+    for n in 449..=484 {
+        if n > 449 {
+            reference.step(1, display)?;
+        }
+        let stamp = reference.current().unwrap().stamp();
+        regular &= stamp.us == pts(n) && stamp.repeat == 0;
+        if n >= 479 {
+            expected.push((stamp, readback(display)?));
+        }
+    }
+    drop(reference);
+    for n in [481, 482] {
+        let (decoder, first) = Movie::read_first(&path, config.hwdec, display.decoder_device())?;
+        let movie = &mut Movie::from_first(decoder, first, &config, Some(pts(n)), display)?;
+        // A duplicate at picture 480 makes it the first occurrence of the
+        // requested key time. Never skip over it or renumber the group.
+        let at = expected.iter().position(|(s, _)| s.us >= pts(n)).unwrap();
+        if n == 481 {
+            assert_eq!(movie.history.before() == 0, regular);
+        } else {
+            assert_eq!(movie.history.before(), usize::from(regular));
+        }
+        assert_eq!(movie.reverse.retained(), 0);
+        if regular {
+            assert_eq!(movie.prefix.len(), 1);
+            if n == 481 {
+                thread::sleep(Duration::from_millis(175));
+                for _ in 0..8 {
+                    assert!(movie.preroll_pending());
+                    assert!(!movie.preroll(display));
+                }
+                assert_eq!(movie.history.extra_bytes(), 0);
+            }
+        }
+        for (i, (stamp, pixels)) in expected[at..=at + 2].iter().enumerate() {
+            if i > 0 {
+                movie.step(1, display)?;
+            }
+            assert_eq!(movie.current().unwrap().stamp(), *stamp);
+            assert!(readback(display)? == *pixels);
+        }
+        for i in (at - 1..at + 2).rev() {
+            movie.step(-1, display)?;
+            let (stamp, pixels) = &expected[i];
+            assert_eq!(movie.current().unwrap().stamp(), *stamp);
+            assert!(readback(display)? == *pixels);
+            assert!(movie.history.extra_bytes() <= config.frame_limit_mib * 1024 * 1024);
+        }
+    }
+    if regular {
+        let mut movie = Movie::open(&path, &config, display)?;
+        movie.restore_position(pts(481), display)?;
+        thread::sleep(Duration::from_millis(175));
+        assert!(movie.preroll_pending());
+        idle(&mut movie, display);
+        assert_eq!(movie.history.extra_bytes(), 0);
+        movie.step(-1, display)?;
+        assert_eq!(movie.current().unwrap().stamp(), expected[1].0);
+        assert!(readback(display)? == expected[1].1);
+        movie.step(1, display)?;
+        assert!(readback(display)? == expected[2].1);
+        movie.step(1, display)?;
+        assert!(readback(display)? == expected[3].1);
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA H.264 or HEVC, B frames, 30 fps, GOP 480"]
 fn saved_position_checks_the_tail_before_pruning_a_long_gop() -> Result<(), String> {
     let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
     let parent = Hidden::new()?;
     let display = &mut parent.presenter()?;
-    let mut config = Config::default();
-    let pts = |n| fixture_time(&path, n);
-    let mut reference = Movie::open(&path, &config, display)?;
-    reference.seek_to(pts(940), 0, None, Refill::Playback, display)?;
-    let mut regular = true;
-    let mut pictures = Vec::new();
-    for n in 940..=952 {
-        if n != 940 {
-            reference.step(1, display)?;
-        }
-        let stamp = reference.current().unwrap().stamp();
-        regular &= stamp.us == pts(n) && stamp.repeat == 0;
-        pictures.push((stamp, readback(display)?));
-    }
-    assert_eq!(
-        reference
-            .decoder
-            .seek_resume(pts(950) - 1, pts(940), pts(950))?,
-        regular
-    );
-    drop(reference);
-    for budget in [config.frame_limit_mib, 0] {
-        config.frame_limit_mib = budget;
-        let (decoder, first) = Movie::read_first(&path, config.hwdec, display.decoder_device())?;
-        let mut movie = Movie::from_first(decoder, first, &config, Some(pts(950)), display)?;
-        assert_eq!(movie.current().unwrap().pruned, regular);
-        assert_eq!(movie.reverse.retained(), 0);
-        assert!(!movie.preroll_pending());
-        let before = movie.history.before();
-        for n in 950..=952 {
-            if n > 950 {
-                movie.step(1, display)?;
+    for start in [460_i64, 940] {
+        let mut config = Config::default();
+        let pts = |n| fixture_time(&path, start + n);
+        let mut reference = Movie::open(&path, &config, display)?;
+        reference.seek_to(pts(0), 0, None, Refill::Playback, display)?;
+        let mut regular = true;
+        let mut pictures = Vec::new();
+        for n in 0..=12 {
+            if n != 0 {
+                reference.step(1, display)?;
             }
-            let (stamp, pixels) = &pictures[n - 940];
-            assert_eq!(movie.current().unwrap().stamp(), *stamp, "frame {n}");
-            assert!(readback(display)? == *pixels, "frame {n}");
-            assert!(movie.history.extra_bytes() <= budget * 1024 * 1024);
+            let stamp = reference.current().unwrap().stamp();
+            regular &= stamp.us == pts(n) && stamp.repeat == 0;
+            pictures.push((stamp, readback(display)?));
         }
-        if budget != 0 {
-            assert!(before > 0);
-            for n in (942..952).rev() {
-                movie.step(-1, display)?;
-                let (stamp, pixels) = &pictures[n - 940];
-                assert_eq!(movie.current().unwrap().stamp(), *stamp, "frame {n}");
-                assert!(readback(display)? == *pixels, "frame {n}");
+        assert_eq!(
+            matches!(
+                reference.decoder.seek_resume(pts(10), pts(0), pts(-7))?,
+                ResumeSeek::Prune
+            ),
+            regular
+        );
+        drop(reference);
+        for budget in [config.frame_limit_mib, 0] {
+            config.frame_limit_mib = budget;
+            let (decoder, first) =
+                Movie::read_first(&path, config.hwdec, display.decoder_device())?;
+            let mut movie = Movie::from_first(decoder, first, &config, Some(pts(10)), display)?;
+            assert_eq!(movie.current().unwrap().pruned, regular);
+            assert_eq!(movie.reverse.retained(), 0);
+            assert!(!movie.preroll_pending());
+            let before = movie.history.before();
+            for (n, (stamp, pixels)) in pictures.iter().enumerate().skip(10) {
+                if n > 10 {
+                    movie.step(1, display)?;
+                }
+                assert_eq!(
+                    movie.current().unwrap().stamp(),
+                    *stamp,
+                    "frame {}",
+                    start + n as i64
+                );
+                assert!(readback(display)? == *pixels, "frame {}", start + n as i64);
                 assert!(movie.history.extra_bytes() <= budget * 1024 * 1024);
+            }
+            if budget != 0 {
+                assert!(before > 0);
+                for (n, (stamp, pixels)) in pictures.iter().enumerate().take(12).skip(2).rev() {
+                    movie.step(-1, display)?;
+                    assert_eq!(
+                        movie.current().unwrap().stamp(),
+                        *stamp,
+                        "frame {}",
+                        start + n as i64
+                    );
+                    assert!(readback(display)? == *pixels, "frame {}", start + n as i64);
+                    assert!(movie.history.extra_bytes() <= budget * 1024 * 1024);
+                }
             }
         }
     }

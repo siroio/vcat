@@ -153,6 +153,7 @@ pub(super) struct Reverse {
     scan: Option<Scan>,
     ready: bool,
     rejoin: bool,
+    restored_key: Option<Stamp>,
     lead: VecDeque<Deferred>,
 }
 
@@ -640,6 +641,22 @@ impl Movie {
         })
     }
 
+    pub(super) fn near_long_gop(&self, target: i64) -> bool {
+        if self.prefix_exceeds(target, Self::LONG_PREFIX) {
+            return true;
+        }
+        // A jump can just cross the boundary of a long GOP.
+        let recent = self.keep_from(
+            Stamp {
+                us: target,
+                repeat: 0,
+            },
+            None,
+            LOOKAHEAD,
+        );
+        self.prefix_exceeds(recent.us, Self::LONG_PREFIX)
+    }
+
     // A deep jump has already decoded the neighbours that would otherwise
     // require another full prefix scan after just a few reverse steps.
     // Never borrow more than the single-step limit outside a checked scan.
@@ -657,24 +674,22 @@ impl Movie {
         if self.decoder.rewind_slots() >= 4
             && (5..=BORROW_WINDOW).contains(&self.history.capacity())
             && self.companion.is_none()
-            && (self.prefix_exceeds(target, Self::LONG_PREFIX) || {
-                // A jump can just cross the boundary of a long GOP.
-                let recent = self.keep_from(
-                    Stamp {
-                        us: target,
-                        repeat: 0,
-                    },
-                    None,
-                    LOOKAHEAD,
-                );
-                self.prefix_exceeds(recent.us, Self::LONG_PREFIX)
-            })
+            && self.near_long_gop(target)
         {
             (self.limit_slots(display, slots, true), true)
         } else if numbered {
             (self.limit_slots(display, slots, false), false)
         } else {
             (0, false)
+        }
+    }
+
+    // A direct resume at a checked keyframe has no predecessor in
+    // history. Prepare only if still paused after the scrub delay.
+    pub(super) fn prime_restored_key(&mut self, target: Stamp, display: &Presenter) {
+        self.prime_boundary(display);
+        if matches!(self.reverse.input, Input::Priming(_)) {
+            self.reverse.restored_key = Some(target);
         }
     }
 
@@ -1075,9 +1090,15 @@ impl Movie {
     /// the decoder catches up. Compare both PTS and occurrence at the tail.
     fn rejoin_one(&mut self) -> Result<(), String> {
         let tail = self.history.last().ok_or("No forward history")?.stamp();
-        if self.reverse.scan.is_none() {
-            // Interrupted by a budget change or a failed speculative scan.
-            self.decoder.seek(tail.us.saturating_sub(1))?;
+        // A verified keyframe has no earlier picture at the same time.
+        // Rejoin there even if the preceding GOP is only partly decoded.
+        let exact = self.reverse.restored_key.take() == Some(tail);
+        if exact || self.reverse.scan.is_none() {
+            self.decoder.seek(if exact {
+                tail.us
+            } else {
+                tail.us.saturating_sub(1)
+            })?;
             self.reverse.scan = Some(Scan::new(tail, tail, 0));
         }
         let scan = self.reverse.scan.as_mut().unwrap();
