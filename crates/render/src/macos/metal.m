@@ -49,6 +49,7 @@ enum { DrawError = -1, DrawBusy = 0, DrawAccepted = 1, DrawHidden = 2 };
     id<MTLTexture> offscreen;
     id<MTLRenderPipelineState> sdr, edr;
     CVMetalTextureCacheRef cache;
+    size_t mappedSinceFlush;
     CAMetalLayer *layer;
     dispatch_semaphore_t slots;
     // A resize becomes visible to the worker only after its main-thread
@@ -378,6 +379,15 @@ void *vcat_metal_video(void *context, CVPixelBufferRef source, unsigned width, u
         MTLPixelFormat uvFormat = deep ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
         VCatTexture *image = [VCatTexture new];
         if (gpu->cache && CVPixelBufferGetIOSurface(source)) {
+            // Fast scans can bind many UHD IOSurfaces within a single age
+            // interval. Also evict unused bindings every 64 MiB of imports.
+            // History and in-flight commands own their CVMetalTexture refs.
+            const size_t batch = 64 * 1024 * 1024;
+            if (gpu->mappedSinceFlush && cost > batch - gpu->mappedSinceFlush) {
+                CVMetalTextureCacheFlush(gpu->cache, 0);
+                gpu->mappedSinceFlush = 0;
+            }
+            gpu->mappedSinceFlush += MIN(cost, batch);
             image->y = plane(gpu,source,0,yFormat,layout->y,&image->yRef);
             if (planar) image->uv = plane(gpu,source,1,uvFormat,layout->uv,&image->uvRef);
             if (image->y && (!planar || image->uv)) {
