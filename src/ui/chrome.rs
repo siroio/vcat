@@ -30,7 +30,7 @@ impl View {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .pl(px(9.))
+                    .pl(px(if cfg!(target_os = "macos") { 82. } else { 9. }))
                     .pr(px(8.))
                     .gap(px(7.))
                     .window_control_area(WindowControlArea::Drag)
@@ -88,8 +88,11 @@ impl View {
                     cx.listener(|v, _, _, cx| v.show_settings(v.page.is_none().then_some(0), cx)),
                 ),
             )
-            .child(divider(14.).mx(px(6.)))
-            .child(window_buttons(window))
+            .when(cfg!(windows), |row| {
+                row.child(divider(14.).mx(px(6.)))
+                    .child(window_buttons(window))
+            })
+            .when(cfg!(target_os = "macos"), |row| row.pr(px(8.)))
     }
 
     pub(super) fn welcome(&self, cx: &mut Context<Self>) -> Div {

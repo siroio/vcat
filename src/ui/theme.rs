@@ -22,9 +22,18 @@ pub(super) const SELECTED: u32 = 0x504637;
 pub(super) const ERROR: u32 = 0xff9985;
 pub(super) const SIGNAL: u32 = 0x93cc83;
 
+#[cfg(windows)]
 pub(super) const JP: &str = "Yu Gothic UI";
+#[cfg(windows)]
 pub(super) const LATIN: &str = "Segoe UI";
+#[cfg(windows)]
 pub(super) const MONO: &str = "Consolas";
+#[cfg(target_os = "macos")]
+pub(super) const JP: &str = "Hiragino Sans";
+#[cfg(target_os = "macos")]
+pub(super) const LATIN: &str = ".SystemUIFont";
+#[cfg(target_os = "macos")]
+pub(super) const MONO: &str = "Menlo";
 pub(super) const HEADER: f32 = 30.;
 
 pub(super) fn surface() -> Div {

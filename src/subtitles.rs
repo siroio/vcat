@@ -657,8 +657,9 @@ mod tests {
         let ffmpeg = std::env::var_os("FFMPEG_DIR")
             .map(PathBuf::from)
             .or_else(|| dir_ancestors().find(|p| p.is_dir()))
-            .map(|p| p.join("bin/ffmpeg.exe"))
-            .unwrap_or_else(|| PathBuf::from("ffmpeg.exe"));
+            .map(|p| p.join("bin"))
+            .unwrap_or_default()
+            .join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX));
         let res = Command::new(ffmpeg)
             .args([
                 "-v",

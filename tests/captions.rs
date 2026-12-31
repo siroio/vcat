@@ -1,9 +1,9 @@
 //! Optional GUI and CLI test. The player and all helpers use a private control pipe.
-#![cfg(windows)]
+
+mod support;
 
 use std::{
     env, fs,
-    os::windows::process::CommandExt,
     path::PathBuf,
     process::{Child, Command, Stdio},
     thread::sleep,
@@ -23,11 +23,10 @@ impl Session {
     }
 
     fn vcat(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_vcat"));
+        let mut command = support::player();
         command
             .env("VCAT_INSTANCE", format!("captions-{}", std::process::id()))
-            .env("VCAT_CONFIG", self.dir.join("config.toml"))
-            .creation_flags(0x08000000); // CREATE_NO_WINDOW for helper consoles.
+            .env("VCAT_CONFIG", self.dir.join("config.toml"));
         command
     }
 
@@ -73,10 +72,7 @@ impl Session {
 
         let video = self.dir.join("第2話 動画.mkv");
         fs::write(self.dir.join("第3話 動画.mkv"), b"broken").unwrap();
-        let ffmpeg = env::var_os("FFMPEG_DIR")
-            .map(|dir| PathBuf::from(dir).join("bin/ffmpeg.exe"))
-            .unwrap_or_else(|| "ffmpeg.exe".into());
-        let output = Command::new(ffmpeg)
+        let output = support::ffmpeg()
             .args([
                 "-nostdin",
                 "-v",
@@ -175,7 +171,7 @@ impl Drop for Session {
 }
 
 #[test]
-#[ignore = "launches a Windows desktop player and requires ffmpeg.exe"]
+#[ignore = "launches a desktop player and requires FFmpeg"]
 fn paused_text_follows_track_selection_delay_and_seeks() {
     let mut session = Session::new();
     session.start();

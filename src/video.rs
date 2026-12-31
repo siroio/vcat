@@ -6,6 +6,7 @@ use std::{
 use vcat_controls::{Config, Track};
 use vcat_decode::{CheckedSeek, Decoder, Frame, Source};
 use vcat_render::{Delivery, Picture, Presenter};
+#[cfg(windows)]
 use windows::{Win32::Graphics::Direct3D11::ID3D11Device, core::Interface};
 
 use crate::{
@@ -16,7 +17,7 @@ use crate::{
 
 mod companion;
 mod reverse;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests;
 use reverse::Reverse;
 
@@ -49,7 +50,7 @@ pub struct Sample {
     pub duration: i64,
     pub number: Option<u64>,
     pub transfer: i32,
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pruned: bool,
     repeat: usize,
 }
@@ -104,7 +105,8 @@ impl Movie {
     pub fn read_first(
         path: &Path,
         hwdec: bool,
-        device: &ID3D11Device,
+        #[cfg(windows)] device: &ID3D11Device,
+        #[cfg(target_os = "macos")] device: *mut std::ffi::c_void,
     ) -> Result<(Decoder, Frame), String> {
         Self::decode_first(Source::probe(path)?, hwdec, device)
     }
@@ -112,7 +114,8 @@ impl Movie {
     pub fn decode_first(
         source: Source<'_>,
         hwdec: bool,
-        device: &ID3D11Device,
+        #[cfg(windows)] device: &ID3D11Device,
+        #[cfg(target_os = "macos")] device: *mut std::ffi::c_void,
     ) -> Result<(Decoder, Frame), String> {
         let path = source.path();
         let open = |source: Source<'_>, device| -> Result<_, String> {
@@ -126,7 +129,9 @@ impl Movie {
             Ok((decoder, first))
         };
         if hwdec {
-            open(source, device.as_raw()).or_else(|err| {
+            #[cfg(windows)]
+            let device = device.as_raw();
+            open(source, device).or_else(|err| {
                 diagnostic!("Hardware decode unavailable ({err}), retrying on CPU");
                 open(Source::probe(path)?, std::ptr::null_mut())
             })
@@ -329,10 +334,21 @@ impl Movie {
         repeat: usize,
         display: &mut Presenter,
     ) -> Result<Sample, String> {
-        let mut image = if let Some((texture, index)) = frame.d3d11() {
-            // SAFETY: This frame holds the decoder slice until the copy is submitted
-            // to the same D3D11 device. The history owns only the independent copy.
-            unsafe { display.upload_d3d11(texture, index, frame.width, frame.height)? }
+        #[cfg(windows)]
+        let surface = frame.d3d11();
+        #[cfg(target_os = "macos")]
+        let surface = frame.videotoolbox();
+        let mut image = if let Some(surface) = surface {
+            // SAFETY: the frame holds the D3D11 slice until the GPU copy is submitted.
+            #[cfg(windows)]
+            unsafe {
+                display.upload_d3d11(surface.0, surface.1, frame.width, frame.height)?
+            }
+            // SAFETY: the renderer retains the pixel buffer while the frame is still alive.
+            #[cfg(target_os = "macos")]
+            unsafe {
+                display.upload_videotoolbox(surface, frame.width, frame.height)?
+            }
         } else if let Some(bytes) = frame.rgb10() {
             display.upload_rgb10(bytes, frame.width, frame.height)?
         } else {
@@ -351,7 +367,7 @@ impl Movie {
         image.set_hdr_info(frame.color_trc, frame.color_primaries, frame.peak_nits);
         Ok(Sample {
             transfer: frame.color_trc,
-            #[cfg(test)]
+            #[cfg(all(test, windows))]
             pruned: frame.pruned_prefix(),
             image,
             us: frame.pts_us,

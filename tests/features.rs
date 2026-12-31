@@ -1,7 +1,8 @@
 //! Optional GUI smoke test for audio controls and persisted playback settings.
+mod support;
+
 use std::{
     env, fs,
-    os::windows::process::CommandExt,
     path::PathBuf,
     process::{Child, Command, Stdio},
     thread::sleep,
@@ -22,10 +23,7 @@ impl Session {
 
         // 30 fps puts 1.5 s exactly on a frame boundary. Both audio tracks
         // are silent even if the system playback device is at full volume.
-        let ffmpeg = env::var_os("FFMPEG_DIR")
-            .map(|p| PathBuf::from(p).join("bin/ffmpeg.exe"))
-            .unwrap_or_else(|| PathBuf::from("ffmpeg.exe"));
-        let result = Command::new(ffmpeg)
+        let result = support::ffmpeg()
             .args(["-v", "error", "-nostdin"])
             .args(["-f", "lavfi", "-i", "color=s=320x180:r=30:d=12"])
             .args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=12"])
@@ -39,7 +37,6 @@ impl Session {
             ])
             .args(["-c:v", "ffv1", "-g", "15", "-c:a", "pcm_s16le"])
             .arg(session.dir.join("silent.mkv"))
-            .creation_flags(0x08000000)
             .output()
             .unwrap();
         assert!(
@@ -51,10 +48,9 @@ impl Session {
     }
 
     fn vcat(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vcat"));
+        let mut cmd = support::player();
         cmd.env("VCAT_INSTANCE", format!("features-{}", std::process::id()))
-            .env("VCAT_CONFIG", self.dir.join("config.toml"))
-            .creation_flags(0x08000000);
+            .env("VCAT_CONFIG", self.dir.join("config.toml"));
         cmd
     }
 
@@ -128,7 +124,7 @@ impl Drop for Session {
 }
 
 #[test]
-#[ignore = "opens two Windows player sessions and requires ffmpeg.exe and an audio endpoint"]
+#[ignore = "opens two player sessions and requires FFmpeg and an audio endpoint"]
 fn audio_controls_and_resume_survive_restart() {
     let mut app = Session::new();
     app.launch();

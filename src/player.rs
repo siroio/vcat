@@ -4,6 +4,8 @@ mod recovery;
 mod review;
 mod rewind;
 #[cfg(test)]
+mod startup_tests;
+#[cfg(all(test, windows))]
 mod tests;
 use crate::{
     audio::ComApartment, history::available_history, plugins::Plugins, subtitles::Subtitles,
@@ -149,7 +151,19 @@ impl Snapshot {
             "position" => format!("{:.6}", self.position as f64 / 1e6),
             "duration" => format!("{:.6}", self.duration as f64 / 1e6),
             "resolution" => format!("{}x{}", self.size.0, self.size.1),
-            "decoder" => if self.hardware { "d3d11va" } else { "cpu" }.into(),
+            "decoder" => if self.hardware {
+                #[cfg(windows)]
+                {
+                    "d3d11va"
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    "videotoolbox"
+                }
+            } else {
+                "cpu"
+            }
+            .into(),
             "audio" => self.audio.to_string(),
             "volume" => self.volume.to_string(),
             "muted" => self.muted.to_string(),
@@ -344,12 +358,12 @@ fn seconds(us: i64) -> String {
 }
 type Answer = Result<String, String>;
 enum Action {
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     RecreateVideo,
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     InvalidateAudio,
     Command(Command, Option<Sender<Answer>>),
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     ObserveRewind(Sender<tests::Presentation>),
     FrameNumbers(bool),
     Preview(Option<(i64, f32)>),
@@ -447,7 +461,7 @@ impl Handle {
             let mut player = Player {
                 movie: None,
                 rewind: None,
-                #[cfg(test)]
+                #[cfg(all(test, windows))]
                 observer: None,
                 recovery: Recovery::default(),
                 skipped: 0,
@@ -540,7 +554,15 @@ impl Handle {
 }
 
 impl PendingHandle {
-    /// GPUI has initialized its D3D device. Overlap the video device and
+    #[cfg(target_os = "macos")]
+    pub fn external_commands(&self) -> impl Fn(Command) + Clone + use<> {
+        let tx = self.handle.tx.clone();
+        move |cmd| {
+            let _ = tx.send(Action::Command(cmd, None));
+        }
+    }
+
+    /// GPUI has initialized its graphics device. Overlap the video device and
     /// first decode with window creation, without racing the two devices.
     pub fn graphics_ready(&self) {
         let _ = self.window.send(WindowStage::GraphicsReady);
@@ -561,7 +583,7 @@ impl Drop for Handle {
 
 struct Player {
     rewind: Option<Rewind>,
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     observer: Option<Sender<tests::Presentation>>,
     dock: Dock,
     frame_numbers: bool,
@@ -780,7 +802,7 @@ impl Player {
         self.subtitles = Subtitles::default();
         self.sub_labels = Arc::default();
         self.caption.clear();
-        // Keep the second D3D device, video child and swap chain off the idle
+        // Keep the video device and presentation resources off the idle
         // startup path. The GPUI thread owns hwnd and keeps pumping messages.
         let resume = |path: &std::path::Path| {
             if !auto && self.config.resume {
@@ -1349,9 +1371,9 @@ impl Player {
                 delay = delay.min(Duration::from_millis(2));
             }
             match rx.recv_timeout(delay) {
-                #[cfg(test)]
+                #[cfg(all(test, windows))]
                 Ok(Action::RecreateVideo) => self.recover_display(),
-                #[cfg(test)]
+                #[cfg(all(test, windows))]
                 Ok(Action::InvalidateAudio) => {
                     if let Some(movie) = &mut self.movie {
                         movie.audio = None;
@@ -1386,7 +1408,7 @@ impl Player {
                         self.update();
                     }
                 }
-                #[cfg(test)]
+                #[cfg(all(test, windows))]
                 Ok(Action::ObserveRewind(tx)) => self.observer = Some(tx),
                 Ok(Action::Command(cmd, reply)) => {
                     if !matches!(

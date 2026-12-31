@@ -52,6 +52,7 @@ fn ass_worker_is_lazy_exact_when_paused_and_dropped_on_track_change() {
     assert!(image(&mut s, 500_000).is_none());
 }
 
+#[cfg(windows)]
 #[test]
 fn paused_presentation_survives_device_recreation_and_ass_falls_back_to_text() -> Result<(), String>
 {

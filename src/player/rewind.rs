@@ -1,6 +1,7 @@
 //! Continuous single-frame inspection runs on the existing playback thread.
 use super::{Answer, Command, Movie, Player, Presenter};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::HANDLE,
     System::Threading::{
@@ -21,6 +22,7 @@ pub(super) struct Rewind {
     first: bool,
     scan_started: Option<Instant>,
     switched: bool,
+    #[cfg(windows)]
     restore: Option<HANDLE>,
 }
 
@@ -37,6 +39,7 @@ impl Rewind {
             first: true,
             scan_started: None,
             switched: false,
+            #[cfg(windows)]
             restore: None,
             interval: Duration::from_secs_f64(1.0 / f64::from(fps.max(1))),
         }
@@ -196,6 +199,7 @@ impl Rewind {
 
     // Prioritize a sustained hold over competing normal work. Leave taps
     // and threads with a non-default priority alone.
+    #[cfg(windows)]
     fn begin_repeat(&mut self) {
         if self.first {
             // SAFETY: Rewind is !Send, so the pseudo-handle refers to the
@@ -253,6 +257,7 @@ impl Rewind {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Rewind {
     fn drop(&mut self) {
         if let Some(thread) = self.restore {
@@ -274,7 +279,7 @@ impl Player {
         // Sample on the player thread immediately before the first step.
         // A pending seek can still present between arming the observer
         // and processing the press. That flip belongs to the setup.
-        #[cfg(test)]
+        #[cfg(all(test, windows))]
         if let Some(tx) = &self.observer {
             tx.send(super::tests::Presentation::read(self)).unwrap();
         }
@@ -298,6 +303,7 @@ impl Player {
             return;
         };
         if hold.due(movie, display) {
+            #[cfg(windows)]
             hold.begin_repeat();
             let result = self.rewind_one();
             self.publish_result(&result);
@@ -329,7 +335,7 @@ impl Player {
         };
         let before = current(self);
         let result = self.execute(Command::Step(-1));
-        #[cfg(test)]
+        #[cfg(all(test, windows))]
         if result.is_ok()
             && let Some(tx) = &self.observer
         {
@@ -349,6 +355,7 @@ impl Player {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn held_rewind_restores_the_playback_thread_priority() {
     // SAFETY: This pseudo-handle refers to the current test thread.

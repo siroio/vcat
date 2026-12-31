@@ -1,7 +1,8 @@
 //! Optional end-to-end test. Runs a real GPUI player on an isolated control pipe.
+mod support;
+
 use std::{
     env, fs,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread::sleep,
@@ -14,9 +15,8 @@ struct Player {
 }
 
 fn vcat() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vcat"));
-    cmd.env("VCAT_INSTANCE", format!("smoke-{}", std::process::id()))
-        .creation_flags(0x08000000); // CREATE_NO_WINDOW suppresses the helper console.
+    let mut cmd = support::player();
+    cmd.env("VCAT_INSTANCE", format!("smoke-{}", std::process::id()));
     cmd
 }
 
@@ -81,10 +81,7 @@ impl Drop for Player {
 }
 
 fn generate(output: &Path, options: &[&str]) {
-    let ffmpeg = env::var_os("FFMPEG_DIR")
-        .map(|p| PathBuf::from(p).join("bin/ffmpeg.exe"))
-        .unwrap_or_else(|| PathBuf::from("ffmpeg.exe"));
-    let result = Command::new(ffmpeg)
+    let result = support::ffmpeg()
         .args([
             "-v",
             "error",
@@ -106,7 +103,7 @@ fn generate(output: &Path, options: &[&str]) {
 }
 
 #[test]
-#[ignore = "launches a Windows desktop player and requires ffmpeg.exe"]
+#[ignore = "launches a desktop player and requires FFmpeg"]
 fn controls_seek_rewind_and_file_boundaries() {
     let dir = env::temp_dir().join(format!("vcat playback {}", std::process::id()));
     fs::create_dir(&dir).unwrap();

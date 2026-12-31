@@ -15,10 +15,13 @@ pub(super) enum RewindSource {
 pub(super) fn chord(key: &str, modifiers: Modifiers) -> String {
     let mut text = String::new();
     for (down, prefix) in [
-        (modifiers.control, "ctrl+"),
+        (
+            modifiers.control || (cfg!(target_os = "macos") && modifiers.platform),
+            "ctrl+",
+        ),
         (modifiers.alt, "alt+"),
         (modifiers.shift, "shift+"),
-        (modifiers.platform, "win+"),
+        (cfg!(windows) && modifiers.platform, "win+"),
     ] {
         if down {
             text.push_str(prefix)
@@ -65,6 +68,9 @@ pub(super) fn display(device: Device, mut key: &str) -> String {
     let mut label = String::new();
     while let Some((modifier, rest)) = key.split_once('+') {
         label.push_str(match modifier {
+            "ctrl" if cfg!(target_os = "macos") => "⌘",
+            "alt" if cfg!(target_os = "macos") => "⌥",
+            "shift" if cfg!(target_os = "macos") => "⇧",
             "ctrl" => "Ctrl+",
             "shift" => "Shift+",
             "alt" => "Alt+",
@@ -311,9 +317,20 @@ mod tests {
         assert_eq!(chord("escape", Modifiers::default()), "esc");
         assert_eq!(chord("comma", ctrl), "ctrl+,");
         assert_eq!(chord("o", both), "ctrl+shift+o");
-        assert_eq!(display(Device::Keyboard, &chord("+", ctrl)), "Ctrl++");
-        assert_eq!(display(Device::Keyboard, "shift+right"), "Shift+→");
-        assert_eq!(display(Device::Mouse, "shift+right"), "Shift+右クリック");
+        if cfg!(target_os = "macos") {
+            let cmd = Modifiers {
+                platform: true,
+                ..Modifiers::default()
+            };
+            assert_eq!(chord("comma", cmd), "ctrl+,");
+            assert_eq!(chord("o", cmd), "ctrl+o");
+            assert_eq!(display(Device::Keyboard, &chord("+", cmd)), "⌘+");
+            assert_eq!(display(Device::Keyboard, "shift+right"), "⇧→");
+        } else {
+            assert_eq!(display(Device::Keyboard, &chord("+", ctrl)), "Ctrl++");
+            assert_eq!(display(Device::Keyboard, "shift+right"), "Shift+→");
+            assert_eq!(display(Device::Mouse, "shift+right"), "Shift+右クリック");
+        }
         let mut cfg = Config::default();
         assert_eq!(
             shortcut(&cfg, Device::Keyboard, &Command::Step(-1).into()).as_deref(),

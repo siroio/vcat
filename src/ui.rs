@@ -3,6 +3,8 @@ mod dock;
 mod entry;
 mod icons;
 mod input;
+#[cfg(target_os = "macos")]
+mod macos;
 mod ruler;
 mod settings;
 mod theme;
@@ -30,6 +32,8 @@ const HIDE_AFTER: Duration = Duration::from_millis(2300);
 
 struct View {
     player: Handle,
+    #[cfg(target_os = "macos")]
+    _video_host: vcat_render::VideoHost,
     state: Snapshot,
     config: Config,
     focus: FocusHandle,
@@ -97,6 +101,7 @@ fn pick(view: Entity<View>, source: Source, cx: &mut App) {
 
 // Run on the main window's thread after the GPUI entity borrow ends.
 // Restoring can re-enter GPUI through size and focus changes.
+#[cfg(windows)]
 fn activate_window(raw: isize) {
     use windows::Win32::{
         Foundation::HWND,
@@ -135,11 +140,22 @@ impl View {
         pending: PendingHandle,
         opening_media: bool,
     ) -> Self {
-        let RawWindowHandle::Win32(raw) = HasWindowHandle::window_handle(window)
-            .expect("GPUI HWND")
-            .as_raw()
-        else {
+        let raw = HasWindowHandle::window_handle(window)
+            .expect("GPUI window")
+            .as_raw();
+        #[cfg(windows)]
+        let RawWindowHandle::Win32(raw) = raw else {
             unreachable!("Windows renderer")
+        };
+        #[cfg(target_os = "macos")]
+        let host = {
+            let RawWindowHandle::AppKit(raw) = raw else {
+                unreachable!("AppKit renderer")
+            };
+            // SAFETY: GPUI constructs the view on the AppKit thread and the
+            // NSView belongs to the live window borrowed above.
+            unsafe { vcat_render::VideoHost::new(raw.ns_view.as_ptr() as isize) }
+                .expect("GPUI AppKit view")
         };
         let initial_rect = opening_media.then(|| {
             let size = window.viewport_size();
@@ -147,11 +163,15 @@ impl View {
             let height = (f32::from(size.height) - HEADER - TRANSPORT).max(0.);
             video_rect(HEADER, width, height, window.scale_factor())
         });
+        #[cfg(windows)]
         let hwnd = raw.hwnd.get();
+        #[cfg(target_os = "macos")]
+        let hwnd = host.handle();
         let player = pending.attach(hwnd, initial_rect);
         let close = player.on_close();
         window.on_window_should_close(cx, move |_, _| close());
-        let main_id = Window::window_handle(window).window_id();
+        let main = Window::window_handle(window);
+        let main_id = main.window_id();
         let this = cx.weak_entity();
         cx.on_window_closed(move |cx, id| {
             if id == main_id {
@@ -193,7 +213,15 @@ impl View {
                     .await;
                 match this.update(cx, Self::refresh) {
                     Err(_) => break,
+                    #[cfg(windows)]
                     Ok(true) => activate_window(hwnd),
+                    #[cfg(target_os = "macos")]
+                    Ok(true) => {
+                        let _ = main.update(cx, |_, window, cx| {
+                            cx.activate(true);
+                            window.activate_window();
+                        });
+                    }
                     Ok(false) => {}
                 }
             }
@@ -201,6 +229,8 @@ impl View {
         .detach();
         Self {
             player,
+            #[cfg(target_os = "macos")]
+            _video_host: host,
             state: Snapshot::default(),
             config,
             focus,
@@ -576,7 +606,8 @@ fn title_options(title: &'static str) -> Option<TitlebarOptions> {
     Some(TitlebarOptions {
         title: Some(title.into()),
         appears_transparent: true,
-        ..Default::default()
+        traffic_light_position: cfg!(target_os = "macos")
+            .then(|| gpui::point(px(12.), px((HEADER - 14.) / 2.))),
     })
 }
 
@@ -587,44 +618,49 @@ pub fn run(
 ) -> Result<(), String> {
     let opening_media = initial.is_some();
     let pending = Handle::start(config.clone(), initial, listener)?;
-    gpui_platform::application()
-        .with_assets(icons::Icons)
-        .run(move |cx: &mut App| {
-            pending.graphics_ready();
-            let chrome = HEADER + TRANSPORT;
-            let preferred = if opening_media { 1120. } else { 800. };
-            let width = cx.primary_display().map_or(preferred, |display| {
-                let screen = display.visible_bounds().size;
-                (f32::from(screen.width) - 56.)
-                    .min((f32::from(screen.height) - chrome - 52.) * 16. / 9.)
-                    .clamp(540., preferred)
-                    .floor()
-            });
-            let bounds = Bounds::centered(
-                None,
-                size(px(width), px((width * 9. / 16.).round() + chrome)),
-                cx,
-            );
-            let result = cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(540.), px(300.))),
-                    titlebar: title_options("vcat"),
-                    ..Default::default()
-                },
-                move |window, cx| {
-                    cx.new(|cx| View::new(window, cx, config, pending, opening_media))
-                },
-            );
-            cx.spawn(async move |cx| {
-                cx.update(move |cx| cx.activate(true));
-                if let Err(e) = result.await {
+    let app = gpui_platform::application().with_assets(icons::Icons);
+    #[cfg(target_os = "macos")]
+    macos::register(&app, &pending);
+    app.run(move |cx: &mut App| {
+        pending.graphics_ready();
+        let chrome = HEADER + TRANSPORT;
+        let preferred = if opening_media { 1120. } else { 800. };
+        let width = cx.primary_display().map_or(preferred, |display| {
+            let screen = display.visible_bounds().size;
+            (f32::from(screen.width) - 56.)
+                .min((f32::from(screen.height) - chrome - 52.) * 16. / 9.)
+                .clamp(540., preferred)
+                .floor()
+        });
+        let bounds = Bounds::centered(
+            None,
+            size(px(width), px((width * 9. / 16.).round() + chrome)),
+            cx,
+        );
+        let result = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(540.), px(300.))),
+                titlebar: title_options("vcat"),
+                ..Default::default()
+            },
+            move |window, cx| cx.new(|cx| View::new(window, cx, config, pending, opening_media)),
+        );
+        cx.spawn(async move |cx| {
+            cx.update(move |cx| cx.activate(true));
+            match result.await {
+                #[cfg(target_os = "macos")]
+                Ok(main) => cx.update(|cx| macos::menus(main, cx)),
+                #[cfg(windows)]
+                Ok(_) => {}
+                Err(e) => {
                     diagnostic!("vcat: {e:#}");
                     cx.update(|cx| cx.quit());
                 }
-            })
-            .detach();
-        });
+            }
+        })
+        .detach();
+    });
     Ok(())
 }
 
@@ -640,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn d3d_child_does_not_cover_the_title_or_transport_at_fractional_dpi() {
+    fn video_layer_does_not_cover_the_title_or_transport_at_fractional_dpi() {
         for scale in [1., 1.25, 1.5, 1.75, 2.] {
             let (top, width, height) = video_rect(HEADER, 1024., 574.5, scale);
             assert_eq!(top, (HEADER * scale).round() as i32);

@@ -181,19 +181,19 @@ impl Reverse {
         self.played.clear();
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(super) fn pruned_lead(&self) -> bool {
         self.lead.iter().any(|item| item.frame.pruned_prefix())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(super) fn retained(&self) -> usize {
         self.played.len() + self.lead.len() + self.scan.as_ref().map_or(0, |scan| scan.lead.len())
     }
 
     pub(super) fn defer(&mut self, prior: (Frame, Option<u64>, usize), next: Stamp, slots: usize) {
         let (frame, _, repeat) = prior;
-        if slots == 0 || frame.d3d11().is_none() {
+        if slots == 0 || !frame.has_surface() {
             self.lead.clear();
             return;
         }
@@ -469,7 +469,7 @@ impl Scan {
                     && (self.discard_before == 0 || previous.us >= self.discard_before)
                     && ((!frame.pruned_prefix() && self.expected.is_none())
                         || previous >= self.borrow_from)
-                    && prior.d3d11().is_some()
+                    && prior.has_surface()
                 {
                     defer(
                         &mut self.lead,
@@ -604,9 +604,14 @@ impl Movie {
             return;
         }
         let recent = &mut self.reverse.played;
-        if recent.back().is_some_and(|(last, prior)| {
-            prior.d3d11().map(|p| p.0) != frame.d3d11().map(|p| p.0)
-                || Stamp::next(Some(*last), stamp.us) != stamp
+        if recent.back().is_some_and(|(last, _prior)| {
+            // D3D11VA outputs may only be borrowed within the same texture
+            // array. VideoToolbox reports no spare decoder slots.
+            #[cfg(windows)]
+            if _prior.d3d11().map(|p| p.0) != frame.d3d11().map(|p| p.0) {
+                return true;
+            }
+            Stamp::next(Some(*last), stamp.us) != stamp
         }) {
             recent.clear();
         }

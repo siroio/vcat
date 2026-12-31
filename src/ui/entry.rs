@@ -214,7 +214,7 @@ impl Entry {
         cx.stop_propagation();
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
-        let ctrl = mods.control && !mods.alt;
+        let ctrl = (mods.control || (cfg!(target_os = "macos") && mods.platform)) && !mods.alt;
         if self.buffer.marked.is_some() {
             // A composition consumes its own confirmation or cancellation.
             // Neither keystroke should submit or close the surrounding dock.

@@ -196,6 +196,10 @@ impl Device {
                 break;
             };
             let index = match prefix.trim() {
+                #[cfg(target_os = "macos")]
+                "cmd" | "command" => 0,
+                #[cfg(target_os = "macos")]
+                "opt" | "option" => 1,
                 "ctrl" | "control" => 0,
                 "alt" => 1,
                 "shift" => 2,

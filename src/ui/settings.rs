@@ -11,6 +11,11 @@ use inputs::Editor;
 use vcat_controls::{AudioLayout, Command, Config, Repeat, Track};
 use vcat_controls::{Device, InputAction};
 
+#[cfg(windows)]
+const SYSTEM_OUTPUT: &str = "Windows の既定のデバイス";
+#[cfg(target_os = "macos")]
+const SYSTEM_OUTPUT: &str = "システムの既定のデバイス";
+
 const KEYS: usize = 4;
 const PROFILES: usize = 5;
 // Leave the entire playback page visible, including the resume privacy note.
@@ -570,7 +575,11 @@ fn video(owner: &View, open: bool, cx: &Context<Settings>) -> Vec<AnyElement> {
                 m.budget_bytes / 1048576
             )
         });
-        let decoder = if state.hardware { "D3D11VA" } else { "CPU" };
+        let decoder = match (state.hardware, cfg!(target_os = "macos")) {
+            (false, _) => "CPU",
+            (true, true) => "VideoToolbox",
+            (true, false) => "D3D11VA",
+        };
         let out = if state.native_hdr_active {
             "HDR10"
         } else {
@@ -612,7 +621,7 @@ fn output_choices(
     let devices = &settings.devices;
     let loading = matches!(devices, Outputs::Loading);
     let name = match (selected, devices) {
-        (None, _) => "Windows の既定のデバイス",
+        (None, _) => SYSTEM_OUTPUT,
         (Some(selected), Outputs::Ready(list)) => list
             .iter()
             .find(|(id, _)| id == selected)
@@ -649,7 +658,7 @@ fn output_choices(
                 .into_any_element(),
         );
     };
-    add(0usize, None, "Windows の既定のデバイス".into());
+    add(0usize, None, SYSTEM_OUTPUT.into());
     match devices {
         Outputs::Ready(outputs) => {
             for (i, (id, name)) in outputs.iter().enumerate() {
@@ -1002,7 +1011,7 @@ impl Render for Settings {
                         row()
                             .flex_1()
                             .h_full()
-                            .pl(px(11.))
+                            .pl(px(if cfg!(target_os = "macos") { 82. } else { 11. }))
                             .window_control_area(WindowControlArea::Drag)
                             .min_w_0()
                             .child("環境設定")
@@ -1018,7 +1027,7 @@ impl Render for Settings {
                                 )
                             }),
                     )
-                    .child(window_buttons(window)),
+                    .when(cfg!(windows), |row| row.child(window_buttons(window))),
             )
             .child(self.navigation(page, cx))
             .child(
