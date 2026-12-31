@@ -749,9 +749,19 @@ fn small_history_keeps_exact_neighbors_across_idle_scans_and_direction_changes()
         movie.step(-1, display)?;
         movie.step(-1, display)?;
         idle(movie, display);
+        at(movie, 69, 2_720_000, 0);
+        assert!(movie.history.extra_bytes() <= slots * bytes);
         let first = movie.history.first().unwrap().number;
-        if movie.decoder.hardware() {
+        if movie.decoder.rewind_slots() > 0 {
+            // A spare decoder surface extends the front by one picture.
             assert_eq!(first, Some(70 - slots as u64));
+        } else {
+            // No borrowed slots (including VideoToolbox). At the front, the
+            // staged history replaces the full window. Otherwise it stays
+            // separate until the cursor reaches that boundary.
+            let tail = if slots == 2 { 69 } else { 71 };
+            assert_eq!(first, Some(tail - slots as u64));
+            assert_eq!(movie.reverse.retained(), 0);
         }
         movie.step(1, display)?;
         at(movie, 70, 2_760_000, 0);
@@ -2307,13 +2317,15 @@ fn measure_rewind() -> Result<(), String> {
     let last = *submitted.last().unwrap();
     submitted.sort();
     eprintln!(
-        "DXGI submissions={}/150 last={last:.2?} p50={:.2?} p95={:.2?} max={:.2?}",
+        "GPU submissions={}/150 last={last:.2?} p50={:.2?} p95={:.2?} max={:.2?}",
         submitted.len(),
         submitted[(submitted.len() - 1) / 2],
         submitted[(submitted.len() - 1) * 95 / 100],
         submitted.last().unwrap()
     );
-    eprintln!("DXGI local bytes open={open_local:?} forward={forward_local:?} peak={peak_local:?}");
+    eprintln!(
+        "GPU allocated bytes open={open_local:?} forward={forward_local:?} peak={peak_local:?}"
+    );
     assert!(peak <= config.frame_limit_mib * 1024 * 1024);
     assert!(retained <= movie.decoder.rewind_slots());
     assert_eq!(hits.len(), movie.cache_hits - initial_hits);

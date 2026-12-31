@@ -1,4 +1,4 @@
-//! Recover the video child and the WASAPI stream independently. A failed
+//! Recover the video layer and the audio stream independently. A failed
 //! device must never be interpreted as EOF or advance the playlist.
 use super::{Movie, Player, Presenter, Preview, Track};
 use std::{
@@ -90,9 +90,9 @@ impl Player {
         // presented successfully. Time alone is ambiguous for repeated PTS.
         let stamp = old.current().map(|s| (s.us, s.occurrence(), s.number));
         let info = &self.review.info;
-        let hwnd = self.parent.wait(&mut self.video_rect)?;
+        let host = self.parent.wait(&mut self.video_rect)?;
         // SAFETY: same live parent and playback thread as load_current.
-        let mut output = unsafe { Presenter::new(hwnd)? };
+        let mut output = unsafe { Presenter::new(host)? };
         output.set_tone_mapping(self.config.tone_mapping)?;
         output.set_native_hdr(self.config.native_hdr)?;
         output.set_view(
@@ -179,7 +179,7 @@ impl Player {
             return;
         }
         // A specific endpoint is never rerouted to speakers. Default output
-        // follows the Windows multimedia default, also after a USB hot-plug.
+        // follows the default playback device, also after a USB hot-plug.
         match movie.configure_audio(list.current(), &self.config, true, false) {
             Ok(()) if movie.audio.is_some() => {
                 self.recovery.failures = 0;

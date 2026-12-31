@@ -520,7 +520,11 @@ fn video(owner: &View, open: bool, cx: &Context<Settings>) -> Vec<AnyElement> {
             cx,
         ),
         checkbox(
-            "対応ディスプレイに HDR10 で出力",
+            if cfg!(target_os = "macos") {
+                "対応ディスプレイに EDR で出力"
+            } else {
+                "対応ディスプレイに HDR10 で出力"
+            },
             cfg.native_hdr,
             Command::NativeHdr(!cfg.native_hdr),
             cx,
@@ -581,7 +585,11 @@ fn video(owner: &View, open: bool, cx: &Context<Settings>) -> Vec<AnyElement> {
             (true, false) => "D3D11VA",
         };
         let out = if state.native_hdr_active {
-            "HDR10"
+            if cfg!(target_os = "macos") {
+                "EDR"
+            } else {
+                "HDR10"
+            }
         } else {
             "SDR"
         };

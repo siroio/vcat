@@ -74,9 +74,30 @@ jobs:
         if: ${{ !cancelled() && steps.player.outcome == 'success' }}
         timeout-minutes: 6
         run: cargo test --locked --test macos --test playback --test captions --no-fail-fast -- --ignored --nocapture --test-threads=1
+      - name: Check Core Audio controls and resume with a silent clip
+        if: ${{ !cancelled() && steps.player.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          if system_profiler SPAudioDataType | grep -q 'Default Output Device: Yes'; then
+            cargo test --locked --test features -- --ignored --nocapture --test-threads=1
+          else
+            echo '::notice::No default sound device. Physical audio output needs a Mac with an active endpoint.'
+          fi
       - name: Check Apple Silicon app bundle
         if: ${{ !cancelled() && steps.player.outcome == 'success' }}
         run: ./build-macos.sh --debug --no-build
+      - name: Verify the app through Launch Services and Metal presentation counts
+        if: ${{ !cancelled() && steps.player.outcome == 'success' }}
+        timeout-minutes: 3
+        run: bash packaging/macos/test-app.sh target/debug/vcat.app
+      - name: Check 150 ordered reverse steps on 4K H.264 across keyframes
+        if: ${{ !cancelled() && steps.player.outcome == 'success' }}
+        timeout-minutes: 6
+        run: |
+          export VCAT_REVERSE_PROBE="$RUNNER_TEMP/vcat-uhd.mp4"
+          ffmpeg -v error -nostdin -f lavfi -i 'testsrc2=s=3840x2160:r=30:d=6' -an \
+            -c:v libx264 -preset ultrafast -threads 3 -g 90 -bf 3 -sc_threshold 0 -pix_fmt yuv420p "$VCAT_REVERSE_PROBE"
+          VCAT_REVERSE_FPS=30 cargo test --locked --bin vcat video::tests::measure_rewind -- --exact --ignored --nocapture
       - name: Check all targets
         if: ${{ !cancelled() }}
         run: cargo clippy --workspace --locked --all-targets -- -D warnings

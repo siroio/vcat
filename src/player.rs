@@ -123,7 +123,11 @@ impl Snapshot {
             "tone-mapping" => if cfg.tone_mapping { "auto" } else { "off" }.into(),
             "native-hdr" => cfg.native_hdr.to_string(),
             "output" => if self.native_hdr_active {
-                "hdr10"
+                if cfg!(target_os = "macos") {
+                    "edr"
+                } else {
+                    "hdr10"
+                }
             } else {
                 "sdr"
             }
@@ -395,14 +399,14 @@ enum Parent {
 
 impl Parent {
     // A slow probe may finish after both messages are queued. Consume the
-    // initial rectangle only once, when the HWND itself arrives.
+    // initial rectangle only once, when the native window is ready.
     fn receive(&mut self, rect: &mut Option<VideoRect>) -> Result<(), String> {
         if let Self::Waiting(rx) = self
-            && let WindowStage::Created(hwnd, initial) =
+            && let WindowStage::Created(host, initial) =
                 rx.recv().map_err(|_| "window creation cancelled")?
         {
             *rect = initial;
-            *self = Self::Attached(hwnd);
+            *self = Self::Attached(host);
         }
         Ok(())
     }
@@ -410,7 +414,7 @@ impl Parent {
     fn wait(&mut self, rect: &mut Option<VideoRect>) -> Result<isize, String> {
         loop {
             match self {
-                Self::Attached(hwnd) => return Ok(*hwnd),
+                Self::Attached(host) => return Ok(*host),
                 Self::Waiting(_) => self.receive(rect)?,
             }
         }
@@ -568,9 +572,9 @@ impl PendingHandle {
         let _ = self.window.send(WindowStage::GraphicsReady);
     }
 
-    pub fn attach(self, hwnd: isize, rect: Option<VideoRect>) -> Handle {
+    pub fn attach(self, host: isize, rect: Option<VideoRect>) -> Handle {
         // A failed GPUI open drops the sender instead and releases the worker.
-        let _ = self.window.send(WindowStage::Created(hwnd, rect));
+        let _ = self.window.send(WindowStage::Created(host, rect));
         self.handle
     }
 }
@@ -803,7 +807,7 @@ impl Player {
         self.sub_labels = Arc::default();
         self.caption.clear();
         // Keep the video device and presentation resources off the idle
-        // startup path. The GPUI thread owns hwnd and keeps pumping messages.
+        // startup path. The GPUI thread owns host and keeps pumping messages.
         let resume = |path: &std::path::Path| {
             if !auto && self.config.resume {
                 self.positions.lookup(path)
@@ -830,10 +834,10 @@ impl Player {
                         .map(|(decoder, first)| (decoder, first, saved))
                 }));
             }
-            let hwnd = self.parent.wait(&mut self.video_rect)?;
+            let host = self.parent.wait(&mut self.video_rect)?;
             let size = self.video_rect.map(|(_, w, h)| (w, h));
             // SAFETY: Handle is owned by the live GPUI window for this worker.
-            self.display = Some(unsafe { prepared.attach(hwnd, size)? });
+            self.display = Some(unsafe { prepared.attach(host, size)? });
         }
         let display = self.display.as_mut().unwrap();
         if was_zoomed {
@@ -1180,6 +1184,15 @@ impl Player {
                 }
                 match key.as_str() {
                     "plugin-commands" => return Ok(self.plugins.names()),
+                    // Query the native queue only on demand. No extra GPU calls
+                    // are needed for snapshots or the periodic UI refresh.
+                    "presented" => {
+                        let count = self
+                            .display
+                            .as_ref()
+                            .map_or(Ok(0), Presenter::present_count)?;
+                        return Ok(count.to_string());
+                    }
                     "markers" => self.load_markers()?,
                     "chapters" => self.load_chapters()?,
                     "playlist" => self.complete_scan(true),

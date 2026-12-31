@@ -32,34 +32,47 @@ actions!(
     [Open, Folder, Preferences, Close, Minimize, Hide, Quit]
 );
 
-pub(super) fn menus(main: WindowHandle<View>, cx: &mut App) {
-    cx.on_action(move |_: &Quit, cx| {
-        let _ = main.update(cx, |v, _, _| v.player.command(Command::Quit));
-    })
-    .on_action(move |_: &Close, cx| {
-        if let Some(window) = cx.active_window() {
-            if window.window_id() == main.window_id() {
-                let _ = main.update(cx, |v, _, _| v.player.command(Command::Quit));
-            } else {
-                let _ = window.update(cx, |_, window, _| window.remove_window());
-            }
-        }
-    })
-    .on_action(|_: &Hide, cx| cx.hide())
-    .on_action(|_: &Minimize, cx| {
-        if let Some(active) = cx.active_window() {
-            let _ = active.update(cx, |_, window, _| window.minimize_window());
-        }
-    })
-    .on_action(move |_: &Preferences, cx| {
-        let _ = main.update(cx, |v, _, cx| v.show_settings(Some(0), cx));
-    })
-    .on_action(move |_: &Open, cx| {
-        let _ = main.update(cx, |_, _, cx| pick(cx.entity(), Source::File, cx));
-    })
-    .on_action(move |_: &Folder, cx| {
-        let _ = main.update(cx, |_, _, cx| pick(cx.entity(), Source::Folder, cx));
+fn open(main: WindowHandle<View>, source: Source, cx: &mut App) {
+    cx.defer(move |cx| {
+        let _ = main.update(cx, |_, _, cx| pick(cx.entity(), source, cx));
     });
+}
+
+pub(super) fn menus(main: WindowHandle<View>, cx: &mut App) {
+    // A key equivalent can fire while GPUI has the active window borrowed.
+    // Defer access until the action has finished dispatching.
+    let quit = move |cx: &mut App| {
+        cx.defer(move |cx| {
+            let _ = main.update(cx, |v, _, _| v.player.command(Command::Quit));
+        });
+    };
+    cx.on_action(move |_: &Quit, cx| quit(cx))
+        .on_action(move |_: &Close, cx| {
+            if let Some(window) = cx.active_window() {
+                if window.window_id() == main.window_id() {
+                    quit(cx);
+                } else {
+                    cx.defer(move |cx| {
+                        let _ = window.update(cx, |_, window, _| window.remove_window());
+                    });
+                }
+            }
+        })
+        .on_action(|_: &Hide, cx| cx.hide())
+        .on_action(|_: &Minimize, cx| {
+            if let Some(active) = cx.active_window() {
+                cx.defer(move |cx| {
+                    let _ = active.update(cx, |_, window, _| window.minimize_window());
+                });
+            }
+        })
+        .on_action(move |_: &Preferences, cx| {
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |v, _, cx| v.show_settings(Some(0), cx));
+            });
+        })
+        .on_action(move |_: &Open, cx| open(main, Source::File, cx))
+        .on_action(move |_: &Folder, cx| open(main, Source::Folder, cx));
     // Editing and media shortcuts are resolved by the existing TOML bindings.
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),

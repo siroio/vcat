@@ -870,7 +870,11 @@ impl View {
             );
         }
         compare.child(modes).when(state.native_hdr_active, |d| {
-            d.child(label("HDR10 出力中は比較を休止します"))
+            d.child(label(if cfg!(target_os = "macos") {
+                "EDR 出力中は比較を休止します"
+            } else {
+                "HDR10 出力中は比較を休止します"
+            }))
         })
     }
     fn marker_controls(&self, panel: &Panel, cx: &Context<Self>) -> Div {

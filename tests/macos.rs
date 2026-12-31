@@ -177,6 +177,12 @@ impl Player {
         assert_eq!(self.get("frame"), "1");
     }
 
+    fn wait_for_presentation(&self) {
+        until("a drawable submitted to the window's CAMetalLayer", || {
+            (self.get("presented").parse::<u32>().unwrap() > 0).then_some(())
+        });
+    }
+
     fn snapshot(&self, path: &Path) -> Vec<u8> {
         self.ctl(&["snapshot", path.to_str().unwrap()]);
         let bytes = fs::read(path).unwrap();
@@ -196,9 +202,11 @@ fn named_players_control_frames_and_relaunch() {
     let a = f.player("deck", "auto");
     let b = f.player("Deck", "no");
     let mut owner = a.open(&f.dir);
-    let mut peer = b.open(&second);
     a.ready(&mut owner, &first);
+    a.wait_for_presentation();
+    let mut peer = b.open(&second);
     b.ready(&mut peer, &second);
+    b.wait_for_presentation();
     assert_eq!(
         a.get("playlist"),
         format!(

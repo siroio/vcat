@@ -56,7 +56,7 @@ vcat ctl status | activate
 vcat ctl plugin NAME [TEXT] | plugins reload | get plugin-commands
 vcat ctl get NAME            file state position duration frame resolution
                              decoder audio cache-bytes cache-hits refills index count
-                             volume muted repeat gpu-bytes gpu-budget skipped error
+                             volume muted repeat gpu-bytes gpu-budget presented skipped error
                              audio-layout audio-channels audio-rate
                              speed audio-track audio-tracks audio-delay audio-device hdr tone-mapping native-hdr output
                              subtitle subtitle-tracks subtitle-text subtitle-delay subtitle-size

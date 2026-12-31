@@ -164,10 +164,10 @@ impl View {
             video_rect(HEADER, width, height, window.scale_factor())
         });
         #[cfg(windows)]
-        let hwnd = raw.hwnd.get();
+        let handle = raw.hwnd.get();
         #[cfg(target_os = "macos")]
-        let hwnd = host.handle();
-        let player = pending.attach(hwnd, initial_rect);
+        let handle = host.handle();
+        let player = pending.attach(handle, initial_rect);
         let close = player.on_close();
         window.on_window_should_close(cx, move |_, _| close());
         let main = Window::window_handle(window);
@@ -214,7 +214,7 @@ impl View {
                 match this.update(cx, Self::refresh) {
                     Err(_) => break,
                     #[cfg(windows)]
-                    Ok(true) => activate_window(hwnd),
+                    Ok(true) => activate_window(handle),
                     #[cfg(target_os = "macos")]
                     Ok(true) => {
                         let _ = main.update(cx, |_, window, cx| {

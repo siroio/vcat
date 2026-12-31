@@ -1,0 +1,71 @@
+#!/bin/bash
+# Check the packaged app via Launch Services in a logged-in test session.
+# Use an isolated instance and config. Finder and the CLI must reach the same owner.
+set -euo pipefail
+app=${1:?pass the path to vcat.app}
+app=$(cd "$app" && pwd -P)
+cli="$app/Contents/MacOS/vcat"
+work=$(mktemp -d "${TMPDIR:-/tmp}/vcat.XXXXXXXX")
+work=$(cd "$work" && pwd -P)
+export VCAT_CONFIG="$work/config.toml" VCAT_INSTANCE="bundle-$$"
+cleanup() {
+    "$cli" ctl quit 2>/dev/null || true
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+get() { "$cli" ctl get "$1"; }
+wait_for() {
+    local key=$1 expected=$2 value=""
+    for ((i=0; i<100; i++)); do
+        if value=$(get "$key" 2>/dev/null) && [[ $value == "$expected" ]]; then return; fi
+        sleep 0.1
+    done
+    printf 'Expected %s=%s, got %s\n' "$key" "$expected" "$value" >&2
+    "$cli" ctl status >&2 || true
+    exit 1
+}
+wait_for_draw() {
+    local before=$1 count
+    for ((i=0; i<100; i++)); do
+        count=$(get presented)
+        if (( count > before )); then
+            echo "Metal presentations accepted: $count"
+            return
+        fi
+        sleep 0.05
+    done
+    echo "No Metal presentation after $before" >&2
+    exit 1
+}
+
+printf '%s\n' 'playback.autoplay=false' 'playback.resume=false' 'audio.muted=true' > "$VCAT_CONFIG"
+mkdir "$work/試験"
+media="$work/試験/映像 #1.mp4"
+second="$work/試験/映像 #2.mp4"
+ffmpeg -v error -nostdin -f lavfi -i 'testsrc2=s=640x360:r=30:d=3' -an \
+    -c:v libx264 -preset veryfast -g 30 -bf 3 -pix_fmt yuv420p "$media"
+cp "$media" "$second"
+open -n -a "$app" --env "VCAT_INSTANCE=$VCAT_INSTANCE" --env "VCAT_CONFIG=$VCAT_CONFIG" "$second"
+wait_for file "$second"
+wait_for state paused
+wait_for decoder videotoolbox
+wait_for_draw 0
+
+"$cli" ctl frame-seek 65
+wait_for frame 65
+before=$(get presented)
+"$cli" ctl frame-step -1
+wait_for frame 64
+wait_for_draw "$before"
+"$cli" ctl snapshot "$work/frame.png"
+test "$(sips -g pixelWidth "$work/frame.png" | awk '/pixelWidth:/ {print $2}')" = 640
+"$cli" ctl settings video
+"$cli" ctl settings off
+open -a "$app" "$work/試験"
+wait_for file "$media"
+wait_for count 2
+"$cli" ctl next
+wait_for file "$second"
+"$cli" ctl quit
+echo "Launch Services, Japanese paths, folder playback and Metal frame changes verified."

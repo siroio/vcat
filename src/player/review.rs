@@ -360,6 +360,10 @@ impl Player {
     }
 
     pub(super) fn review_command(&mut self, action: Review) -> Answer {
+        #[cfg(windows)]
+        const COMPARISON_UNAVAILABLE: &str = "比較には映像設定で HDR10 出力をオフにしてください";
+        #[cfg(target_os = "macos")]
+        const COMPARISON_UNAVAILABLE: &str = "比較には映像設定で EDR 出力をオフにしてください";
         use Review::*;
         match action {
             Panel(mode) => {
@@ -412,7 +416,7 @@ impl Player {
             CompareFile(path) => {
                 let display = self.display.as_mut().ok_or("no display")?;
                 if display.native_hdr_active() {
-                    return Err("比較には映像設定で HDR10 出力をオフにしてください".into());
+                    return Err(COMPARISON_UNAVAILABLE.into());
                 }
                 if self.config.frame_limit_mib == 0 {
                     return Err("比較には 1 コマ以上の履歴容量が必要です".into());
@@ -442,7 +446,7 @@ impl Player {
             Pin => {
                 let display = self.display.as_mut().ok_or("no display")?;
                 if display.native_hdr_active() {
-                    return Err("比較には映像設定で HDR10 出力をオフにしてください".into());
+                    return Err(COMPARISON_UNAVAILABLE.into());
                 }
                 if current.image.bytes() > self.config.frame_limit_mib.saturating_mul(1024 * 1024) {
                     return Err("比較には 1 コマ以上の履歴容量が必要です".into());
@@ -481,7 +485,7 @@ impl Player {
                 }
                 let display = self.display.as_mut().ok_or("no display")?;
                 if reference.visible && display.native_hdr_active() {
-                    return Err("比較には映像設定で HDR10 出力をオフにしてください".into());
+                    return Err(COMPARISON_UNAVAILABLE.into());
                 }
                 let movie = self.movie.as_mut().unwrap();
                 movie.comparison_visible(reference.visible, display)?;
