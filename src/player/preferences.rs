@@ -5,7 +5,11 @@ use std::sync::Arc;
 impl Player {
     pub(super) fn save_profile(&mut self, name: &str) -> Result<(), String> {
         let saved = self.config.save_profile(name, &self.baseline)?;
-        self.config = Arc::new(saved);
+        // Other players can edit this profile concurrently. Saving must not
+        // switch this player's live audio, output device or history budget.
+        let current = Arc::make_mut(&mut self.config);
+        current.profile = saved.profile;
+        current.profiles = saved.profiles;
         self.baseline = self.config.clone();
         self.saved = true;
         Ok(())

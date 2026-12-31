@@ -355,12 +355,10 @@ impl Player {
     }
     fn change_markers(
         &mut self,
-        edit: impl FnOnce(&mut Vec<Marker>) -> Result<(), String>,
+        edit: impl FnOnce(&mut Vec<Marker>) -> bool,
     ) -> Result<(), String> {
-        let mut list = self.review.info.markers.to_vec();
-        edit(&mut list)?;
         let file = self.playlist.as_ref().unwrap().current();
-        Marker::save(file, &list)?;
+        let list = Marker::update(file, edit)?;
         Arc::make_mut(&mut self.review.info).markers = list.into();
         self.notify("markers");
         Ok(())
@@ -525,8 +523,10 @@ impl Player {
                     match markers
                         .binary_search_by_key(&(time, occurrence), |m| (m.time, m.occurrence))
                     {
-                        Ok(i) if !label.is_empty() => markers[i].label = label,
-                        Ok(_) => {}
+                        Ok(i) if !label.is_empty() && markers[i].label != label => {
+                            markers[i].label = label
+                        }
+                        Ok(_) => return false,
                         Err(i) => markers.insert(
                             i,
                             Marker {
@@ -536,17 +536,25 @@ impl Player {
                             },
                         ),
                     }
-                    Ok(())
+                    true
                 })?;
                 self.note("マーカーを保存しました");
             }
             DeleteMark(n) => {
+                // An insertion in another player can shift this index. Delete
+                // only the picture the user picked in the displayed list.
+                let selected = n
+                    .checked_sub(1)
+                    .and_then(|i| info.markers.get(i))
+                    .ok_or("marker out of range")?;
+                let target = (selected.time, selected.occurrence);
                 self.change_markers(|markers| {
-                    if n == 0 || n > markers.len() {
-                        return Err("marker out of range".into());
-                    }
-                    markers.remove(n - 1);
-                    Ok(())
+                    let Ok(i) = markers.binary_search_by_key(&target, |m| (m.time, m.occurrence))
+                    else {
+                        return false;
+                    };
+                    markers.remove(i);
+                    true
                 })?;
                 self.note("マーカーを削除しました");
             }
