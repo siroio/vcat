@@ -124,11 +124,48 @@ impl Drop for Session {
 }
 
 #[test]
-#[ignore = "opens two player sessions and requires FFmpeg and an audio endpoint"]
+#[ignore = "opens player sessions and requires FFmpeg and an audio endpoint"]
 fn audio_controls_and_resume_survive_restart() {
     let mut app = Session::new();
     app.launch();
-    for page in ["playback", "video", "audio", "subtitle", "keys", "off"] {
+    app.ctl(&["volume", "14"]);
+    app.ctl(&["mute"]);
+    app.ctl(&["speed", "1.75"]);
+    app.ctl(&["seek", "1.5"]);
+    app.quit();
+    app.launch();
+    // A regular close remembers audio, without storing other unsaved settings.
+    app.expect("volume", "14");
+    app.expect("muted", "true");
+    app.expect("speed", "1.00");
+    app.expect("position", "0.000000");
+    app.expect("resume", "false");
+    app.ctl(&["set", "audio.unmute_on_adjust", "off"]);
+    app.ctl(&["set", "audio.volume_step", "2"]);
+    app.ctl(&["volume-up"]);
+    app.expect("volume", "16");
+    app.expect("muted", "true");
+    app.ctl(&["set", "playback.speed_step", "5"]);
+    app.ctl(&["speed-down"]);
+    app.expect("speed", "0.95");
+    app.ctl(&["set", "subtitle.color", "amber"]);
+    app.ctl(&["set", "playback.seek_seconds", "2"]);
+    app.ctl(&["seek-forward"]);
+    app.expect("position", "2.000000");
+    app.ctl(&["seek-backward"]);
+    app.expect("position", "0.000000");
+    app.ctl(&["step-rate", "24"]);
+    for page in [
+        "playback",
+        "video",
+        "audio",
+        "subtitle",
+        "keys",
+        "interface",
+        "updates",
+        "profiles",
+        "off",
+    ] {
         app.ctl(&["settings", page]);
         sleep(Duration::from_millis(100));
         app.expect("state", "paused");
@@ -171,5 +208,16 @@ fn audio_controls_and_resume_survive_restart() {
     app.expect("speed", "2.00");
     app.expect("audio-track", "2");
     app.expect("audio-delay", "200");
+    app.expect("audio.volume_step", "2");
+    app.expect("subtitle.color", "amber");
+    app.expect("step-rate", "24");
+    app.ctl(&["set", "audio.remember_volume", "off"]);
+    app.ctl(&["save-settings"]);
+    app.ctl(&["volume", "5"]);
+    app.ctl(&["mute"]);
+    app.quit();
+    app.launch();
+    app.expect("volume", "16");
+    app.expect("muted", "true");
     app.quit();
 }

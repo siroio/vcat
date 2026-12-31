@@ -288,7 +288,8 @@ impl View {
     }
     pub(super) fn transport(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let value = self.volume_drag.unwrap_or(self.state.volume);
-        let muted = self.volume_drag.is_none() && self.state.muted;
+        let muted = self.state.muted
+            && (self.volume_drag.is_none() || !self.cfg().options.unmute_on_adjust);
         let speaker = if muted || value == 0 {
             Icon::Mute
         } else {

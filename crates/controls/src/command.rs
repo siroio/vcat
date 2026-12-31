@@ -136,6 +136,8 @@ pub enum Command {
     Speed(u16),
     SpeedUp,
     SpeedDown,
+    Set(crate::Preference),
+    StepRate(u32),
     AudioTrack(Track),
     AudioDevice(Option<String>),
     AudioLayout(AudioLayout),
@@ -173,6 +175,8 @@ pub enum Command {
     Step(i32),
     /// Absolute playback position in microseconds.
     Seek(i64),
+    SeekForward,
+    SeekBackward,
     Next,
     Prev,
     Open(PathBuf),
@@ -188,6 +192,7 @@ pub enum Command {
 pub enum Cli {
     Open(PathBuf),
     Ctl(Command),
+    Update { download: bool },
     Help,
     Version,
 }
@@ -200,6 +205,12 @@ pub fn parse_cli(mut args: impl Iterator<Item = OsString>) -> Result<Cli, String
     let cli = match first.to_str() {
         Some("--help" | "-h") => Cli::Help,
         Some("--version" | "-V") => Cli::Version,
+        Some("update") => match args.next() {
+            None => Cli::Open(first.into()),
+            Some(flag) if flag == "--check" => Cli::Update { download: false },
+            Some(flag) if flag == "--download" => Cli::Update { download: true },
+            Some(_) => return Err("expected update --check or update --download".into()),
+        },
         Some("ctl") => {
             let name = args.next().ok_or("expected a command after ctl")?;
             let mut arg = args.next();
@@ -213,7 +224,7 @@ pub fn parse_cli(mut args: impl Iterator<Item = OsString>) -> Result<Cli, String
             }
             if matches!(
                 name.to_str(),
-                Some("playlist-move" | "pan" | "loop" | "compare")
+                Some("playlist-move" | "pan" | "loop" | "compare" | "set")
             ) && let Some(extra) = args.next()
             {
                 let a = arg.as_mut().ok_or("missing first argument")?;
@@ -287,6 +298,18 @@ fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
         ("speed", Some(n)) => Speed(speed(n.parse().map_err(|_| "expected speed multiplier")?)?),
         ("speed-up", None) => SpeedUp,
         ("speed-down", None) => SpeedDown,
+        ("set", Some(pair)) => {
+            let (key, value) = pair
+                .split_once(' ')
+                .ok_or("expected set section.key value")?;
+            Set(crate::Preference::parse(key, value)?)
+        }
+        ("step-rate", Some(n)) => StepRate(
+            n.parse()
+                .ok()
+                .filter(|n| (1..=1000).contains(n))
+                .ok_or("step-rate must be 1..1000")?,
+        ),
         ("audio-track", Some(n)) => AudioTrack(n.parse()?),
         ("audio-layout", Some(n)) => AudioLayout(n.parse()?),
         ("audio-device", Some("default")) => AudioDevice(None),
@@ -335,6 +358,8 @@ fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
         ("settings", Some("subtitle")) => Settings(Some(3)),
         ("settings", Some("keys")) => Settings(Some(4)),
         ("settings", Some("profiles")) => Settings(Some(5)),
+        ("settings", Some("updates")) => Settings(Some(7)),
+        ("settings", Some("interface")) => Settings(Some(8)),
         ("settings", Some("off")) => Settings(None),
         ("profile", Some(name)) => Profile(profile_name(name)?.into()),
         ("profile-save", Some(name)) => SaveProfile(profile_name(name)?.into()),
@@ -382,6 +407,8 @@ fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
                 .filter(|&n| n != 0 && n != i32::MIN)
                 .ok_or("frame-step expects a nonzero signed frame count")?,
         ),
+        ("seek-forward", None) => SeekForward,
+        ("seek-backward", None) => SeekBackward,
         ("seek", Some(seconds)) => Seek(
             micros(seconds)
                 .ok_or("seek expects nonnegative seconds with up to 6 fractional digits")?,
@@ -414,6 +441,8 @@ impl Command {
             Speed(n) => format!("speed {}.{:02}", n / 100, n % 100),
             SpeedUp => "speed-up".into(),
             SpeedDown => "speed-down".into(),
+            Set(pref) => pref.request(),
+            StepRate(n) => format!("step-rate {n}"),
             AudioTrack(t) => format!("audio-track {t}"),
             AudioLayout(layout) => format!("audio-layout {}", layout.name()),
             AudioDevice(id) => format!("audio-device {}", id.as_deref().unwrap_or("default")),
@@ -436,9 +465,19 @@ impl Command {
             Settings(None) => "settings off".into(),
             Settings(Some(i)) => format!(
                 "settings {}",
-                ["playback", "video", "audio", "subtitle", "keys", "profiles"]
-                    .get(*i)
-                    .ok_or("unknown settings tab")?
+                [
+                    "playback",
+                    "video",
+                    "audio",
+                    "subtitle",
+                    "keys",
+                    "profiles",
+                    "plugins",
+                    "updates",
+                    "interface"
+                ]
+                .get(*i)
+                .ok_or("unknown settings tab")?
             ),
             Profile(name) => format!("profile {}", profile_name(name)?),
             SaveProfile(name) => format!("profile-save {}", profile_name(name)?),
@@ -473,6 +512,8 @@ impl Command {
             Step(n) => format!("frame-step {n}"),
             Seek(t) if *t >= 0 => format!("seek {}.{:06}", t / 1_000_000, t % 1_000_000),
             Seek(_) => return Err("negative seek".into()),
+            SeekForward => "seek-forward".into(),
+            SeekBackward => "seek-backward".into(),
             Get(key) => format!("get {key}"),
             Plugin(name) => format!("plugin {}", plugin_invocation(name)?),
             ReloadPlugins => "plugins reload".into(),

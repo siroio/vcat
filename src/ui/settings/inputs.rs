@@ -25,6 +25,8 @@ const ACTIONS: &[(&str, &str)] = &[
     ("speed-down", "減速"),
     ("speed-up", "加速"),
     ("speed 1.0", "等速に戻す"),
+    ("seek-backward", "指定秒数戻る"),
+    ("seek-forward", "指定秒数進む"),
     ("repeat one", "1本リピート"),
     ("repeat all", "リスト全体をリピート"),
     ("repeat off", "リピート解除"),

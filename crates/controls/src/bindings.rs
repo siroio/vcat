@@ -105,6 +105,8 @@ const KEYS: &[(&str, &str)] = &[
     (".", "frame-step 1"),
     ("left", "frame-step -1"),
     ("right", "frame-step 1"),
+    ("shift+left", "seek-backward"),
+    ("shift+right", "seek-forward"),
     ("n", "next"),
     ("p", "prev"),
     ("i", "loop a"),

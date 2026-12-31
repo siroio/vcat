@@ -28,7 +28,6 @@ use vcat_controls::{Command, Config, Dock, Review};
 
 const REVIEW_RULER: f32 = 34.;
 const TRANSPORT: f32 = 38.;
-const HIDE_AFTER: Duration = Duration::from_millis(2300);
 
 struct View {
     player: Handle,
@@ -295,10 +294,11 @@ impl View {
             self.scrub = None;
             self.probe = None;
         }
+        let options = state.settings.as_deref().unwrap_or(&self.config).options;
         let hover = self
             .scrub
             .or(self.probe)
-            .filter(|_| state.duration > 0 && !state.native_hdr_active);
+            .filter(|_| options.preview && state.duration > 0 && !state.native_hdr_active);
         if hover != self.hover_clock.map(|s| s.0) {
             self.hover_clock = hover.map(|us| (us, Instant::now()));
             if self.requested_preview.take().is_some() {
@@ -307,7 +307,7 @@ impl View {
         }
         if let Some((us, since)) = self.hover_clock
             && self.requested_preview != Some(us)
-            && since.elapsed() >= Duration::from_millis(135)
+            && since.elapsed() >= Duration::from_millis(options.preview_delay_ms.into())
         {
             self.player
                 .preview(Some((us, self.rail.get().preview(us, state.duration))));
@@ -326,7 +326,8 @@ impl View {
             && !self.over_controls
             && self.scrub.is_none()
             && self.volume_drag.is_none()
-            && self.last_motion.elapsed() > HIDE_AFTER;
+            && options.hide_after_ms != 0
+            && self.last_motion.elapsed() > Duration::from_millis(options.hide_after_ms.into());
         let visibility_changed = self.hidden != hide;
         self.hidden = hide;
         if state != self.state || visibility_changed {
@@ -467,12 +468,13 @@ impl Render for View {
         let content = (height - top - dock).max(0.);
         let side = self.dock_width(w);
         let stage = w - side;
+        let lines = f32::from(self.cfg().options.lines);
         let font = f32::from(self.cfg().subtitle_size)
             .min(stage / 12.)
-            .min(content / 6.)
+            .min(content / (lines * 3.))
             .max(12.);
         let caption = if self.state.subtitle > 0 && !self.state.subtitle_overlay {
-            font * 2.7 + 10.
+            font * lines * 1.35 + 10.
         } else {
             0.
         };
@@ -488,10 +490,14 @@ impl Render for View {
             self.player.resize(rect.0, rect.1, rect.2);
             self.rect = rect;
         }
-        let name = Path::new(&self.state.file)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
+        let name = if self.cfg().options.full_path {
+            self.state.file.as_str()
+        } else {
+            Path::new(&self.state.file)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+        };
         if name != self.title {
             window.set_window_title(&format!("{name} - vcat"));
             self.title = name.into();
@@ -560,7 +566,12 @@ impl Render for View {
                                                 .line_height(px(font * 1.35))
                                                 .font_family(JP)
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0xffffff))
+                                                .text_color(rgb(match self.cfg().options.color {
+                                                    vcat_controls::CaptionColor::White => 0xffffff,
+                                                    vcat_controls::CaptionColor::Amber => 0xffdc78,
+                                                    vcat_controls::CaptionColor::Mint => 0x97eebc,
+                                                    vcat_controls::CaptionColor::Blue => 0xa9d8ff,
+                                                }))
                                                 .child(self.state.caption.clone()),
                                         ),
                                 )
@@ -624,7 +635,11 @@ pub fn run(
     app.run(move |cx: &mut App| {
         pending.graphics_ready();
         let chrome = HEADER + TRANSPORT;
-        let preferred = if opening_media { 1120. } else { 800. };
+        let preferred = match config.options.window_width {
+            0 if opening_media => 1120.,
+            0 => 800.,
+            width => f32::from(width.max(540)),
+        };
         let width = cx.primary_display().map_or(preferred, |display| {
             let screen = display.visible_bounds().size;
             (f32::from(screen.width) - 56.)

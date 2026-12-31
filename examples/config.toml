@@ -4,14 +4,19 @@
 autoplay = true
 auto_next = true
 repeat = "off"          # off / one / all
-resume = true           # 前回位置と必要な範囲のコマ索引を保存して再利用
+resume = false          # true で前回位置とコマ索引を再利用
 speed = 1.0             # 0.25..4.00
+speed_step = 25         # 速度変更幅 1..100（25 で 0.25 倍ずつ）
+seek_seconds = 5        # Shift + 左右で移動する秒数 1..600
 
 [audio]
 layout = "stereo"       # stereo / 5.1 / 7.1 / native（出力先に合わせる）
 device = "default"      # システム既定の出力。vcat ctl get audio-devices で ID を確認
-volume = 100            # 0..100
+volume = 30             # 0..100
 muted = false
+remember_volume = true  # 終了時に音量とミュートを自動保存
+unmute_on_adjust = true # 音量を変えるとミュートを解除
+volume_step = 5         # 音量変更幅 1..25
 track = "auto"          # auto / off / 1始まりの番号
 delay_ms = 0            # 正の値で音声を遅らせる
 
@@ -19,6 +24,18 @@ delay_ms = 0            # 正の値で音声を遅らせる
 track = "auto"          # auto / off / 1始まりの番号
 delay_ms = 0            # 正の値で字幕を遅らせる
 size = 24               # 下欄の文字サイズ 12..64。ASS・画像字幕は映像内に合成
+lines = 2               # 下欄の行数 1..4
+color = "white"         # white / amber / mint / blue
+
+[interface]
+preview = true          # シークバー上のプレビュー
+preview_delay_ms = 135  # プレビューを表示するまで 0..2000
+hide_after_ms = 2300    # 操作パネルを隠すまで 0..30000（0 で常に表示）
+full_path = false       # タイトルにフルパスを表示
+window_width = 0        # 起動時の幅 540..7680（0 で自動）
+
+[updates]
+include_prereleases = true # 更新の確認に先行版を含める
 
 [video]
 hwdec = "auto"          # auto / no
@@ -38,6 +55,8 @@ space = "toggle"
 "." = "frame-step 1"
 left = "frame-step -1"
 right = "frame-step 1"
+"shift+left" = "seek-backward"
+"shift+right" = "seek-forward"
 up = "volume-up"
 down = "volume-down"
 m = "mute"

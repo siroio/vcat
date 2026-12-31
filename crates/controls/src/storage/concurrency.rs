@@ -8,7 +8,7 @@ fn first_save_writes_defaults_and_later_saves_preserve_external_edits() {
     base.save_to(&path, DEFAULT_PROFILE, Some(&base)).unwrap();
     assert_eq!(
         read(&path).unwrap()["audio"]["volume"].as_integer(),
-        Some(100)
+        Some(30)
     );
 
     let external = "[audio]\nvolume = 47 # keep\n";
@@ -20,6 +20,32 @@ fn first_save_writes_defaults_and_later_saves_preserve_external_edits() {
     let saved = edited.save_to(&path, DEFAULT_PROFILE, Some(&base)).unwrap();
     assert_eq!((saved.volume, saved.speed), (47, 125));
     assert!(fs::read_to_string(&path).unwrap().contains("47 # keep"));
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn closing_a_player_saves_only_its_audio_changes_in_the_right_profile() {
+    let path = env::temp_dir().join(format!("vcat-audio-{}.toml", process::id()));
+    let original = "# hi\n[profile]\nactive = 'film'\n[audio]\nvolume = 60\n[profiles.film.audio]\nvolume = 40 # keep\n";
+    let before = original.parse::<Config>().unwrap();
+    let mut player = before.clone();
+    player.volume = 0;
+    player.muted = true;
+    player.speed = 225;
+    fs::write(&path, original.replace("'film'", "'default'")).unwrap();
+    player.remember_audio_to(&path, &before).unwrap();
+    let doc = read(&path).unwrap();
+    let film = Config::from_document(&doc, Some("film")).unwrap();
+    assert_eq!((film.volume, film.muted, film.speed), (0, true, 100));
+    let active = Config::from_document(&doc, None).unwrap();
+    assert_eq!((active.profile.as_str(), active.volume), ("default", 60));
+    let stored = fs::read_to_string(&path).unwrap();
+    assert!(stored.contains("# hi") && stored.contains("0 # keep"));
+    // A stale player must not revert newer audio preferences when it closes.
+    let mut stale = before.clone();
+    stale.volume = 85;
+    stale.remember_audio_to(&path, &before).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), stored);
     fs::remove_file(path).unwrap();
 }
 

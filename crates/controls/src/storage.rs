@@ -102,7 +102,12 @@ fn table<'a>(parent: &'a mut dyn TableLike, name: &str) -> Result<&'a mut dyn Ta
         .ok_or_else(|| format!("{name} must be a table"))
 }
 
-fn put(root: &mut dyn TableLike, section: &str, key: &str, mut v: Value) -> Result<(), String> {
+pub(crate) fn put(
+    root: &mut dyn TableLike,
+    section: &str,
+    key: &str,
+    mut v: Value,
+) -> Result<(), String> {
     let section_table = table(root, section)?;
     if let Some(old) = section_table.get_mut(key) {
         let value = old
@@ -128,6 +133,43 @@ fn config_path() -> Result<PathBuf, String> {
 }
 
 impl Config {
+    /// Persist just the mixer controls on a clean shutdown. No writes while
+    /// dragging the volume slider, and no side effects on unsaved settings.
+    pub fn remember_audio(&self, before: &Self) -> Result<(), String> {
+        if !self.options.remember_volume
+            || (self.volume, self.muted) == (before.volume, before.muted)
+        {
+            return Ok(());
+        }
+        self.remember_audio_to(&config_path()?, before)
+    }
+
+    fn remember_audio_to(&self, path: &Path, before: &Self) -> Result<(), String> {
+        let (_guard, mut doc) = edit(path)?;
+        let disk = Self::from_document(&doc, Some(&self.profile))?;
+        if !disk.options.remember_volume || self.profile != before.profile {
+            return Ok(());
+        }
+        // An older player must not revert a newer change by another instance.
+        let volume = self.volume != before.volume && disk.volume == before.volume;
+        let muted = self.muted != before.muted && disk.muted == before.muted;
+        if !volume && !muted {
+            return Ok(());
+        }
+        let root = if self.profile == DEFAULT_PROFILE {
+            doc.as_table_mut() as &mut dyn TableLike
+        } else {
+            table(table(doc.as_table_mut(), "profiles")?, &self.profile)?
+        };
+        if volume {
+            put(root, "audio", "volume", i64::from(self.volume).into())?;
+        }
+        if muted {
+            put(root, "audio", "muted", self.muted.into())?;
+        }
+        persist(path, doc).map(|_| ())
+    }
+
     pub fn save(&self) -> Result<(), String> {
         self.save_to(&config_path()?, &self.profile, None)
             .map(|_| ())
@@ -245,6 +287,7 @@ impl Config {
             i64::from(self.backstep_rate)
         );
 
+        self.options.save(root, &before.options, full)?;
         // Only write inputs edited in this session. Preserve comments, original
         // key aliases, and unrelated shortcuts edited on disk since startup.
         for device in [Device::Keyboard, Device::Mouse] {

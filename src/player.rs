@@ -25,7 +25,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use vcat_controls::{Command, Config, Dock, Playlist, Positions, Track, VOLUME_STEP};
+use vcat_controls::{Command, Config, Dock, Playlist, Positions, Track};
 use vcat_render::{MemoryBudget, Presenter};
 
 #[derive(Clone, Default, PartialEq)]
@@ -138,6 +138,7 @@ impl Snapshot {
             "autoplay" => cfg.autoplay.to_string(),
             "cache-limit" => cfg.frame_limit_mib.to_string(),
             "backstep-rate" => cfg.backstep_rate.to_string(),
+            "step-rate" => cfg.step_rate.to_string(),
             "rewinding" => self.rewinding.to_string(),
             "file" => self.file.clone(),
             "state" => if self.file.is_empty() {
@@ -284,7 +285,10 @@ impl Snapshot {
             "index" => self.index.to_string(),
             "count" => self.count.to_string(),
             "error" => self.error.clone(),
-            _ => return Err(format!("no such property: {key}")),
+            _ => cfg
+                .options
+                .get(key)
+                .ok_or_else(|| format!("no such property: {key}"))?,
         })
     }
     fn status(&self) -> String {
@@ -335,6 +339,7 @@ impl Snapshot {
             "autoplay",
             "cache-limit",
             "backstep-rate",
+            "step-rate",
             "rewinding",
             "hwdec",
             "volume",
@@ -729,6 +734,12 @@ impl Player {
             self.plugins.notify(name, &self.snapshot());
         }
     }
+    fn finish(&self) {
+        self.checkpoint();
+        if let Err(e) = self.config.remember_audio(&self.baseline) {
+            diagnostic!("Saving volume: {e}");
+        }
+    }
     fn checkpoint(&self) {
         if self.config.resume
             && let (Some(movie), Some(list)) = (&self.movie, &self.playlist)
@@ -1043,8 +1054,32 @@ impl Player {
             Speed(n) => {
                 self.audio_settings(n, self.config.audio_track, self.config.audio_delay, false)?
             }
-            SpeedUp => return self.execute(Speed((self.config.speed + 25).min(400))),
-            SpeedDown => return self.execute(Speed(self.config.speed.saturating_sub(25).max(25))),
+            SpeedUp => {
+                return self.execute(Speed(
+                    (self.config.speed + self.config.options.speed_step).min(400),
+                ));
+            }
+            SpeedDown => {
+                return self.execute(Speed(
+                    self.config
+                        .speed
+                        .saturating_sub(self.config.options.speed_step)
+                        .max(25),
+                ));
+            }
+            Set(pref) => Arc::make_mut(&mut self.config).options.apply(pref),
+            StepRate(rate) => Arc::make_mut(&mut self.config).step_rate = rate,
+            SeekForward | SeekBackward => {
+                let pos = self
+                    .movie
+                    .as_ref()
+                    .and_then(Movie::current)
+                    .ok_or("open a file first")?
+                    .us;
+                let jump = i64::from(self.config.options.seek_seconds) * 1_000_000;
+                let delta = if cmd == SeekForward { jump } else { -jump };
+                return self.execute(Seek(pos.saturating_add(delta).max(0)));
+            }
             AudioTrack(track) => {
                 self.audio_settings(self.config.speed, track, self.config.audio_delay, true)?
             }
@@ -1150,9 +1185,19 @@ impl Player {
             Open(path) => self.open(path)?,
             Next => self.change(false, false)?,
             Prev => self.change(true, false)?,
-            Volume(level) => self.volume(level, false),
-            VolumeUp => self.volume(self.config.volume.saturating_add(VOLUME_STEP), false),
-            VolumeDown => self.volume(self.config.volume.saturating_sub(VOLUME_STEP), false),
+            Volume(level) => self.volume(
+                level,
+                self.config.muted && !self.config.options.unmute_on_adjust,
+            ),
+            VolumeUp | VolumeDown => {
+                let step = self.config.options.volume_step as u8;
+                let level = if cmd == VolumeUp {
+                    self.config.volume.saturating_add(step)
+                } else {
+                    self.config.volume.saturating_sub(step)
+                };
+                return self.execute(Volume(level.min(100)));
+            }
             Mute => self.volume(self.config.volume, !self.config.muted),
             Repeat(mode) => Arc::make_mut(&mut self.config).repeat = mode,
             Plugin(name) => {
@@ -1212,7 +1257,7 @@ impl Player {
                 self.update();
             }
             Status => return Ok(self.snapshot().status()),
-            Quit => self.checkpoint(),
+            Quit => self.finish(),
             other => {
                 self.cancel_jump();
                 if let Some(display) = &mut self.display {
@@ -1445,7 +1490,7 @@ impl Player {
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    self.checkpoint();
+                    self.finish();
                     break;
                 }
                 Err(RecvTimeoutError::Timeout) => {

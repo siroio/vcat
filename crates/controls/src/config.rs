@@ -20,6 +20,7 @@ pub(crate) fn profile_name(name: &str) -> Result<&str, &'static str> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
+    pub options: crate::Options,
     pub resume: bool,
     pub speed: u16,
     pub audio_track: Track,
@@ -50,7 +51,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            resume: true,
+            options: crate::Options::default(),
+            resume: false,
             speed: 100,
             audio_track: Track::Auto,
             audio_device: None,
@@ -63,7 +65,7 @@ impl Default for Config {
             native_hdr: false,
             autoplay: true,
             auto_next: true,
-            volume: 100,
+            volume: 30,
             muted: false,
             repeat: crate::Repeat::Off,
             frame_limit_mib: 128,
@@ -154,6 +156,7 @@ impl Config {
 
     fn apply(&mut self, root: &dyn TableLike) -> Result<(), String> {
         let cfg = self;
+        cfg.options.read(root)?;
         let section = |name: &str| {
             root.get(name)
                 .map(|v| {

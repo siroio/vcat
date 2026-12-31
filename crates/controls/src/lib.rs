@@ -1,6 +1,7 @@
 mod bindings;
 mod command;
 mod config;
+mod options;
 #[cfg(windows)]
 mod pipe;
 mod playlist;
@@ -17,6 +18,7 @@ pub use command::{
     AudioLayout, Cli, Command, Repeat, Track, VOLUME_STEP, parse_cli, parse_command,
 };
 pub use config::{Config, DEFAULT_PROFILE};
+pub use options::{CaptionColor, Options, Preference};
 #[cfg(windows)]
 pub use pipe::{Listener, send, serve, try_send};
 pub use playlist::Playlist;

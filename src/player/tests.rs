@@ -874,7 +874,7 @@ fn exercise_profiles(p: &Session) {
     assert!(p.send("profile missing").is_err());
     assert_eq!(Config::load().unwrap().profile, "動画 確認");
     p.run("profile default");
-    assert_eq!(p.run("get volume"), "100");
+    assert_eq!(p.run("get volume"), "30");
     assert_eq!(p.run("get muted"), "false");
     assert_eq!(p.run("get speed"), "1.00");
     assert_eq!(p.run("get audio-layout"), "stereo");

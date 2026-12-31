@@ -6,7 +6,7 @@ fn volume_mute_and_repeat_have_matching_config_and_key_commands() {
     let defaults = Config::default();
     assert_eq!(
         (defaults.volume, defaults.muted, defaults.repeat),
-        (100, false, Repeat::Off)
+        (30, false, Repeat::Off)
     );
     assert_eq!(VOLUME_STEP, 5);
     assert_eq!(defaults.binding("up"), Some(Command::VolumeUp));
@@ -39,6 +39,23 @@ fn volume_mute_and_repeat_have_matching_config_and_key_commands() {
     ] {
         assert!(text.parse::<Config>().is_err(), "{text}");
     }
+}
+
+#[test]
+fn a_new_player_starts_at_the_beginning_and_honours_explicit_preferences() {
+    let empty: Config = "".parse().unwrap();
+    assert!(!empty.resume);
+    let existing: Config = "playback.resume = true\naudio.volume = 0".parse().unwrap();
+    assert!(existing.resume);
+    assert_eq!(existing.volume, 0);
+}
+
+#[test]
+fn options_accept_only_useful_ranges_and_can_disable_recall() {
+    let cfg: Config = "audio.remember_volume=false\naudio.volume_step=2\nframe.step_rate=24\nplayback.seek_seconds=15".parse().unwrap();
+    assert_eq!(cfg.options.volume_step, 2);
+    assert!(!cfg.options.remember_volume);
+    assert_eq!(cfg.options.seek_seconds, 15);
 }
 
 #[test]
