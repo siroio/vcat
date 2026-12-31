@@ -16,8 +16,21 @@ impl Clip {
                 "-i",
                 "color=s=64x48:d=3:r=10",
             ])
-            .args(["-f", "lavfi", "-i", "sine=f=440:r=44100:d=3"])
-            .args(["-f", "lavfi", "-i", "sine=f=880:r=48000:d=3"])
+            // FFmpeg 8 writes Matroska timestamps at millisecond precision.
+            // Use 20 ms packets so a post-seek anchor can identify the exact
+            // sample on either track. decode.rs tests coarse timestamps.
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:r=44100:d=3:samples_per_frame=882",
+            ])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=880:r=48000:d=3:samples_per_frame=960",
+            ])
             .args([
                 "-map",
                 "0",

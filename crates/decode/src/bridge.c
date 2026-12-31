@@ -1,11 +1,24 @@
 // Keep SDK struct layout and FFmpeg callbacks on the C side of the ABI.
+#if defined(_WIN32)
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #include <d3d11_4.h>
+typedef ID3D11Device VideoDevice;
+#define VIDEO_FORMAT AV_PIX_FMT_D3D11
+#define VIDEO_DEVICE_TYPE AV_HWDEVICE_TYPE_D3D11VA
+#elif defined(__APPLE__)
+#include <CoreVideo/CVPixelBuffer.h>
+typedef void VideoDevice;
+#define VIDEO_FORMAT AV_PIX_FMT_VIDEOTOOLBOX
+#define VIDEO_DEVICE_TYPE AV_HWDEVICE_TYPE_VIDEOTOOLBOX
+#endif
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/avstring.h>
+#include <libavutil/hwcontext.h>
+#ifdef _WIN32
 #include <libavutil/hwcontext_d3d11va.h>
+#endif
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
@@ -24,6 +37,7 @@ typedef struct Input {
     int64_t next_us;
 
     int hardware;
+#ifdef _WIN32
     int rewind_slots;
     int pool_hook;
     struct VideoFrame **recyclable;
@@ -31,6 +45,7 @@ typedef struct Input {
     int pool_limited;
     AVBufferRef *surfaces[MAX_TRACKED_SURFACES];
     int surface_count;
+#endif
     int may_discard;
     int primed;
     int tried_cues;
@@ -64,6 +79,7 @@ typedef struct VideoFrame {
     int rgb10;
 } VideoFrame;
 
+#ifdef _WIN32
 // One reference per D3D11 allocation, not per picture referencing it.
 // Return every unowned surface to FFmpeg before the next allocation.
 static void release_surfaces(Input *d, int all) {
@@ -74,11 +90,14 @@ static void release_surfaces(Input *d, int all) {
         }
     }
 }
+#endif
 
 void vcat_close(Input *d) {
     if (!d)
         return;
+#ifdef _WIN32
     release_surfaces(d, 1);
+#endif
     av_frame_free(&d->audio);
     swr_free(&d->resample);
     sws_free_context(&d->scale);
@@ -89,6 +108,7 @@ void vcat_close(Input *d) {
     av_free(d);
 }
 
+#ifdef _WIN32
 // FFmpeg serializes its own immediate-context calls, but the renderer also
 // uses that context. Ask the D3D runtime to protect calls from both clients.
 static int protect_device(ID3D11Device *device) {
@@ -106,17 +126,19 @@ static int protect_device(ID3D11Device *device) {
     ID3D11Multithread_Release(mt);
     return protected;
 }
+#endif
 
-static AVBufferRef *wrap_device(ID3D11Device *device, const AVCodec *codec) {
+static AVBufferRef *wrap_device(VideoDevice *device, const AVCodec *codec) {
     for (int i = 0;; ++i) {
         const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
         if (!cfg)
             return NULL;
-        if (cfg->device_type == AV_HWDEVICE_TYPE_D3D11VA &&
-            cfg->pix_fmt == AV_PIX_FMT_D3D11 &&
+        if (cfg->device_type == VIDEO_DEVICE_TYPE &&
+            cfg->pix_fmt == VIDEO_FORMAT &&
             (cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
             break;
     }
+#ifdef _WIN32
     if (!protect_device(device))
         return NULL;
     AVBufferRef *ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
@@ -129,15 +151,23 @@ static AVBufferRef *wrap_device(ID3D11Device *device, const AVCodec *codec) {
     d3d->device = device;
     if (av_hwdevice_ctx_init(ref) < 0)
         av_buffer_unref(&ref);
+#else
+    // The token only enables acceleration. FFmpeg creates and owns the
+    // VideoToolbox device independently of the presentation thread.
+    (void)device;
+    AVBufferRef *ref = NULL;
+    if (av_hwdevice_ctx_create(&ref, VIDEO_DEVICE_TYPE, NULL, NULL, 0) < 0)
+        return NULL;
+#endif
     return ref;
 }
 
 static enum AVPixelFormat choose_format(AVCodecContext *codec, const enum AVPixelFormat *list) {
-    // FFmpeg calls this again without D3D11 if hardware initialization fails.
+    // FFmpeg calls this again without the hardware format if setup fails.
     // Restrict the fast path to surfaces the renderer can sample (NV12/P010).
     enum AVPixelFormat sw = AV_PIX_FMT_NONE;
     for (; *list != AV_PIX_FMT_NONE; ++list) {
-        if (*list == AV_PIX_FMT_D3D11 &&
+        if (*list == VIDEO_FORMAT &&
             (codec->sw_pix_fmt == AV_PIX_FMT_YUV420P ||
              codec->sw_pix_fmt == AV_PIX_FMT_YUVJ420P ||
              codec->sw_pix_fmt == AV_PIX_FMT_YUV420P10LE))
@@ -149,6 +179,7 @@ static enum AVPixelFormat choose_format(AVCodecContext *codec, const enum AVPixe
     return sw;
 }
 
+#ifdef _WIN32
 // H.265 A.4.2 caps the DPB at six pictures above 3/4 MaxLumaPs
 // at levels 5 to 5.2. Use the actual frame size again after decode.
 static int small_hevc_dpb(int level, int width, int height) {
@@ -219,10 +250,18 @@ int vcat_playback_slots(const Input *d) {
     // can release the oldest pictures before allocating another one.
     return d->rewind_slots > 0 ? d->rewind_slots + 2 : 0;
 }
+#else
+// Core Video buffers are dynamic. Retain them only in the player's
+// byte-limited history, never as extra slots outside that budget.
+int vcat_playback_slots(const Input *d) {
+    (void)d;
+    return 0;
+}
+#endif
 
 enum DecoderMode { DECODE_NORMAL, DECODE_WORKER, DECODE_INDEX };
 
-static int open_codec(Input *d, const AVCodec *codec, ID3D11Device *device, enum DecoderMode mode) {
+static int open_codec(Input *d, const AVCodec *codec, VideoDevice *device, enum DecoderMode mode) {
     AVCodecContext *ctx = d->codec = avcodec_alloc_context3(codec);
     if (!ctx)
         return AVERROR(ENOMEM);
@@ -248,9 +287,10 @@ static int open_codec(Input *d, const AVCodec *codec, ID3D11Device *device, enum
     d->hardware = ctx->hw_device_ctx != NULL;
     if (d->hardware) {
         ctx->get_format = choose_format;
+        ctx->thread_count = 1;
+#ifdef _WIN32
         ctx->opaque = d;
         ctx->get_buffer2 = playback_buffer;
-        ctx->thread_count = 1;
         // FFmpeg already reserves 16 reference and four working surfaces
         // for H.264 and HEVC. Only level 6 Main 10 still needs extra room
         // for a scan while all 16 references can be active.
@@ -260,6 +300,7 @@ static int open_codec(Input *d, const AVCodec *codec, ID3D11Device *device, enum
         } else if (ctx->codec_id != AV_CODEC_ID_H264) {
             ctx->extra_hw_frames = 2;
         }
+#endif
     }
     return avcodec_open2(ctx, codec, NULL);
 }
@@ -369,7 +410,7 @@ int vcat_probe(Input **out, const char *path) {
     return find_stream_info(d->file);
 }
 
-int vcat_start(Input *d, ID3D11Device *device, int rate, int *track,
+int vcat_start(Input *d, VideoDevice *device, int rate, int *track,
                enum DecoderMode mode, int64_t *duration_us, double *fps) {
     const AVCodec *codec = NULL;
     int video = av_find_best_stream(d->file, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
@@ -404,7 +445,9 @@ int vcat_start(Input *d, ID3D11Device *device, int rate, int *track,
         return AVERROR(ENOMEM);
     int ret = open_codec(d, codec, device, mode);
     if (ret < 0 && d->hardware) {
+#ifdef _WIN32
         release_surfaces(d, 1);
+#endif
         avcodec_free_context(&d->codec);
         ret = open_codec(d, codec, NULL, mode);
     }
@@ -422,6 +465,7 @@ int vcat_can_prune(const Input *d) {
 }
 
 int vcat_rewind_slots(const Input *d, int sustained) {
+#ifdef _WIN32
     if (sustained) {
         // During a restartable scan, count existing output surfaces at
         // each allocation. Leave the playback and single-step limits alone.
@@ -452,6 +496,11 @@ int vcat_rewind_slots(const Input *d, int sustained) {
     else if (d->codec->codec_id == AV_CODEC_ID_HEVC && d->codec->profile != AV_PROFILE_HEVC_MAIN_10)
         limit = 1;
     return FFMIN(limit, d->rewind_slots);
+#else
+    (void)d;
+    (void)sustained;
+    return 0;
+#endif
 }
 
 // The container index can start at zero even when an edit list shifts
@@ -654,7 +703,7 @@ int64_t vcat_check_tail(Input *d, int64_t seek_us, int64_t min_key_us,
 
 int vcat_clean_keyframe(const VideoFrame *frame) {
     const AVFrame *src = frame->owner;
-    return src && src->format == AV_PIX_FMT_D3D11 && src->pts != AV_NOPTS_VALUE &&
+    return src && src->format == VIDEO_FORMAT && src->pts != AV_NOPTS_VALUE &&
         src->best_effort_timestamp == src->pts && (src->flags & AV_FRAME_FLAG_KEY) &&
         !(src->flags & (AV_FRAME_FLAG_CORRUPT | AV_FRAME_FLAG_INTERLACED));
 }
@@ -925,7 +974,8 @@ static int read_video(Input *d, VideoFrame *out, int64_t before_us) {
     int64_t duration = use_duration ? src->duration : 1;
     out->duration_us = av_rescale_q(duration, time_base, AV_TIME_BASE_Q);
     d->next_us = av_add_stable(AV_TIME_BASE_Q, out->pts_us, time_base, duration);
-    d->hardware = src->format == AV_PIX_FMT_D3D11;
+    d->hardware = src->format == VIDEO_FORMAT;
+#ifdef _WIN32
     // Only borrow from the existing array. Allow for the DPB, reordering,
     // the current output, one scan candidate and decoder working surfaces.
     d->rewind_slots = d->hardware;
@@ -967,11 +1017,13 @@ static int read_video(Input *d, VideoFrame *out, int64_t before_us) {
                 d->rewind_slots = av_clip(room - 3, 0, 9);
         }
     }
+#endif
     return 1;
 }
 
 enum VideoOutput { TIMESTAMP_ONLY, DISPLAY_FRAME, THUMBNAIL_START, DEPENDENCY_FRAME };
 
+#ifdef _WIN32
 static int flexible_pool(const Input *d) {
     return d->hardware && !d->pool_limited && d->codec->hw_frames_ctx &&
            (d->codec->codec_id == AV_CODEC_ID_VP9 ||
@@ -984,20 +1036,30 @@ int vcat_dependency_pool_full(const Input *d) {
         return 0;
     return pool_full(d->codec);
 }
+#else
+int vcat_dependency_pool_full(const Input *d) {
+    (void)d;
+    return 0;
+}
+#endif
 
 int vcat_video(Input *d, VideoFrame *out, enum VideoOutput output, int64_t before_us) {
+#ifdef _WIN32
     int expanded = output == DEPENDENCY_FRAME && flexible_pool(d);
     if (expanded && !d->recycle_count && vcat_dependency_pool_full(d)) {
         d->pool_limited = 1;
         d->rewind_slots = 0;
         return AVERROR(ENOMEM);
     }
+#endif
     int ret = read_video(d, out, before_us);
+#ifdef _WIN32
     if (ret < 0 && expanded) {
         // A packet may also produce hidden reference pictures.
         d->pool_limited = 1;
         d->rewind_slots = 0;
     }
+#endif
     if (ret <= 0)
         return ret;
     AVFrame *src = d->frame;
@@ -1024,8 +1086,29 @@ int vcat_video(Input *d, VideoFrame *out, enum VideoOutput output, int64_t befor
 
     if (d->hardware) {
         av_frame_move_ref(owner, src);
+#ifdef _WIN32
         out->texture = owner->data[0];
         out->index = (uint32_t)(uintptr_t)owner->data[1];
+#else
+        // FFmpeg's AVFrame holds a +1 reference on the pixel buffer.
+        // Read the actual storage range; streams need not signal it.
+        CVPixelBufferRef buffer = (CVPixelBufferRef)owner->data[3];
+        if (!buffer)
+            return AVERROR_INVALIDDATA;
+        switch (CVPixelBufferGetPixelFormatType(buffer)) {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+            out->color_range = AVCOL_RANGE_MPEG;
+            break;
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+        case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+            out->color_range = AVCOL_RANGE_JPEG;
+            break;
+        default:
+            return AVERROR(ENOSYS);
+        }
+        out->texture = buffer;
+#endif
     } else {
         // Preserve HDR precision at the same 4 bytes/pixel as BGRA8. Keep the
         // source transfer curve so both decode paths use the same GPU EETF.
@@ -1044,6 +1127,7 @@ int vcat_video(Input *d, VideoFrame *out, enum VideoOutput output, int64_t befor
     return 1;
 }
 
+#ifdef _WIN32
 int vcat_recycling_video(Input *d, VideoFrame *out, VideoFrame **frames, size_t count,
                          enum VideoOutput output, int64_t before_us) {
     // A packet may release an internal reference before asking for a
@@ -1063,6 +1147,14 @@ int vcat_recycling_video(Input *d, VideoFrame *out, VideoFrame **frames, size_t 
     d->recyclable = NULL;
     return ret;
 }
+#else
+int vcat_recycling_video(Input *d, VideoFrame *out, VideoFrame **frames, size_t count,
+                         enum VideoOutput output, int64_t before_us) {
+    (void)frames;
+    (void)count;
+    return vcat_video(d, out, output, before_us);
+}
+#endif
 
 // THUMBNAIL_START left the seek anchor in d->frame. Keep only one preceding
 // frame for EOF, then scale the selected frame straight to its preview size.
