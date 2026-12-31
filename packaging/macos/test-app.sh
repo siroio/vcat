@@ -39,8 +39,10 @@ wait_for_draw() {
     exit 1
 }
 
-printf '%s\n' 'playback.autoplay=false' 'playback.resume=false' 'audio.muted=true' > "$VCAT_CONFIG"
-mkdir "$work/試験"
+printf '%s\n' 'playback.autoplay=false' 'playback.resume=false' 'audio.muted=true' \
+    'plugins.enabled=["review"]' > "$VCAT_CONFIG"
+mkdir "$work/試験" "$work/plugins"
+cp "$(dirname "$0")/../../examples/review.lua" "$work/plugins/"
 media="$work/試験/映像 #1.mp4"
 second="$work/試験/映像 #2.mp4"
 ffmpeg -v error -nostdin -f lavfi -i 'testsrc2=s=640x360:r=30:d=3' -an \
@@ -60,6 +62,17 @@ wait_for frame 64
 wait_for_draw "$before"
 "$cli" ctl snapshot "$work/frame.png"
 test "$(sips -g pixelWidth "$work/frame.png" | awk '/pixelWidth:/ {print $2}')" = 640
+# Only the disposable runner requests a write to its own pasteboard.
+if [[ ${VCAT_TEST_CLIPBOARD:-0} == 1 ]]; then
+    "$cli" ctl copy-frame
+    echo "The system pasteboard accepted a PNG from the player."
+fi
+"$cli" ctl plugin mark
+"$cli" ctl frame-step 5
+wait_for frame 69
+"$cli" ctl plugin jump
+wait_for frame 64
+echo "Lua mark and jump restored the expected frame."
 "$cli" ctl settings video
 "$cli" ctl settings off
 open -a "$app" "$work/試験"

@@ -1,8 +1,17 @@
-# Windows で vcat を外部から操作する
+# vcat を外部から操作する
 
-各ツールから `vcat.exe` が `PATH` で見つかることを前提とする。PowerShell で動画を開くには、ファイルかフォルダを1つ指定する。起動中の vcat があればそこに渡し、なければ起動する。`--` の後ろは常にパスとして扱う。
+Windows は `vcat.exe`、[Apple Silicon Mac](MACOS.md) は `vcat` が PATH にあることを前提とする。コマンドと引数は共通。PowerShell の例を Mac で使う場合は実行ファイル名とパスを置き換える。
 
-引数なしの `vcat.exe` は、同じ名前のプレイヤーがあればそのウィンドウを前に出す。最小化した窓や呼び出し元が非表示にした窓も表示する。再生位置や一時停止状態は変えない。起動中のプレイヤーがなければ空のウィンドウを開く。[Windows が前面への切り替えを制限した場合](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)はタスクバーで知らせる。
+```sh
+vcat -- "$HOME/Movies/第2話.mkv" &
+# ウィンドウが開いたら
+vcat ctl frame-step -1
+vcat ctl get decoder
+```
+
+動画やフォルダを指定すると、起動中の vcat があればそこに渡し、なければ新しく起動する。
+
+引数なしの `vcat` は、同じ名前のプレイヤーがあればそのウィンドウを前に出す。最小化した窓や呼び出し元が非表示にした窓も表示する。再生位置や一時停止状態は変えない。起動中のプレイヤーがなければ空のウィンドウを開く。[Windows が前面への切り替えを制限した場合](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)はタスクバーで知らせる。
 
 ```powershell
 vcat.exe -- 'C:\動画 1\第2話.mkv'
@@ -10,7 +19,7 @@ vcat.exe -- 'C:\動画 1\第2話.mkv'
 
 ## 起動中のプレイヤーを操作する
 
-同じ Windows ユーザーの別のターミナルで `vcat.exe ctl` に次の引数を続ける。起動していなければエラーになる。
+同じユーザーの別のターミナルで `vcat ctl` に次の引数を続ける。起動していなければエラーになる。
 
 | 引数 | 動作 |
 | --- | --- |
@@ -59,9 +68,9 @@ vcat.exe ctl snapshot
 | `zoom 200` / `zoom in` / `zoom out` / `zoom fit` | 100～800% の整数で指定。増減は25ポイント。全体表示に戻すと位置も中央に戻る |
 | `pan -25 40` | 拡大時の横と縦の位置。各軸 −100～100、中央は `0 0` |
 | `snapshot` / `snapshot 'C:\画像\確認.png'` | 元の画素数で PNG を保存しパスを返す。既存ファイルの上書きはしない。省略時は動画の隣の `vcat-frames` に自動採番し、別の窓と重なれば空いている次の番号で保存 |
-| `copy-frame` | 現在のコマを Windows のクリップボードに画像としてコピー |
+| `copy-frame` | 現在のコマをクリップボードに画像としてコピー |
 
-保存・コピーするのは現在のコマの SDR 画像。字幕、比較用の基準コマ、拡大やパンの効果は含まない。比較には1コマ分以上の履歴予算が必要。HDR10 出力中は比較を使えない。
+保存・コピーするのは現在のコマの SDR 画像。字幕、比較用の基準コマ、拡大やパンの効果は含まない。比較には1コマ分以上の履歴予算が必要。HDR10・EDR 出力中は比較を使えない。
 
 ```powershell
 vcat.exe ctl compare open 'C:\素材\第2版 1080p.mkv'
@@ -106,8 +115,8 @@ vcat.exe ctl compare clear
 
 | 引数 | 動作 |
 | --- | --- |
-| `audio-device default` / `audio-device ID` | Windows 既定の出力、または `get audio-devices` が返す ID に切り替える。設定の保存先は `audio.device` |
-| `audio-layout stereo` / `5.1` / `7.1` / `native` | 先頭3種類は48 kHz。native は Windows の共有ミックスに合わせる。TOML は `audio.layout` |
+| `audio-device default` / `audio-device ID` | システム既定の出力、または `get audio-devices` が返す ID に切り替える。設定の保存先は `audio.device` |
+| `audio-layout stereo` / `5.1` / `7.1` / `native` | 先頭3種類は48 kHz。native は Windows の共有ミックス、Mac の出力デバイスの形式に合わせる。TOML は `audio.layout` |
 | `audio-track auto` / `audio-track off` / `audio-track 2` | 音声トラックを選ぶ |
 | `subtitle auto` / `subtitle off` / `subtitle 1` | 内蔵または外付けの字幕を選ぶ |
 | `audio-next` / `subtitle-next` | 対象の次のトラックへ移る。末尾の次はオフ、その次は1番 |
@@ -145,7 +154,7 @@ vcat.exe ctl get subtitle-text
 
 割り当ては即時に反映される。次回も使う場合は `save-settings` を実行する。単独の組み込み操作に加え、`open-file`、`open-folder`、`fullscreen`、`toggle-settings`、`toggle-list`、`toggle-review`、`search`、`go-to-frame` を割り当てられる。左ボタンには `drag-pan` と `drag-split` も指定できる。
 
-既定の保存先は設定が `%APPDATA%\vcat\config.toml`、履歴が同じフォルダの `config.positions.toml`（最大200件）。プレイヤー起動時に `VCAT_CONFIG` で既存の設定ファイルを指定すると、その拡張子を `.positions.toml` に置き換えたファイルに履歴を記録する。
+設定の既定の保存先は Windows が `%APPDATA%\vcat\config.toml`、Mac が `~/Library/Application Support/vcat/config.toml`。履歴は同じフォルダの `config.positions.toml`（最大200件）。プレイヤー起動時に `VCAT_CONFIG` で既存の設定ファイルを指定すると、その拡張子を `.positions.toml` に置き換えたファイルに履歴を記録する。
 
 たとえば、動画を開き直したときに前回の位置で一時停止しておくには次のようにする。
 
@@ -159,9 +168,9 @@ vcat.exe ctl save-settings
 
 | 引数 | 動作 |
 | --- | --- |
-| `hwdec auto` / `hwdec no` | 次に動画を開くときから反映。`auto` は D3D11VA を試して利用できなければ CPU に切り替える。`no` は最初から CPU を使う |
+| `hwdec auto` / `hwdec no` | 次に動画を開くときから反映。`auto` は D3D11VA または VideoToolbox を試して利用できなければ CPU に切り替える。`no` は最初から CPU を使う |
 | `tone-mapping auto` / `tone-mapping off` | PQ・HLG の HDR 映像を SDR 向けにトーンマッピングするかを指定 |
-| `native-hdr on` / `native-hdr off` | 対応ディスプレイで10ビット PQ・BT.2020 映像の HDR10 出力を試す。既定はオフ |
+| `native-hdr on` / `native-hdr off` | 対応ディスプレイで10ビット PQ・BT.2020 映像の HDR10（Windows）または EDR（Mac）出力を試す。既定はオフ |
 | `cache-limit 64` | 現在のコマを除くフレームキャッシュの上限を MiB 単位で変更。既定は128、0で追加キャッシュを無効化。GPU メモリの余裕に応じて実際の上限は下がる |
 
 ```powershell
@@ -200,20 +209,21 @@ vcat.exe ctl get gpu-bytes
 | `autoplay` / `auto-next` / `resume` | 自動再生、自動送り、再生位置の記録と復元の有効・無効 |
 | `audio` / `volume` / `muted` | 音声出力の有効・無効、音量、ミュート状態 |
 | `audio-devices` / `audio-device` | 利用可能な出力の ID と名前をタブで区切った一覧、設定中の ID または `default` |
-| `audio-layout` / `audio-channels` / `audio-rate` | 選択した形式、WASAPI に渡すチャンネル数とサンプルレート（Hz）。出力停止時は数値が0 |
+| `audio-layout` / `audio-channels` / `audio-rate` | 選択した形式、WASAPI または Core Audio に渡すチャンネル数とサンプルレート（Hz）。出力停止時は数値が0 |
 | `audio-tracks` / `subtitle-tracks` | トラック一覧。1行ごとに番号と名前をタブで区切る |
 | `audio-track` / `subtitle` | 選択中の番号。未選択は `0` |
 | `audio-delay` / `subtitle-delay` | 音声と字幕の遅延（ミリ秒） |
 | `subtitle-size` / `subtitle-text` | 下欄の文字サイズ（px）、現在の字幕本文（改行を含む）。ASS は本文のみ、画像字幕は空 |
-| `hwdec` / `decoder` | 設定（`auto` / `no`）、使用中のデコーダー（`d3d11va` / `cpu`） |
+| `hwdec` / `decoder` | 設定（`auto` / `no`）、使用中のデコーダー（`d3d11va` / `videotoolbox` / `cpu`） |
 | `hdr` / `tone-mapping` | 入力映像の種別（`pq` / `hlg` / `sdr`、表示前は `none`）、変換設定（`auto` / `off`） |
-| `native-hdr` / `output` | HDR10 出力の設定値（真偽値）と実際の出力形式（`hdr10` / `sdr`） |
+| `native-hdr` / `output` | ネイティブ HDR 出力の設定値（真偽値）と実際の出力形式（`hdr10` / `edr` / `sdr`） |
 | `cache-limit` / `cache-bytes` | 履歴の設定上限（MiB）と基準コマを含む使用量（バイト）。転送用テクスチャを履歴に回した分は含む。デコーダー内で再利用する画像と表示バッファは別枠。再生アダプター上でプロセスが使うメモリ量は `gpu-bytes` で確認 |
 | `backstep-rate` | 連続逆送りの目標速度（コマ/秒） |
 | `rewinding` | 連続逆送りの動作中は `true`。この間、通常の再生は一時停止 |
 | `cache-hits` / `refills` | キャッシュのヒット回数、再読み込み回数 |
 | `prerolls` / `preroll-hits` | 連続コマ戻しで履歴の先読みが完了した回数、先読みした範囲が使われた回数 |
-| `gpu-bytes` / `gpu-budget` | GPU メモリの使用量と予算（バイト） |
+| `gpu-bytes` / `gpu-budget` | GPU メモリの使用量と予算（バイト）。Mac では Metal の割り当て量と推奨上限。統合メモリのためプロセスの常駐量と単純には合算できない |
+| `presented` | 現在の描画先で受理された表示要求の累計。再描画を含む。ディスプレイへの走査完了は数えない |
 
 シーク後などでコマ番号が未確定なら `status` は `frame=?` を返す。`get frame` は表示順を確認して番号を返す。`frame-seek` とともに、初めて遠い位置を指定すると照合に時間がかかる。別の端末から `status` で進捗を確認できる。終端を越えた場合や移動を取り消した場合は非ゼロで終了する。スクリプトでは[終了コード](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_automatic_variables#lastexitcode)を確認する。
 
@@ -223,6 +233,16 @@ if ($LASTEXITCODE -eq 0) { $frame }
 ```
 
 ### 複数のプレイヤーを使い分ける
+
+Mac のターミナルでは、各コマンドの前に `VCAT_INSTANCE` を指定する。省略時は通常のウィンドウを操作する。
+
+```sh
+VCAT_INSTANCE=left vcat -- "$HOME/Movies/編集前.mov" &
+VCAT_INSTANCE=right vcat -- "$HOME/Movies/編集後.mov" &
+# 両方のウィンドウが開いたら
+VCAT_INSTANCE=right vcat ctl pause
+VCAT_INSTANCE=left vcat
+```
 
 PowerShell では[環境変数](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_environment_variables) `VCAT_INSTANCE` でプレイヤー名を指定する。起動時と `ctl` 実行時に同じ名前を使う。別の端末から操作するときは、その端末にも同じ名前を設定する。名前は ASCII 英数字・`_`・`-` の1～40文字で、大文字と小文字を区別する。不正な名前では接続を拒否する。`Remove-Item Env:VCAT_INSTANCE` で未設定に戻すと、以後のコマンドは通常の接続先を使う。
 
@@ -258,7 +278,8 @@ vim.api.nvim_create_user_command("Vcat", function(opts)
     args = { "--", vim.fn.fnamemodify(opts.args, ":p") }
   end
   local child, result
-  child, result = vim.uv.spawn("vcat.exe", {
+  local exe = vim.fn.has("win32") == 1 and "vcat.exe" or "vcat"
+  child, result = vim.uv.spawn(exe, {
     args = args, detached = true, hide = false,
   }, function() child:close() end)
   assert(child, result)
@@ -266,13 +287,21 @@ vim.api.nvim_create_user_command("Vcat", function(opts)
 end, { nargs = "?", complete = "file" })
 ```
 
-- `:Vcat C:\動画 1\第2話.mkv` で動画を、`:Vcat C:\動画 1` でフォルダを開く。空白を含むパスも引用符は不要。
+- Mac では `:Vcat ~/Movies/第2話.mkv` で動画を開く。
+- Windows では `:Vcat C:\動画 1\第2話.mkv` で動画を、`:Vcat C:\動画 1` でフォルダを開く。空白を含むパスも引用符は不要。
 - `:Vcat` だけなら同名の窓を呼び出す。起動していない場合は空の窓が開く。
-- Neovim 0.10.3 の [`vim.system()`](https://neovim.io/doc/user/lua/#vim.system()) で新規に起動すると、この環境では動画を読み込んでも窓が隠れていた。すでに起動済みなら `:Vcat` または `vcat.exe ctl activate` で表示できる。
+- Windows の Neovim 0.10.3 の [`vim.system()`](https://neovim.io/doc/user/lua/#vim.system()) で新規に起動すると、この環境では動画を読み込んでも窓が隠れていた。すでに起動済みなら `:Vcat` または `vcat.exe ctl activate` で表示できる。
 
 ### Emacs
 
-`M-:` で次の式を評価する。[`start-process`](https://www.gnu.org/s/emacs/manual/pdf/elisp.pdf#page=1170) に実行ファイルと引数を分けて渡す。[Windows 版の起動設定](https://github.com/emacs-mirror/emacs/blob/master/src/w32proc.c)をこの呼び出しだけ変更して、ウィンドウの表示と[空白を含むパスの引用処理](https://www.gnu.org/software/emacs/manual/pdf/emacs.pdf#page=682)を有効にする。日本語を表現できるシステムロケールを前提とする。
+Mac では `M-:` で次の式を評価する。GUI 版 Emacs で PATH を継承していない場合は、実行ファイルの引数に `/Applications/vcat.app/Contents/MacOS/vcat` を指定する。
+
+```elisp
+(let ((process-connection-type nil))
+  (start-process "vcat" nil "vcat" "--" (expand-file-name "~/Movies/第2話.mkv")))
+```
+
+Windows では `M-:` で次の式を評価する。[`start-process`](https://www.gnu.org/s/emacs/manual/pdf/elisp.pdf#page=1170) に実行ファイルと引数を分けて渡す。[Windows 版の起動設定](https://github.com/emacs-mirror/emacs/blob/master/src/w32proc.c)をこの呼び出しだけ変更して、ウィンドウの表示と[空白を含むパスの引用処理](https://www.gnu.org/software/emacs/manual/pdf/emacs.pdf#page=682)を有効にする。日本語を表現できるシステムロケールを前提とする。
 
 ```elisp
 (let ((w32-quote-process-args t)
@@ -282,6 +311,16 @@ end, { nargs = "?", complete = "file" })
 ```
 
 ### Yazi
+
+Mac では [`%s1` 形式](https://yazi-rs.github.io/docs/configuration/yazi/#opener)を使う版の `~/.config/yazi/yazi.toml` に次の内容を追加する。
+
+```toml
+[opener]
+vcat = [{ run = "vcat -- %s1", orphan = true, for = "unix" }]
+
+[open]
+prepend_rules = [{ mime = "video/*", use = "vcat" }]
+```
 
 [Windows の設定ファイル](https://yazi-rs.github.io/docs/configuration/overview/) `%APPDATA%\yazi\config\yazi.toml` に追加する。既存の節があれば中身を統合する。次はこのPCで確認した [Yazi 25.5.31 の引数形式](https://github.com/sxyazi/yazi/blob/v25.5.31/yazi-config/preset/yazi-default.toml)。[動画の優先ルール](https://yazi-rs.github.io/docs/configuration/yazi/#open)で、選択した先頭の1件を渡す。
 
@@ -299,4 +338,4 @@ prepend_rules = [{ mime = "video/*", use = "vcat" }]
 vcat = [{ run = "vcat.exe -- %s1", orphan = true, for = "windows" }]
 ```
 
-**確認範囲**　Windows の Neovim 0.10.3 と Yazi 25.5.31 から、空白と日本語の入った動画を開き、同じウィンドウでの切り替えを確認した。Emacs と新しい Yazi の `%s1` 形式は実機未検証。
+**確認範囲**　Windows の Neovim 0.10.3 と Yazi 25.5.31 から、空白と日本語の入った動画を開き、同じウィンドウでの切り替えを確認した。Mac の CLI では日本語や空白を含むパスと複数起動を確認した。Mac の各エディターからの呼び出し、Emacs と Yazi の `%s1` 形式は未検証。
