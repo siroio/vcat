@@ -14,12 +14,14 @@ mod player;
 mod plugins;
 mod subtitles;
 mod ui;
+mod update;
 mod video;
 
 use vcat_controls::{Cli, Command, Config, Listener, Review, parse_cli, send};
 
 const HELP: &str = "vcat [FILE | DIRECTORY]
 vcat --version
+vcat update --check | --download
 vcat ctl open PATH
 vcat ctl play | pause | toggle | prev | next | quit
 vcat ctl volume 0..100 | volume-up | volume-down | mute
@@ -35,7 +37,9 @@ vcat ctl tone-mapping auto|off | native-hdr on|off | hwdec auto|no | cache-limit
 vcat ctl rewind on|off       start or stop continuous reverse stepping
 vcat ctl backstep-rate FPS   reverse stepping rate (1..1000)
 vcat ctl autoplay on|off | auto-next on|off | resume on|off | save-settings
-vcat ctl settings [playback|video|audio|subtitle|keys|profiles|off]
+vcat ctl settings [playback|video|audio|subtitle|keys|profiles|plugins|updates|interface|off]
+vcat ctl set SECTION.KEY VALUE | get SECTION.KEY
+vcat ctl step-rate FPS | seek-forward | seek-backward
 vcat ctl bind KEY COMMAND | unbind KEY
 vcat ctl mouse-bind BUTTON COMMAND | mouse-unbind BUTTON
 vcat ctl profile NAME | profile-save NAME | profile-delete NAME
@@ -61,7 +65,7 @@ vcat ctl get NAME            file state position duration frame resolution
                              audio-layout audio-channels audio-rate
                              speed audio-track audio-tracks audio-delay audio-device hdr tone-mapping native-hdr output
                              subtitle subtitle-tracks subtitle-text subtitle-delay subtitle-size
-                             auto-next autoplay resume hwdec cache-limit backstep-rate rewinding
+                             auto-next autoplay resume hwdec cache-limit step-rate backstep-rate rewinding
                              profile profiles keybinds mouse
                              playlist markers chapters loop-a loop-b loop zoom pan
                              reference reference-frame reference-bytes compare
@@ -147,6 +151,7 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             Cli::Open(path) => Some(path),
+            Cli::Update { download } => return update::cli(download),
         }
     };
 

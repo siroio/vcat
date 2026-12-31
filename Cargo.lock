@@ -4898,12 +4898,15 @@ dependencies = [
 
 [[package]]
 name = "vcat"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "gpui",
  "gpui_platform",
  "mlua",
  "raw-window-handle",
+ "semver",
+ "serde_json",
+ "sha2",
  "url",
  "vcat-controls",
  "vcat-decode",
