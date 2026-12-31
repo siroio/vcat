@@ -16,6 +16,7 @@ $root = (Get-Item -LiteralPath "$PSScriptRoot\..\..").FullName
 $setup = (Get-Item -LiteralPath "$root\dist\vcat-$Version-windows-x64-setup.exe").FullName
 $install = "$env:LOCALAPPDATA\Programs\vcat"
 $exe = "$install\vcat.exe"
+$start = "$install\vcat-start.exe"
 $uninstall = "$install\Uninstall.exe"
 $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'vcat.lnk'
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\vcat'
@@ -58,11 +59,11 @@ function Invoke-InstalledVcat([string] $Argument) {
 $target = "$root\target"
 $files = @{}
 foreach ($file in Get-ChildItem -LiteralPath "$target\release" -File) {
-    if ($file.Name -match '^(vcat\.exe|(avformat|avcodec|avfilter|avutil|swscale|swresample)-[0-9]+\.dll)$') {
+    if ($file.Name -match '^(vcat(-start)?\.exe|(avformat|avcodec|avfilter|avutil|swscale|swresample)-[0-9]+\.dll)$') {
         $files[$file.Name] = (Get-FileHash -LiteralPath $file.FullName).Hash
     }
 }
-if ($files.Count -ne 7) { throw 'Expected vcat.exe and six FFmpeg DLLs.' }
+if ($files.Count -ne 8) { throw 'Expected the launcher, player and six FFmpeg DLLs.' }
 $notices = @(Get-ChildItem -LiteralPath "$target\notices" -Force -Recurse -File)
 if (!$notices.Count) { throw 'Expected dependency notices.' }
 foreach ($file in $notices) {
@@ -77,7 +78,17 @@ function Assert-VcatInstalled {
         throw 'Incorrect Installed Apps registration.'
     }
     $shell = New-Object -ComObject WScript.Shell
-    if ($shell.CreateShortcut($shortcut).TargetPath -ne $exe) { throw 'Incorrect Start menu shortcut.' }
+    $link = $shell.CreateShortcut($shortcut)
+    if ($link.TargetPath -ne $start -or $link.IconLocation.Split(',')[0] -ne $exe) {
+        throw 'Incorrect Start menu shortcut.'
+    }
+    # IMAGE_OPTIONAL_HEADER64.Subsystem must be WINDOWS_GUI. Keep vcat.exe
+    # as a regular console application for editors and command pipelines.
+    $bytes = [IO.File]::ReadAllBytes($start)
+    $header = [BitConverter]::ToInt32($bytes, 0x3c)
+    if ([BitConverter]::ToUInt16($bytes, $header + 24 + 68) -ne 2) {
+        throw 'The Start menu launcher would allocate a console.'
+    }
     foreach ($name in $files.Keys) {
         if ((Get-FileHash -LiteralPath "$install\$name").Hash -ne $files[$name]) {
             throw "Incorrect installed file: $name"

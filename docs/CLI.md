@@ -1,5 +1,7 @@
 # vcat を外部から操作する
 
+[配布版のインストール先と PATH の設定](INSTALL.md) を確認し、`vcat --version` でバージョンを表示できる。設定ファイルの読み込みやプレイヤーの起動は行わない。
+
 Windows は `vcat.exe`、[Apple Silicon Mac](MACOS.md) は `vcat` が PATH にあることを前提とする。コマンドと引数は共通。PowerShell の例を Mac で使う場合は実行ファイル名とパスを置き換える。
 
 ```sh

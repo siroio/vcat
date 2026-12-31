@@ -1,0 +1,58 @@
+# vcat のインストール
+
+[GitHub Releases](https://github.com/siroio/vcat/releases) で現在の先行版を開き、下の表で自分の環境に合うファイルを選ぶ。ダウンロードに GitHub アカウントは不要。どちらも再生用ライブラリを同梱している。
+
+| 環境 | ファイル名の末尾 |
+| --- | --- |
+| Windows x64 | `-windows-x64-setup.exe` |
+| Apple Silicon、macOS 15 以降 | `-macos-arm64.dmg` |
+
+同じ Release の `SHA256SUMS.txt` でダウンロードしたファイルのハッシュを照合できる。以下のコマンドは 0.1.0-beta.1 の例。Windows 版は発行元のコード署名なし。Mac 版はアドホック署名で、Developer ID 署名と Apple の公証は受けていない。OS の警告が出る場合は、配布元とハッシュを確認する。
+
+## Windows
+
+1. vcat が起動していればすべて終了する。セットアップをダブルクリックし、画面に従ってインストールする。現在のユーザーだけが対象で、管理者権限は不要。
+2. スタートメニューの「vcat」を開き、動画やフォルダをドロップする。
+3. 更新時は vcat を終了してから新しいセットアップを実行する。削除するときは Windows の「インストールされているアプリ」から vcat を選ぶ。
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\vcat-0.1.0-beta.1-windows-x64-setup.exe
+```
+
+CLI は `%LOCALAPPDATA%\Programs\vcat\vcat.exe`。セットアップは PATH や既定の動画プレイヤーを変更しない。以下で現在の PowerShell から利用できる。
+
+```powershell
+$env:Path = "$env:LOCALAPPDATA\Programs\vcat;$env:Path"
+vcat --version
+vcat -- "$HOME\Videos"
+```
+
+設定、履歴、Lua プラグインは `%APPDATA%\vcat` に残る。
+
+## Apple Silicon Mac
+
+1. ダウンロードした DMG を開く。使用中の vcat があれば終了する。
+2. ディスクイメージ内で `vcat.app` を `Applications` にドラッグする。更新するときは既存のアプリを置き換える。
+3. ディスクイメージを取り出し、「アプリケーション」から vcat を起動する。起動が制限された場合は [Apple の案内](https://support.apple.com/ja-jp/guide/mac-help/mh40616/mac) を確認する。
+
+```sh
+shasum -a 256 vcat-0.1.0-beta.1-macos-arm64.dmg
+```
+
+Homebrew、Xcode、Rust は不要。ターミナルでも同じアプリを操作できる。
+
+```sh
+export PATH="/Applications/vcat.app/Contents/MacOS:$PATH"
+vcat --version
+vcat -- "$HOME/Movies" &
+```
+
+削除するときは終了後に `vcat.app` をゴミ箱に移す。設定、履歴、Lua プラグインは `~/Library/Application Support/vcat` に残る。
+
+## 次にできること
+
+- [再生・逆送り・マーカー・設定](../README.md)
+- [CLI と Neovim、Emacs、Yazi からの操作](CLI.md)
+- [Mac のキー操作と検証範囲](MACOS.md)
+
+配布版は [FFmpeg](https://ffmpeg.org/) の共有ライブラリを [LGPL 2.1 以降](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html) の条件で使用する。同じ [Release](https://github.com/siroio/vcat/releases) の `-media-sources.tar` は対応するソースと再ビルド手順。クレジットとライセンスは Windows のインストール先の `notices`、Mac の `vcat.app/Contents/Resources/Notices` に収録している。

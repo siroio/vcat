@@ -17,7 +17,7 @@ OutFile "${OUTPUT}"
 !define MUI_WELCOMEPAGE_TEXT "$(Welcome)"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_RUN "$INSTDIR\vcat.exe"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\vcat-start.exe"
 !define MUI_FINISHPAGE_RUN_NOTCHECKED
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -121,7 +121,7 @@ Section "vcat"
     SetOutPath "$INSTDIR"
     WriteUninstaller "$INSTDIR\Uninstall.exe"
     CreateDirectory "$SMPROGRAMS"
-    CreateShortcut "$SMPROGRAMS\vcat.lnk" "$INSTDIR\vcat.exe"
+    CreateShortcut "$SMPROGRAMS\vcat.lnk" "$INSTDIR\vcat-start.exe" "" "$INSTDIR\vcat.exe" 0
     WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "vcat"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\vcat.exe,0"

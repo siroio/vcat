@@ -2,6 +2,12 @@
 
 Windows と Apple Silicon Mac 向けの動画プレイヤー。Rust と GPUI で操作画面を作り、FFmpeg のライブラリを直接呼び出す。対応する動画は Windows で D3D11VA と Direct3D 11、Mac で VideoToolbox と Metal を使って再生する。通常の視聴画面からコマ指定、左右比較、マーカー、区間リピートを呼び出せる。
 
+## インストール
+
+[GitHub Releases](https://github.com/siroio/vcat/releases) で先行版を配布。Windows x64 では `-windows-x64-setup.exe`、Apple Silicon Mac（macOS 15 以降）では `-macos-arm64.dmg` を選ぶ。どちらも再生ライブラリを同梱し、Homebrew や FFmpeg の追加インストールは不要。
+
+Windows の発行元署名と Apple の公証は未取得。[導入・削除・バージョン確認](docs/INSTALL.md) を参照。配布版は [FFmpeg](https://ffmpeg.org/) を [LGPL 2.1 以降](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html) の条件で使用し、対応するソースと再ビルド手順を同じ Release の `-media-sources.tar` に収録している。
+
 ## 起動する
 
 **Apple Silicon Mac** では [Mac 版の導入と操作](docs/MACOS.md) を参照。`vcat.app` を Finder で開くか、ターミナルから起動する。
@@ -11,7 +17,7 @@ vcat -- "$HOME/Movies/第2話.mp4"
 vcat -- "$HOME/Movies"
 ```
 
-**Windows** では次のように起動する。
+**Windows** ではスタートメニューから開く。ソースからビルドした場合は次のように起動する。
 
 ```powershell
 .\target\release\vcat.exe

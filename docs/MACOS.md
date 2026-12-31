@@ -2,7 +2,11 @@
 
 macOS 15 以降の Apple Silicon が対象。Finder 用の `vcat.app` とターミナルの `vcat` は同じ arm64 実行ファイルを使う。
 
-## 検証用アプリを使う
+## 配布版を使う
+
+[GitHub Releases](https://github.com/siroio/vcat/releases) の `-macos-arm64.dmg` を開いて `vcat.app` を Applications にドラッグする。配布用の DMG には再生ライブラリが含まれるため、Homebrew は不要。[インストールと初回起動](INSTALL.md) に署名やハッシュの確認方法を記載している。
+
+## 開発用の ZIP を使う
 
 1. 実行する Mac に [Homebrew の FFmpeg 8](https://formulae.brew.sh/formula/ffmpeg@8) と [libass](https://formulae.brew.sh/formula/libass) を入れる。
 2. [Apple Silicon の検証結果](https://github.com/siroio/vcat/actions?query=branch%3Averify%2Fapple-silicon)で、成功したリリースビルドの成果物 `vcat-macos-arm64.zip` を入手し、展開する。GitHub へのログインが必要。保存期間を過ぎたら下記手順でビルドできる。
