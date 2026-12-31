@@ -186,7 +186,7 @@ impl Reverse {
         self.lead.iter().any(|item| item.frame.pruned_prefix())
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub(super) fn retained(&self) -> usize {
         self.played.len() + self.lead.len() + self.scan.as_ref().map_or(0, |scan| scan.lead.len())
     }

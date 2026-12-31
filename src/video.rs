@@ -17,7 +17,7 @@ use crate::{
 
 mod companion;
 mod reverse;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests;
 use reverse::Reverse;
 

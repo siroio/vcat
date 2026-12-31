@@ -283,7 +283,7 @@ impl View {
             .aria_label("再生位置")
             .aria_numeric_value(pos as f64 / SECOND as f64)
             .when(active, |s| s.cursor_pointer())
-            .on_hover(cx.listener(|v, inside, _, cx| {
+            .on_hover(cx.listener(|v, inside: &bool, _, cx| {
                 if !*inside && v.probe.take().is_some() {
                     cx.notify();
                 }

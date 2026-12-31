@@ -1,6 +1,9 @@
 use super::*;
 use crate::frame_index::{FrameIndex, Target};
-use std::{env, fs, os::windows::process::CommandExt, path::PathBuf, process::Command, thread};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::{env, fs, path::PathBuf, process::Command, thread};
+#[cfg(windows)]
 use windows::{
     Win32::{
         Foundation::HWND,
@@ -19,6 +22,7 @@ impl Movie {
     }
 }
 
+#[cfg(windows)]
 fn adapter_description(display: &Presenter) -> windows::core::Result<String> {
     // SAFETY: The presenter's device is borrowed only while the presenter lives.
     let ptr = display.device();
@@ -34,8 +38,10 @@ fn adapter_description(display: &Presenter) -> windows::core::Result<String> {
     ))
 }
 
+#[cfg(windows)]
 struct Hidden(HWND);
 
+#[cfg(windows)]
 impl Hidden {
     fn new() -> Result<Self, String> {
         // No WS_VISIBLE, activation, desktop capture or app window required.
@@ -68,17 +74,40 @@ impl Hidden {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Hidden {
     fn drop(&mut self) {
         let _ = unsafe { DestroyWindow(self.0) };
     }
 }
 
+#[cfg(target_os = "macos")]
+struct Hidden;
+
+#[cfg(target_os = "macos")]
+impl Hidden {
+    fn new() -> Result<Self, String> {
+        Presenter::metal_available()
+            .then_some(Self)
+            .ok_or_else(|| "The playback tests require Metal".into())
+    }
+
+    fn presenter(&self) -> Result<Presenter, String> {
+        Presenter::offscreen(1120, 630)
+    }
+}
+
+#[cfg(windows)]
+const H264: &str = "libopenh264";
+#[cfg(target_os = "macos")]
+const H264: &str = "libx264";
+
 struct Clip(PathBuf);
 
 impl Clip {
     fn generate(name: &str, options: &[&str]) -> Self {
         let path = env::temp_dir().join(format!("vcat-rewind-{}-{name}.mkv", std::process::id()));
+        #[cfg(windows)]
         let ffmpeg = env::var_os("FFMPEG_DIR")
             .map(PathBuf::from)
             .or_else(|| {
@@ -89,8 +118,14 @@ impl Clip {
             })
             .map(|p| p.join("bin/ffmpeg.exe"))
             .unwrap_or_else(|| PathBuf::from("ffmpeg.exe"));
-        let result = Command::new(ffmpeg)
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        #[cfg(target_os = "macos")]
+        let ffmpeg = env::var_os("FFMPEG_DIR")
+            .map(|p| PathBuf::from(p).join("bin/ffmpeg"))
+            .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+        let mut command = Command::new(ffmpeg);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        command
             .args([
                 "-v",
                 "error",
@@ -100,10 +135,13 @@ impl Clip {
                 "-i",
                 "testsrc2=s=160x96:r=25:d=4",
             ])
-            .args(options)
-            .arg(&path)
-            .output()
-            .unwrap();
+            .args(options);
+        #[cfg(target_os = "macos")]
+        if options.contains(&H264) {
+            // Keep the same IP-only frame type and random-access pattern as OpenH264.
+            command.args(["-bf", "0", "-sc_threshold", "0"]);
+        }
+        let result = command.arg(&path).output().unwrap();
         assert!(
             result.status.success(),
             "{}",
@@ -163,7 +201,7 @@ fn opening_with_a_saved_position_presents_only_the_selected_picture() -> Result<
 #[test]
 fn index_matches_decoded_order_and_resumes_in_a_duplicate_group() -> Result<(), String> {
     for (name, options) in [
-        ("h264", &["-c:v", "libopenh264", "-g", "50"][..]),
+        ("h264", &["-c:v", H264, "-g", "50"][..]),
         ("bframes", &["-c:v", "mpeg4", "-bf", "2", "-g", "12"][..]),
         (
             "dupes",
@@ -342,7 +380,7 @@ fn reverse_after_time_seek_matches_forward_pixels_across_duplicate_keyframes() -
             "-fps_mode",
             "passthrough",
             "-c:v",
-            "libopenh264",
+            H264,
             "-g",
             "31",
             "-b:v",
@@ -590,7 +628,7 @@ fn rewinding_an_unindexed_seek_recognizes_the_first_picture() -> Result<(), Stri
             "-fps_mode",
             "passthrough",
             "-c:v",
-            "libopenh264",
+            H264,
             "-g",
             "32",
             "-b:v",
@@ -699,7 +737,7 @@ fn sparse_vfr_preroll_preserves_nearest_predecessor() -> Result<(), String> {
 #[test]
 fn small_history_keeps_exact_neighbors_across_idle_scans_and_direction_changes()
 -> Result<(), String> {
-    let clip = Clip::generate("narrow", &["-c:v", "libopenh264", "-b:v", "1M", "-g", "80"]);
+    let clip = Clip::generate("narrow", &["-c:v", H264, "-b:v", "1M", "-g", "80"]);
     let parent = Hidden::new()?;
     let display = &mut parent.presenter()?;
     let movie = &mut Movie::open(&clip.0, &Config::default(), display)?;
@@ -805,6 +843,7 @@ fn measure_rewind_pixels() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "needs D3D11VA VP9 and the libvpx-vp9 encoder"]
 fn vp9_pressure_releases_speculative_slices_without_losing_order() -> Result<(), String> {
@@ -865,6 +904,7 @@ fn vp9_pressure_releases_speculative_slices_without_losing_order() -> Result<(),
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA H.264 or HEVC Main, 30 fps, GOP >= 300"]
 fn a_sustained_scan_recycles_only_disposable_decoder_outputs() -> Result<(), String> {
@@ -914,6 +954,7 @@ fn a_sustained_scan_recycles_only_disposable_decoder_outputs() -> Result<(), Str
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "requires VCAT_REVERSE_PROBE with D3D11VA 4K Main 10, level 5, 30 fps, GOP >= 210"]
 fn main10_borrows_only_available_surfaces_and_can_change_direction() -> Result<(), String> {
@@ -963,7 +1004,7 @@ fn main10_borrows_only_available_surfaces_and_can_change_direction() -> Result<(
 
 #[test]
 fn a_fast_scan_keeps_the_full_next_window_while_current_slices_are_in_use() -> Result<(), String> {
-    let clip = Clip::generate("held-windows", &["-c:v", "libopenh264", "-g", "100"]);
+    let clip = Clip::generate("held-windows", &["-c:v", H264, "-g", "100"]);
     let parent = Hidden::new()?;
     let display = &mut parent.presenter()?;
     let movie = &mut Movie::open(&clip.0, &Config::default(), display)?;
@@ -1018,7 +1059,7 @@ fn a_fast_scan_keeps_the_full_next_window_while_current_slices_are_in_use() -> R
 
 #[test]
 fn repeated_backsteps_share_the_held_window_even_without_idle_time() -> Result<(), String> {
-    let clip = Clip::generate("burst", &["-c:v", "libopenh264", "-g", "100"]);
+    let clip = Clip::generate("burst", &["-c:v", H264, "-g", "100"]);
     let parent = Hidden::new()?;
     let display = &mut parent.presenter()?;
     let movie = &mut Movie::open(&clip.0, &Config::default(), display)?;
@@ -1044,6 +1085,7 @@ fn repeated_backsteps_share_the_held_window_even_without_idle_time() -> Result<(
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "needs the libvpx-vp9 encoder and a D3D11VA VP9 decoder"]
 fn forward_decode_reclaims_oldest_outputs_under_surface_pressure() -> Result<(), String> {
@@ -1097,6 +1139,7 @@ fn forward_decode_reclaims_oldest_outputs_under_surface_pressure() -> Result<(),
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "set VCAT_REVERSE_PROBE to a 4K 30 fps GOP 300 MP4 with D3D11VA support"]
 fn long_playback_hands_recent_frames_to_rewind_and_honors_budget_changes() -> Result<(), String> {
@@ -1171,6 +1214,7 @@ fn long_playback_hands_recent_frames_to_rewind_and_honors_budget_changes() -> Re
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "set VCAT_REVERSE_PROBE to a 4K 30 fps GOP 480 MP4 with D3D11VA support"]
 fn deep_time_seek_keeps_adjacent_outputs_only_while_inspecting() -> Result<(), String> {
@@ -1256,6 +1300,7 @@ fn deep_time_seek_keeps_adjacent_outputs_only_while_inspecting() -> Result<(), S
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "set VCAT_REVERSE_PROBE to a 4K 30 fps VP9 GOP 300 IP stream with D3D11VA support"]
 fn vp9_scans_use_the_surface_released_during_decode() -> Result<(), String> {
@@ -1298,6 +1343,7 @@ fn vp9_scans_use_the_surface_released_during_decode() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "set VCAT_REVERSE_PROBE to a 4K 30 fps VP9 GOP 480 IP stream with D3D11VA support"]
 fn vp9_shared_references_leave_room_for_previous_gop_outputs() -> Result<(), String> {
@@ -1327,6 +1373,7 @@ fn vp9_shared_references_leave_room_for_previous_gop_outputs() -> Result<(), Str
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "set VCAT_REVERSE_PROBE to a 4K 30 fps GOP 480 MP4 with D3D11VA support"]
 fn late_playback_keeps_the_previous_gop_across_the_keyframe() -> Result<(), String> {
@@ -1505,6 +1552,7 @@ fn seeking_to_the_last_cluster_preserves_the_first_packet_and_can_be_superseded(
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA, 30 fps, GOP 480"]
 fn restoring_a_checked_keyframe_does_not_scan_the_previous_gop() -> Result<(), String> {
@@ -1617,6 +1665,7 @@ fn restoring_a_checked_keyframe_does_not_scan_the_previous_gop() -> Result<(), S
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA H.264 or HEVC, B frames, 30 fps, GOP 480"]
 fn saved_position_checks_the_tail_before_pruning_a_long_gop() -> Result<(), String> {
@@ -1689,6 +1738,7 @@ fn saved_position_checks_the_tail_before_pruning_a_long_gop() -> Result<(), Stri
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA H.264 or HEVC, B frames, 30 fps, GOP 480"]
 fn unindexed_time_seek_can_start_in_the_first_or_last_gop() -> Result<(), String> {
@@ -1736,6 +1786,7 @@ fn unindexed_time_seek_can_start_in_the_first_or_last_gop() -> Result<(), String
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA H.264 or HEVC, B frames, 30 fps, GOP 480"]
 fn deep_time_seek_checks_the_unindexed_tail_before_using_it() -> Result<(), String> {
@@ -1779,6 +1830,7 @@ fn deep_time_seek_checks_the_unindexed_tail_before_using_it() -> Result<(), Stri
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA H.264 or HEVC, B frames, GOP 480"]
 fn indexed_jumps_check_the_retained_tail_in_presentation_order() -> Result<(), String> {
@@ -1841,6 +1893,7 @@ fn indexed_jumps_check_the_retained_tail_in_presentation_order() -> Result<(), S
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA and a keyframe at frame 481"]
 fn numbered_seek_uses_the_index_at_a_keyframe() -> Result<(), String> {
@@ -1891,6 +1944,7 @@ fn numbered_seek_uses_the_index_at_a_keyframe() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA, 30 fps MP4 or MKV, GOP 480"]
 fn paused_seek_checks_the_previous_samples_before_caching_a_keyframe() -> Result<(), String> {
@@ -1945,6 +1999,7 @@ fn paused_seek_checks_the_previous_samples_before_caching_a_keyframe() -> Result
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "requires VCAT_REVERSE_PROBE with 4K D3D11VA, 30 fps, GOP 480"]
 fn paused_seek_can_prepare_the_previous_gop_and_cancel_on_forward_input() -> Result<(), String> {
@@ -2034,7 +2089,7 @@ fn paused_seek_can_prepare_the_previous_gop_and_cancel_on_forward_input() -> Res
 
 #[test]
 fn playback_can_step_back_into_the_reusable_surface_within_budget() -> Result<(), String> {
-    let clip = Clip::generate("playback-spare", &["-c:v", "libopenh264", "-g", "100"]);
+    let clip = Clip::generate("playback-spare", &["-c:v", H264, "-g", "100"]);
     let parent = Hidden::new()?;
     let display = &mut parent.presenter()?;
     let mut movie = Movie::open(&clip.0, &Config::default(), display)?;
@@ -2094,6 +2149,7 @@ fn measure_rewind() -> Result<(), String> {
     if env::var_os("VCAT_REVERSE_UHD").is_some() {
         display.resize(0, 0, 3840, 2160)?;
     }
+    #[cfg(windows)]
     eprintln!(
         "DXGI adapter {}",
         adapter_description(display).map_err(|e| e.to_string())?
