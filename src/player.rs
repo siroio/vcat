@@ -1402,7 +1402,7 @@ impl Player {
                     } else if let Some(m) = &mut self.movie
                         && m.preroll_pending()
                         && let Some(display) = &mut self.display
-                        && m.reserve_preroll(display)
+                        && m.reserve_preroll(display, false)
                     {
                         m.preroll(display);
                     }

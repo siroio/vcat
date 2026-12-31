@@ -1435,7 +1435,7 @@ fn measure_rewind_after_resume() -> Result<(), String> {
     while ready.elapsed() < Duration::from_millis(delay) {
         display.pump()?;
         if movie.preroll_pending() {
-            if movie.reserve_preroll(display) {
+            if movie.reserve_preroll(display, false) {
                 movie.preroll(display);
                 work += 1;
             }

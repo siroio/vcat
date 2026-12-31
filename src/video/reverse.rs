@@ -340,6 +340,13 @@ impl Scan {
         })
     }
 
+    // A small surface pool already limits outstanding work. With a
+    // wider pool, keep the GPU queue bounded on a deep scan or while
+    // catching up, even when the next seek is closer to a keyframe.
+    fn limit_decode_queue(&self, fps: f64, lagging: bool) -> bool {
+        self.slots > 8 && !self.at_anchor && (lagging || self.depth(fps) > 125)
+    }
+
     // Measure only the work and display time left after the key delay
     // or after waiting for the previous window to release its slices.
     fn rebase(&mut self, ready: usize) {
@@ -818,23 +825,18 @@ impl Movie {
             .then(|| (scan.horizon, scan.depth(self.decoder.fps())))
     }
 
-    // A deep scan can otherwise fill a whole driver queue before
-    // the next draw. Smaller pools and short scans already bound it.
-    pub fn reserve_preroll(&self, display: &mut Presenter) -> bool {
-        if self.throttle_preroll() && !display.reserve_decode() {
+    // The driver may still be draining an earlier scan. Let the
+    // playback loop poll input before submitting more video work.
+    pub fn reserve_preroll(&self, display: &mut Presenter, lagging: bool) -> bool {
+        if !self.reverse.rejoin
+            && let Some(scan) = &self.reverse.scan
+            && scan.limit_decode_queue(self.decoder.fps(), lagging)
+            && !display.reserve_decode()
+        {
             std::thread::sleep(Duration::from_micros(350));
             return false;
         }
         true
-    }
-
-    fn throttle_preroll(&self) -> bool {
-        !self.reverse.rejoin
-            && self
-                .reverse
-                .scan
-                .as_ref()
-                .is_some_and(|s| s.slots > 8 && !s.at_anchor && self.rewind_depth() > 125)
     }
 
     // A long dependency scan can otherwise fill the driver's command queue
@@ -1406,6 +1408,21 @@ fn the_unpruned_tail_gets_more_time_than_skipped_b_pictures() {
     assert!(scan.behind(10));
     scan.last = Some(at(135));
     assert!(!scan.behind(10));
+}
+
+#[test]
+fn a_lagging_scan_limits_decodes_even_after_the_prefix_shortens() {
+    let at = |us| Stamp { us, repeat: 0 };
+    let mut scan = Scan::new(at(4_000_000), at(3_700_000), 18);
+    scan.first = Some(0);
+    assert!(!scan.limit_decode_queue(30., false));
+    assert!(scan.limit_decode_queue(30., true));
+    assert!(scan.limit_decode_queue(60., false));
+    scan.at_anchor = true;
+    assert!(!scan.limit_decode_queue(30., true));
+    scan.at_anchor = false;
+    scan.slots = 8;
+    assert!(!scan.limit_decode_queue(60., true));
 }
 
 #[test]

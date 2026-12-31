@@ -142,8 +142,12 @@ impl Rewind {
         }
     }
 
+    fn lag(&self) -> Duration {
+        self.next.saturating_duration_since(self.cadence)
+    }
+
     fn scan_one(&mut self, movie: &mut Movie, display: &mut Presenter, now: Instant) -> bool {
-        if !movie.reserve_preroll(display) {
+        if !movie.reserve_preroll(display, self.lag() > self.interval * 2) {
             return false;
         }
         if self.first {
@@ -183,7 +187,11 @@ impl Rewind {
         // window. A fixed total allowance leaves the final flip waiting
         // for most of a very long GOP. Still bound each cached flip.
         let extra = per_picture * depth.saturating_sub(300) / n;
-        late < limit.max(extra.min(Duration::from_millis(650)))
+        // If several flips have already fallen behind, the decoder is
+        // taking longer per picture than the nominal allowance. Share that
+        // delay before the final cached picture. The caller rechecks the
+        // current scan's quota and release commands after every picture.
+        late < (limit.max(extra) + self.lag()).min(Duration::from_millis(650))
     }
 
     // Prioritize a sustained hold over competing normal work. Leave taps
@@ -421,6 +429,39 @@ fn sustained_scan_lag_can_be_recovered_without_a_burst() {
     let late = now + Duration::from_secs(5);
     hold.advance_scan(late, 200);
     assert!(hold.cadence >= late - Duration::from_millis(800));
+}
+
+#[test]
+fn a_busy_decoder_spreads_missed_work_before_the_cache_runs_out() {
+    // Fifteen flips to decode a 150-picture prefix. Model four players
+    // sharing a busy decoder without tying the test to wall-clock jitter.
+    for rate in [24, 30] {
+        let mut hold = Rewind::new(Instant::now(), rate);
+        let mut at = hold.next;
+        let mut done = 0;
+        let mut longest = Duration::ZERO;
+        let cost = Duration::from_millis(11);
+        for turn in 1..=15 {
+            hold.advance_scan(at, 150);
+            let last = at;
+            while done < turn * 10
+                && (at < hold.next || hold.wait_for_scan(at - hold.next, 1, Some((15, 150))))
+            {
+                at += cost;
+                done += 1;
+            }
+            at = at.max(hold.not_before.unwrap());
+            longest = longest.max(at - last);
+        }
+        // The last uncached flip has to finish any outstanding work.
+        longest = longest.max(cost * (150 - done));
+        assert!(longest <= cost * 20, "{rate} fps: {longest:?}");
+        // Being behind cannot justify reading beyond the current quota.
+        assert!(!hold.wait_for_scan(Duration::ZERO, 1, None));
+        assert!(!hold.wait_for_scan(Duration::from_millis(650), 1, Some((15, 150))));
+        hold.switched = true;
+        assert!(!hold.wait_for_scan(Duration::ZERO, 1, Some((15, 150))));
+    }
 }
 
 #[test]
