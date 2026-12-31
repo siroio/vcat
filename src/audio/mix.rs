@@ -1,4 +1,6 @@
-use super::AudioLayout;
+#[cfg(any(target_os = "macos", test))]
+use super::timeline::BUFFER_COUNT;
+use super::{AudioLayout, Config};
 #[cfg(windows)]
 use super::{
     CoTaskMemFree, IAudioClient, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
@@ -24,6 +26,21 @@ impl Mix {
         rate: 48_000,
         mask: 3,
     };
+
+    /// Choose one application rate for the decoder, tempo, DSP, meter and
+    /// device stream. The shared OS mixer still owns the hardware format.
+    pub(super) fn configured(self, config: &Config) -> Self {
+        match config.options.sample_rate {
+            rate @ 44_100..=192_000 => Self { rate, ..self },
+            _ => self,
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn frames_per_buffer(self, ms: u16) -> u32 {
+        // AudioQueue buffers must contain a whole number of sample frames.
+        (self.rate * u32::from(ms.clamp(20, 250))).div_ceil(1000 * BUFFER_COUNT as u32)
+    }
 
     // FFmpeg, WASAPI and Core Audio bitmaps agree on the low 18 speakers.
     pub(super) fn fixed(layout: AudioLayout) -> Option<Self> {
@@ -109,6 +126,26 @@ impl Mix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_rate_keeps_speaker_positions_and_queue_duration() {
+        let mut config = Config::default();
+        let native = Mix::native(96_000, 6, 0x60f);
+        assert_eq!(native.configured(&config), native);
+        assert_eq!(Mix::STEREO.configured(&config), Mix::STEREO);
+        assert_eq!(Mix::STEREO.frames_per_buffer(config.options.buffer_ms), 960);
+        for rate in [44_100, 48_000, 88_200, 96_000, 176_400, 192_000] {
+            config.options.sample_rate = rate;
+            let mix = native.configured(&config);
+            assert_eq!(mix, Mix { rate, mask: 0x60f });
+            for ms in [20, 37, 80, 250] {
+                let total = mix.frames_per_buffer(ms) * BUFFER_COUNT as u32;
+                assert!((total * 1000 - rate * u32::from(ms)) < 1000 * BUFFER_COUNT as u32);
+            }
+            #[cfg(windows)]
+            assert_eq!({ mix.format().Format.nSamplesPerSec }, rate);
+        }
+    }
 
     #[test]
     fn fixed_layouts_keep_ffmpeg_speaker_positions_at_48khz() {

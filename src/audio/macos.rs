@@ -1,8 +1,9 @@
 //! Apple Silicon playback. FFmpeg provides packed f32 samples at the selected
 //! rate and speaker positions. The system mixer owns the physical device.
 use super::{
-    AudioError, AudioLayout, AudioStream, Mix, Path, PeakMeter,
+    AudioError, AudioLayout, AudioStream, Config, Effects, Mix, Path, PeakMeter, open_stream,
     timeline::{BUFFER_COUNT, Timeline},
+    volume_gain,
 };
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,7 @@ fn check(status: i32) -> Result<(), AudioError> {
 pub struct Audio {
     queue: Queue,
     device: Device,
-    stream: AudioStream,
+    pub(super) stream: AudioStream,
     pending: Vec<f32>,
     offset: usize,
     timeline: Timeline,
@@ -33,25 +34,25 @@ pub struct Audio {
     playing: bool,
     exhausted: bool,
     failed: bool,
-    native_layout: bool,
+    native_mix: Option<Mix>,
     gain: f32,
-    meter: PeakMeter,
+    pub(super) effects: Effects,
+    pub(super) meter: PeakMeter,
 }
 
 impl Audio {
-    pub fn open_on(
+    pub fn open_configured(
         path: &Path,
         track: Option<usize>,
         speed: f64,
-        endpoint: Option<&str>,
-        layout: AudioLayout,
+        config: &Config,
     ) -> Result<Self, AudioError> {
-        let device = Device::select(endpoint)?;
-        let mix = Mix::fixed(layout).unwrap_or_else(|| device.native_mix());
-        let frames = mix.rate / 50; // Four 20 ms buffers, as much lead as WASAPI.
+        let device = Device::select(config.audio_device.as_deref())?;
+        let layout = Mix::fixed(config.audio_layout).unwrap_or_else(|| device.native_mix());
+        let mix = layout.configured(config);
+        let frames = mix.frames_per_buffer(config.options.buffer_ms);
         let queue = Queue::open(&device, mix, frames)?;
-        let stream = AudioStream::open_mask(path, mix.rate, track, speed, mix.mask)
-            .map_err(AudioError::Media)?;
+        let stream = open_stream(path, track, speed, mix, config)?;
         Ok(Self {
             queue,
             device,
@@ -64,37 +65,27 @@ impl Audio {
             playing: false,
             exhausted: false,
             failed: false,
-            native_layout: layout == AudioLayout::Native,
-            gain: 1.0,
+            // Compare the device with its original format, even when the
+            // application has explicitly requested a different sample rate.
+            native_mix: (config.audio_layout == AudioLayout::Native).then_some(layout),
+            gain: volume_gain(config.volume, config.muted),
+            effects: Effects::new(mix, &config.options),
             meter: PeakMeter::new(frames * BUFFER_COUNT as u32, mix),
         })
-    }
-
-    pub fn output_format(&self) -> (usize, u32) {
-        (self.stream.channels(), self.meter.mix.rate)
-    }
-
-    pub fn track(&self) -> usize {
-        self.stream.track()
     }
 
     pub fn output_changed(&self) -> bool {
         self.failed
             || self.device.changed()
-            || (self.native_layout && self.device.native_mix() != self.meter.mix)
-    }
-
-    pub fn peaks(&self) -> [f32; 2] {
-        self.meter.levels
+            || self
+                .native_mix
+                .is_some_and(|previous| self.device.native_mix() != previous)
     }
 
     pub fn set_volume(&mut self, volume: u8, muted: bool) {
-        self.gain = if muted {
-            0.0
-        } else {
-            f32::from(volume.min(100)) / 100.0
-        };
+        self.gain = volume_gain(volume, muted);
         if self.gain == 0. {
+            self.effects.reset();
             self.meter.clear(self.timeline.written);
         }
     }
@@ -109,6 +100,7 @@ impl Audio {
         self.pending.clear();
         self.offset = 0;
         self.timeline.clear();
+        self.effects.reset();
         self.meter.clear(0);
     }
 
@@ -148,9 +140,10 @@ impl Audio {
                     self.offset = 0;
                 }
                 let count = (self.pending.len() - self.offset).min(buf.len() - used);
-                let raw = &self.pending[self.offset..self.offset + count];
+                let raw = &mut self.pending[self.offset..self.offset + count];
+                let gain = self.effects.prepare(raw, self.gain);
                 let dst = &mut buf[used..used + count];
-                write_samples(dst, raw, self.gain);
+                write_samples(dst, raw, gain);
                 used += count;
                 self.offset += count;
             }
@@ -247,7 +240,7 @@ mod tests {
         file.write_all(&24000_u32.to_le_bytes()).unwrap();
         file.write_all(&[0; 24000]).unwrap();
         drop(file);
-        let mut audio = Audio::open_on(&path, Some(1), 1., None, AudioLayout::Stereo).unwrap();
+        let mut audio = Audio::open_configured(&path, Some(1), 1., &Config::default()).unwrap();
         audio.set_volume(50, true);
         assert_eq!(audio.output_format(), (2, 48_000));
         assert_eq!(audio.track(), 1);

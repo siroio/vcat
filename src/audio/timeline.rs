@@ -10,7 +10,7 @@ struct Span {
 }
 
 // An output callback returns a buffer when the device has acquired it. It
-// may not be audible yet. Keep up to 80 ms of scheduled timestamps, even
+// may not be audible yet. Keep the whole queue's scheduled timestamps, even
 // when a fast device has already returned all the buffers to the worker.
 #[derive(Default)]
 pub struct Timeline {

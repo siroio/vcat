@@ -1,10 +1,11 @@
 //! The video worker owns the audio output and services its bounded queue.
 use std::path::Path;
-use vcat_controls::AudioLayout;
+use vcat_controls::{AudioLayout, Config, Options};
 use vcat_decode::AudioStream;
 #[cfg(windows)]
 use windows::Win32::{Media::Audio::*, System::Com::*};
 
+mod effects;
 #[cfg(windows)]
 mod endpoint;
 #[cfg(target_os = "macos")]
@@ -12,6 +13,7 @@ mod macos;
 mod mix;
 #[cfg(any(target_os = "macos", test))]
 mod timeline;
+use effects::Effects;
 #[cfg(target_os = "macos")]
 pub use macos::{Audio, output_devices};
 use mix::Mix;
@@ -38,7 +40,7 @@ fn output_error(e: windows::core::Error) -> AudioError {
 const CHANNELS: usize = 2;
 
 // Keep pending levels separate from the visible meter. The device can accept
-// 80 ms of audio before any of those samples have actually played.
+// an entire buffer before any of those samples have actually played.
 const METER_BINS: usize = 32;
 
 struct PeakMeter {
@@ -191,32 +193,91 @@ pub struct Audio {
     playing: bool,
     exhausted: bool,
     gain: f32,
+    effects: Effects,
     meter: PeakMeter,
+}
+
+impl Audio {
+    pub fn output_format(&self) -> (usize, u32) {
+        (self.stream.channels(), self.meter.mix.rate)
+    }
+
+    pub fn track(&self) -> usize {
+        self.stream.track()
+    }
+
+    pub fn codec_name(&self) -> &'static str {
+        self.stream.codec_name()
+    }
+
+    pub fn decoder_name(&self) -> &'static str {
+        self.stream.decoder_name()
+    }
+
+    /// Linear post-gain left and right peaks, synchronized to played audio.
+    pub fn peaks(&self) -> [f32; 2] {
+        self.meter.levels
+    }
+
+    /// Changes apply to the next write. Keep PCM already in the device queue
+    /// and its meter bins synchronized with the current playback clock.
+    pub fn set_effects(&mut self, options: &Options) {
+        self.effects.configure(options);
+    }
+}
+
+fn volume_gain(volume: u8, muted: bool) -> f32 {
+    if muted {
+        0.
+    } else {
+        f32::from(volume.min(100)) / 100.
+    }
+}
+
+fn open_stream(
+    path: &Path,
+    track: Option<usize>,
+    speed: f64,
+    mix: Mix,
+    config: &Config,
+) -> Result<AudioStream, AudioError> {
+    AudioStream::open_mask_with_options(
+        path,
+        mix.rate,
+        track,
+        speed,
+        mix.mask,
+        &config.audio_decoders,
+    )
+    .map_err(AudioError::Media)
 }
 
 #[cfg(windows)]
 impl Audio {
     /// Use the multimedia default for None. Never silently reroute a selected
     /// endpoint to another device or change Windows audio settings.
-    pub fn open_on(
+    pub fn open_configured(
         path: &Path,
         track: Option<usize>,
         speed: f64,
-        endpoint: Option<&str>,
-        layout: AudioLayout,
+        config: &Config,
     ) -> Result<Self, AudioError> {
+        let endpoint = config.audio_device.as_deref();
         // SAFETY: Called only on the COM-initialized worker. The format and device
         // remain alive throughout Initialize. WASAPI does the endpoint conversion.
         let init = || -> windows::core::Result<_> {
             unsafe {
                 let device = endpoint::select(endpoint)?;
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-                let mix = Mix::choose(layout, &client)?;
+                let mix = Mix::choose(config.audio_layout, &client)?.configured(config);
                 let format = mix.format();
+                // WASAPI takes a requested duration in 100 ns units. Use the
+                // actual capacity it grants below for queue and meter timing.
+                let duration = i64::from(config.options.buffer_ms.clamp(20, 250)) * 10_000;
                 client.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                    800_000,
+                    duration,
                     0,
                     std::ptr::from_ref(&format).cast(),
                     None,
@@ -232,8 +293,7 @@ impl Audio {
             }
         };
         let (client, renderer, capacity, default_id, mix) = init().map_err(output_error)?;
-        let stream = AudioStream::open_mask(path, mix.rate, track, speed, mix.mask)
-            .map_err(AudioError::Media)?;
+        let stream = open_stream(path, track, speed, mix, config)?;
         Ok(Self {
             default_id,
             stream,
@@ -245,17 +305,10 @@ impl Audio {
             written: 0,
             playing: false,
             exhausted: false,
-            gain: 1.0,
+            gain: volume_gain(config.volume, config.muted),
+            effects: Effects::new(mix, &config.options),
             meter: PeakMeter::new(capacity, mix),
         })
-    }
-
-    pub fn output_format(&self) -> (usize, u32) {
-        (self.stream.channels(), self.meter.mix.rate)
-    }
-
-    pub fn track(&self) -> usize {
-        self.stream.track()
     }
 
     pub fn output_changed(&self) -> bool {
@@ -270,18 +323,10 @@ impl Audio {
         })
     }
 
-    /// Linear post-gain left and right peaks, synchronized to played audio.
-    pub fn peaks(&self) -> [f32; 2] {
-        self.meter.levels
-    }
-
     pub fn set_volume(&mut self, volume: u8, muted: bool) {
-        self.gain = if muted {
-            0.0
-        } else {
-            f32::from(volume.min(100)) / 100.0
-        };
+        self.gain = volume_gain(volume, muted);
         if self.gain == 0. {
+            self.effects.reset();
             self.meter.clear(self.written);
         }
     }
@@ -296,6 +341,7 @@ impl Audio {
         }
         self.pending.clear();
         self.offset = 0;
+        self.effects.reset();
         self.meter.clear(0);
     }
 
@@ -334,21 +380,22 @@ impl Audio {
             }
             let available = (self.pending.len() - self.offset) / channels;
             let count = room.min(available as u32);
+            let end = self.offset + count as usize * channels;
+            let block = &mut self.pending[self.offset..end];
+            let gain = self.effects.prepare(block, self.gain);
             // SAFETY: count <= free WASAPI frames. The stream and WASAPI
             // use the same channel mask and packed f32 representation.
             unsafe {
                 let dst = self.renderer.GetBuffer(count).map_err(output_error)?;
-                let samples = count as usize * channels;
-                if self.gain == 0.0 {
-                    std::ptr::write_bytes(dst, 0, samples * size_of::<f32>());
+                if gain == 0.0 {
+                    std::ptr::write_bytes(dst, 0, size_of_val(block));
                 } else {
-                    let src = self.pending.as_ptr().add(self.offset);
                     let out = dst.cast::<f32>();
-                    if self.gain == 1.0 {
-                        std::ptr::copy_nonoverlapping(src, out, samples);
+                    if gain == 1.0 {
+                        std::ptr::copy_nonoverlapping(block.as_ptr(), out, block.len());
                     } else {
-                        for i in 0..samples {
-                            out.add(i).write(*src.add(i) * self.gain);
+                        for (i, sample) in block.iter().enumerate() {
+                            out.add(i).write(*sample * gain);
                         }
                     }
                 }
@@ -356,10 +403,8 @@ impl Audio {
                     .ReleaseBuffer(count, 0)
                     .map_err(output_error)?;
             }
-            let end = self.offset + count as usize * channels;
-            if self.gain > 0. {
-                self.meter
-                    .record(self.written, &self.pending[self.offset..end], self.gain);
+            if gain > 0. {
+                self.meter.record(self.written, block, gain);
             }
             room -= count;
             self.offset = end;
@@ -383,6 +428,31 @@ impl Drop for Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_queue_shows_routed_peaks_only_when_they_play() {
+        let mix = Mix {
+            rate: 192_000,
+            mask: 3,
+        };
+        let capacity = mix.rate / 4;
+        let mut meter = PeakMeter::new(capacity, mix);
+        let mut effects = Effects::new(
+            mix,
+            &Options {
+                stereo: vcat_controls::StereoMode::Swap,
+                balance: 50,
+                ..Options::default()
+            },
+        );
+        let mut samples = [0.25, 1.];
+        let gain = effects.prepare(&mut samples, volume_gain(50, false));
+        meter.record(i64::from(capacity) - 1, &samples, gain);
+        meter.advance(meter.bin_frames);
+        assert_eq!(meter.levels, [0., 0.]);
+        meter.advance(i64::from(capacity) + meter.bin_frames);
+        assert_eq!(meter.levels, [0.25, 0.125]);
+    }
 
     #[test]
     fn meter_waits_for_playback_and_combines_partial_writes_after_gain() {
