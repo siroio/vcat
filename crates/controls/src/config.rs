@@ -1,7 +1,7 @@
 use crate::{
     Device, Repeat, Track,
     bindings::Bindings,
-    command::{delay, plugin_name, speed, volume},
+    command::{delay, plugin_name, speed, validate_decoder, volume},
 };
 use std::{collections::BTreeMap, env, fs, io, path::PathBuf, str::FromStr, sync::Arc};
 use toml_edit::{DocumentMut, TableLike};
@@ -86,6 +86,8 @@ pub struct Config {
     pub step_rate: u32,
     pub backstep_rate: u32,
     pub hwdec: bool,
+    pub video_decoders: BTreeMap<String, String>,
+    pub audio_decoders: BTreeMap<String, String>,
     /// Ordered names of scripts in `plugins/<name>.lua` next to the config file.
     pub plugins: Vec<String>,
     pub plugin_options: BTreeMap<String, BTreeMap<String, PluginValue>>,
@@ -118,6 +120,8 @@ impl Default for Config {
             step_rate: 30,
             backstep_rate: 30,
             hwdec: true,
+            video_decoders: BTreeMap::new(),
+            audio_decoders: BTreeMap::new(),
             plugins: Vec::new(),
             plugin_options: BTreeMap::new(),
             profile: DEFAULT_PROFILE.into(),
@@ -128,6 +132,27 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn decoder(&self, audio: bool, codec: &str) -> &str {
+        let rules = if audio {
+            &self.audio_decoders
+        } else {
+            &self.video_decoders
+        };
+        rules.get(codec).map_or("auto", String::as_str)
+    }
+
+    /// Keep explicit "auto" entries so profiles can override a default rule.
+    pub fn set_decoder(&mut self, audio: bool, codec: &str, decoder: &str) -> Result<(), String> {
+        validate_decoder(audio, codec, decoder)?;
+        let rules = if audio {
+            &mut self.audio_decoders
+        } else {
+            &mut self.video_decoders
+        };
+        rules.insert(codec.into(), decoder.into());
+        Ok(())
+    }
+
     /// Use VCAT_CONFIG or the per-user application directory, even for the first launch.
     pub fn path() -> Option<PathBuf> {
         env::var_os("VCAT_CONFIG").map(PathBuf::from).or_else(|| {
@@ -212,6 +237,20 @@ impl Config {
                 })
                 .transpose()
         };
+        for (name, audio) in [("video", false), ("audio", true)] {
+            if let Some(decoders) = section(name)?.and_then(|t| t.get("decoders")) {
+                let rules = decoders
+                    .as_table_like()
+                    .ok_or_else(|| format!("{name}.decoders must be a table"))?;
+                for (codec, item) in rules.iter() {
+                    let decoder = item
+                        .as_str()
+                        .ok_or_else(|| format!("{name}.decoders.{codec} must be a string"))?;
+                    cfg.set_decoder(audio, codec, decoder)
+                        .map_err(|e| format!("{name}.decoders.{codec}: {e}"))?;
+                }
+            }
+        }
         if let Some(t) = section("playback")? {
             if let Some(v) = t.get("resume") {
                 cfg.resume = v.as_bool().ok_or("playback.resume must be a boolean")?;

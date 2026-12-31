@@ -50,6 +50,47 @@ fn closing_a_player_saves_only_its_audio_changes_in_the_right_profile() {
 }
 
 #[test]
+fn saving_profile_copies_preserves_decoder_resets_and_audio_overrides() {
+    let path = env::temp_dir().join(format!("vcat-decoder-profiles-{}.toml", process::id()));
+    let raw = r#"
+        profile.active = "film"
+        video.threads = 4
+        video.decoders.h264 = "gpu" # original
+        audio.decoders.aac = "aac_fixed"
+        profiles.film.audio = { stereo = "mono" }
+    "#;
+    fs::write(&path, raw).unwrap();
+    let before: Config = raw.parse().unwrap();
+    let mut live = before.clone();
+    live.video_decoders.clear();
+    live.set_decoder(true, "aac", "auto").unwrap();
+    live.options.preamp_db = -6;
+    live.options.balance = 55;
+    live.options.threads = 2;
+    let saved = live.save_to(&path, "film", Some(&before)).unwrap();
+    assert_eq!(saved.decoder(false, "h264"), "auto");
+    assert_eq!(saved.decoder(true, "aac"), "auto");
+    assert_eq!(saved.options, live.options);
+    let copy = saved.save_to(&path, "copy", Some(&saved)).unwrap();
+    assert_eq!(copy.options, saved.options);
+    assert_eq!(copy.video_decoders, saved.video_decoders);
+    assert_eq!(copy.audio_decoders, saved.audio_decoders);
+    let doc = read(&path).unwrap();
+    for name in ["film", "copy"] {
+        let profile = &doc["profiles"][name];
+        assert_eq!(profile["audio"]["decoders"]["aac"].as_str(), Some("auto"));
+        assert_eq!(profile["video"]["decoders"]["h264"].as_str(), Some("auto"));
+    }
+    let default = Config::from_document(&doc, Some(DEFAULT_PROFILE)).unwrap();
+    assert_eq!(default.decoder(false, "h264"), "gpu");
+    assert_eq!(default.decoder(true, "aac"), "aac_fixed");
+    assert_eq!(default.options.threads, 4);
+    assert_eq!(default.options.preamp_db, 0);
+    assert!(fs::read_to_string(&path).unwrap().contains("# original"));
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn concurrent_players_keep_each_others_edits() {
     const CHILD: &str = "VCAT_STORAGE_TEST";
     const COUNT: usize = 4;
@@ -61,10 +102,23 @@ fn concurrent_players_keep_each_others_edits() {
         let initial = Config::load().unwrap();
         let mut edited = initial.clone();
         match id {
-            0 => edited.volume = 47,
-            1 => edited.speed = 125,
-            2 => edited.subtitle_size = 31,
-            3 => edited.frame_limit_mib = 52,
+            0 => {
+                edited.volume = 47;
+                edited.set_decoder(false, "h264", "auto").unwrap();
+                edited.options.buffer_ms = 20;
+            }
+            1 => {
+                edited.speed = 125;
+                edited.set_decoder(false, "hevc", "gpu").unwrap();
+            }
+            2 => {
+                edited.subtitle_size = 31;
+                edited.set_decoder(true, "aac", "aac_fixed").unwrap();
+            }
+            3 => {
+                edited.frame_limit_mib = 52;
+                edited.options.sample_rate = 192000;
+            }
             _ => unreachable!(),
         }
         // All players see the same baseline before any of them saves.
@@ -103,7 +157,11 @@ fn concurrent_players_keep_each_others_edits() {
     fs::create_dir(&dir).unwrap();
     let path = dir.join("config.toml");
     fs::write(dir.join("shared.mp4"), "test").unwrap();
-    fs::write(&path, "profile.active='shared'\n[profiles.shared]\n").unwrap();
+    fs::write(
+        &path,
+        "profile.active='shared'\nvideo.decoders.h264='cpu'\n[profiles.shared]\n",
+    )
+    .unwrap();
     let children: Vec<_> = (0..COUNT)
         .map(|i| {
             process::Command::new(env::current_exe().unwrap())
@@ -138,6 +196,13 @@ fn concurrent_players_keep_each_others_edits() {
     let points = Marker::decode(&marks, key).unwrap();
     assert!(points.iter().map(|m| m.occurrence).eq(0..COUNT));
     let shared = Config::from_document(&doc, Some("shared")).unwrap();
+    assert_eq!(shared.decoder(false, "h264"), "auto");
+    assert_eq!(shared.decoder(false, "hevc"), "gpu");
+    assert_eq!(shared.decoder(true, "aac"), "aac_fixed");
+    assert_eq!(
+        (shared.options.buffer_ms, shared.options.sample_rate),
+        (20, 192000)
+    );
     let actual = (
         pos.len(),
         marks.len(),
