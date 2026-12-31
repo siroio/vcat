@@ -101,18 +101,19 @@ fn activate_window(raw: isize) {
     use windows::Win32::{
         Foundation::HWND,
         UI::WindowsAndMessaging::{
-            FLASHW_TRAY, FLASHWINFO, FlashWindowEx, IsIconic, IsWindowVisible, SW_RESTORE,
+            FLASHW_TRAY, FLASHWINFO, FlashWindowEx, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW,
             SetForegroundWindow, ShowWindow,
         },
     };
     let hwnd = HWND(raw as *mut _);
-    // SAFETY: the live view owns this GPUI window. Keep hidden windows hidden.
+    // SAFETY: the live view owns this GPUI window. A launcher may have
+    // hidden the GUI along with its console. Only explicit activation
+    // should reveal it, without changing its size or playback state.
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() {
-            return;
-        }
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
         }
         if !SetForegroundWindow(hwnd).as_bool() {
             let _ = FlashWindowEx(&FLASHWINFO {

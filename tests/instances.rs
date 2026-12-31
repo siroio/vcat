@@ -157,12 +157,12 @@ fn simultaneous_opens_forward_to_one_player() {
         f.dir.join(files[client]).to_string_lossy()
     );
     f.ctl("shared", &["frame-step", "2"]);
-    // Minimize only the window from this test, even if another player
+    // Only manipulate the window from this test, even if another player
     // happens to have a file open with the same name.
     use windows::{
         Win32::UI::WindowsAndMessaging::{
             FindWindowExW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SMTO_ABORTIFHUNG,
-            SW_MINIMIZE, SendMessageTimeoutW, ShowWindowAsync, WM_CLOSE,
+            SW_HIDE, SW_MINIMIZE, SendMessageTimeoutW, ShowWindowAsync, WM_CLOSE,
         },
         core::{HSTRING, PCWSTR},
     };
@@ -183,20 +183,33 @@ fn simultaneous_opens_forward_to_one_player() {
             }
         }
     });
-    // SAFETY: the test owns the player throughout this check.
-    unsafe {
-        let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+    // Editors can hide the entire GUI when launching a background job.
+    // Ordinary queries must leave it hidden until activation is requested.
+    for mode in [SW_MINIMIZE, SW_HIDE] {
+        // SAFETY: the test owns the player throughout this check.
+        unsafe {
+            let _ = ShowWindowAsync(hwnd, mode);
+        }
+        until("minimized or hidden", || unsafe {
+            let ready = if mode == SW_HIDE {
+                !IsWindowVisible(hwnd).as_bool()
+            } else {
+                IsIconic(hwnd).as_bool()
+            };
+            ready.then_some(())
+        });
+        assert_eq!(f.ctl("shared", &["get", "frame"]), "3");
+        if mode == SW_HIDE {
+            assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+        }
+        Process::start(&mut f.vcat("shared")).finish();
+        until("restored", || unsafe {
+            (IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()).then_some(())
+        });
+        assert!(!owner.exited());
+        assert_eq!(f.ctl("shared", &["get", "state"]), "paused");
+        assert_eq!(f.ctl("shared", &["get", "frame"]), "3");
     }
-    until("minimized", || unsafe {
-        IsIconic(hwnd).as_bool().then_some(())
-    });
-    Process::start(&mut f.vcat("shared")).finish();
-    until("restored", || unsafe {
-        (IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()).then_some(())
-    });
-    assert!(!owner.exited());
-    assert_eq!(f.ctl("shared", &["get", "state"]), "paused");
-    assert_eq!(f.ctl("shared", &["get", "frame"]), "3");
 
     // The native close button does not pass through the control pipe.
     // Start the next file before waiting for the previous process to exit.
