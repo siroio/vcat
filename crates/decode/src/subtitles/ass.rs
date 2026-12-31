@@ -65,24 +65,44 @@ impl Reader {
         // Codec and attachment buffers belong to this reader and are copied
         // before its next read. No font data or filenames are written to disk.
         let bytes = unsafe { slice::from_raw_parts(data, size as usize) };
-        let mut header = String::from_utf8_lossy(bytes)
+        // FFmpeg keeps inline [Fonts] sections in the header, even after
+        // [Events]. Load them once with the attachments, or appended dialogue
+        // is parsed as font data and timing updates reload the same fonts.
+        let mut header = String::with_capacity(bytes.len());
+        let mut fonts = String::new();
+        let (mut ssa, mut events, mut in_fonts) = (false, false, false);
+        for line in String::from_utf8_lossy(bytes)
             .trim_end_matches('\0')
-            .to_owned();
-        let ssa = header
             .lines()
-            .any(|l| l.trim().eq_ignore_ascii_case("[V4 Styles]"));
-        if !header
-            .lines()
-            .any(|l| l.trim().eq_ignore_ascii_case("[Events]"))
         {
-            header.push_str("\n[Events]\n");
+            let tag = line.trim();
+            if tag.starts_with('[') {
+                if tag.eq_ignore_ascii_case("[Fonts]") {
+                    in_fonts = true;
+                } else if tag.eq_ignore_ascii_case("[Events]") {
+                    events = true;
+                    in_fonts = false;
+                } else if tag.eq_ignore_ascii_case("[V4 Styles]") {
+                    ssa = true;
+                    in_fonts = false;
+                } else if tag.eq_ignore_ascii_case("[V4+ Styles]")
+                    || tag.eq_ignore_ascii_case("[Script Info]")
+                {
+                    in_fonts = false;
+                }
+            }
+            let dest = if in_fonts { &mut fonts } else { &mut header };
+            dest.push_str(line);
+            dest.push('\n');
         }
-        if !header.ends_with('\n') {
-            header.push('\n');
+        if !events {
+            header.push_str("[Events]\n");
+        }
+        if !fonts.is_empty() {
+            header.shrink_to_fit();
         }
         let (mut from, mut size) = (0, 0);
         let mut remaining = 16 * 1024 * 1024;
-        let mut fonts = String::new();
         loop {
             let next = unsafe { vcat_sub_font(self.input.0, from, &mut data, &mut size) };
             if next <= 0 {
