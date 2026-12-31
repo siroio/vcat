@@ -1,7 +1,7 @@
 //! One length-prefixed UTF-8 request and response per local connection.
 use crate::{Command, command::parse_command};
 use std::{
-    ffi::{CStr, CString},
+    ffi::{CStr, CString, OsStr},
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     os::windows::{
@@ -10,9 +10,12 @@ use std::{
     },
     ptr::null_mut,
     thread,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE, LocalFree},
+    Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE, LocalFree,
+    },
     Security::{
         Authorization::{
             ConvertSidToStringSidA, ConvertStringSecurityDescriptorToSecurityDescriptorA,
@@ -27,11 +30,12 @@ use windows_sys::Win32::{
     },
     System::{
         Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_REJECT_REMOTE_CLIENTS,
-            WaitNamedPipeW,
+            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
+            PIPE_REJECT_REMOTE_CLIENTS, WaitNamedPipeW,
         },
         Threading::{GetCurrentProcess, OpenProcessToken},
     },
+    UI::WindowsAndMessaging::AllowSetForegroundWindow,
 };
 
 const MAX_BYTES: usize = 128 * 1024;
@@ -82,7 +86,7 @@ fn user_sid() -> io::Result<String> {
     }
 }
 
-fn name(sid: &str) -> io::Result<String> {
+fn name(sid: &str, instance: Option<&OsStr>) -> io::Result<String> {
     let name = format!(r"\\.\pipe\vcat-{sid}");
     #[cfg(test)]
     let name = {
@@ -90,7 +94,7 @@ fn name(sid: &str) -> io::Result<String> {
             std::env::var("VCAT_PIPE_TEST_PID").unwrap_or_else(|_| std::process::id().to_string());
         format!("{name}-test-{pid}")
     };
-    let Some(value) = std::env::var_os("VCAT_INSTANCE") else {
+    let Some(value) = instance else {
         return Ok(name);
     };
     let instance = value
@@ -117,8 +121,8 @@ fn name(sid: &str) -> io::Result<String> {
     Ok(path)
 }
 
-fn create(sid: &str) -> io::Result<File> {
-    let pipe_name = wide(&name(sid)?);
+fn create(sid: &str, path: &str) -> io::Result<File> {
+    let pipe_name = wide(path);
     // Grant access only to this SID, including for elevated players, and reject network clients.
     let sddl = CString::new(format!("O:{sid}D:P(A;;GA;;;{sid})")).unwrap();
     unsafe {
@@ -159,20 +163,34 @@ fn create(sid: &str) -> io::Result<File> {
 
 fn connect() -> io::Result<Option<File>> {
     let sid = user_sid()?;
-    let path = name(&sid)?;
+    let path = name(&sid, std::env::var_os("VCAT_INSTANCE").as_deref())?;
     let mut options = OpenOptions::new();
     options
         .read(true)
         .write(true)
         .security_qos_flags(SECURITY_IDENTIFICATION);
     let pipe = match options.open(&path) {
-        // Only absence at first contact permits launching a new player.
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
-            if unsafe { WaitNamedPipeW(wide(&path).as_ptr(), 1500) } == 0 {
-                return Err(io::Error::last_os_error());
+            // WaitNamedPipe wakes competing clients without reserving a
+            // connection. Retry only the open, never an issued command.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let pipe_name = wide(&path);
+            loop {
+                let ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u32;
+                if ms == 0 {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                if unsafe { WaitNamedPipeW(pipe_name.as_ptr(), ms) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                match options.open(&path) {
+                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => continue,
+                    result => break result?,
+                }
             }
-            options.open(&path)?
         }
         other => other?,
     };
@@ -234,6 +252,16 @@ pub fn try_send(cmd: &Command) -> Result<Option<String>, String> {
     let Some(mut pipe) = connect().map_err(|e| format!("cannot connect to vcat: {e}"))? else {
         return Ok(None);
     };
+    if matches!(cmd, Command::Activate) {
+        // Pass foreground permission only to the verified pipe owner. Windows
+        // can deny this when the launcher itself is in the background.
+        let mut pid = 0;
+        unsafe {
+            if GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) != 0 {
+                AllowSetForegroundWindow(pid);
+            }
+        }
+    }
     write_message(&mut pipe, &request).map_err(|e| e.to_string())?;
     let response = read_message(&mut pipe).map_err(|e| e.to_string())?;
     match response.split_at_checked(1) {
@@ -243,41 +271,67 @@ pub fn try_send(cmd: &Command) -> Result<Option<String>, String> {
     }
 }
 
-/// Reserve the pipe synchronously, then process commands sequentially on a worker.
+/// A name reserved before any window or decoder is created. Dropping
+/// the handle also releases the name if initialization fails.
+pub struct Listener(File);
+
+impl Listener {
+    /// Only a collision on the first pipe instance can select an existing player.
+    pub fn reserve(instance: Option<&OsStr>) -> Result<Option<Self>, String> {
+        let sid = user_sid().map_err(|e| format!("vcat user: {e}"))?;
+        let path = name(&sid, instance).map_err(|e| e.to_string())?;
+        match create(&sid, &path) {
+            Ok(pipe) => Ok(Some(Self(pipe))),
+            Err(e) if matches!(e.raw_os_error(), Some(code) if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_PIPE_BUSY as i32) => {
+                Ok(None)
+            }
+            Err(e) => Err(format!("vcat pipe: {e}")),
+        }
+    }
+
+    pub fn serve(
+        self,
+        handler: impl Fn(Command) -> Result<String, String> + Send + 'static,
+    ) -> Result<(), String> {
+        let mut pipe = self.0;
+        thread::Builder::new()
+            .name("vcat-ctl".into())
+            .spawn(move || {
+                let handle = pipe.as_raw_handle();
+                loop {
+                    // A client may connect between DisconnectNamedPipe and the next ConnectNamedPipe.
+                    let connected = unsafe { ConnectNamedPipe(handle, null_mut()) } != 0
+                        || io::Error::last_os_error().raw_os_error()
+                            == Some(ERROR_PIPE_CONNECTED as i32);
+                    if connected && let Ok(request) = read_message(&mut pipe) {
+                        let response = match parse_command(&request).and_then(&handler) {
+                            Ok(value) => format!("+{value}"),
+                            Err(msg) => format!("-{msg}"),
+                        };
+                        if write_message(&mut pipe, &response).is_ok() {
+                            // Disconnect discards any bytes that the client has yet to consume.
+                            unsafe {
+                                FlushFileBuffers(handle);
+                            }
+                        }
+                    }
+                    unsafe {
+                        DisconnectNamedPipe(handle);
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// Reserve the selected pipe and start serving requests immediately.
 pub fn serve(
     handler: impl Fn(Command) -> Result<String, String> + Send + 'static,
 ) -> Result<(), String> {
-    let mut pipe = user_sid()
-        .and_then(|sid| create(&sid))
-        .map_err(|e| format!("vcat pipe: {e}"))?;
-    thread::Builder::new()
-        .name("vcat-ctl".into())
-        .spawn(move || {
-            let handle = pipe.as_raw_handle();
-            loop {
-                // A client may connect between DisconnectNamedPipe and the next ConnectNamedPipe.
-                let connected = unsafe { ConnectNamedPipe(handle, null_mut()) } != 0
-                    || io::Error::last_os_error().raw_os_error()
-                        == Some(ERROR_PIPE_CONNECTED as i32);
-                if connected && let Ok(request) = read_message(&mut pipe) {
-                    let response = match parse_command(&request).and_then(&handler) {
-                        Ok(value) => format!("+{value}"),
-                        Err(msg) => format!("-{msg}"),
-                    };
-                    if write_message(&mut pipe, &response).is_ok() {
-                        // Disconnect discards any bytes that the client has yet to consume.
-                        unsafe {
-                            FlushFileBuffers(handle);
-                        }
-                    }
-                }
-                unsafe {
-                    DisconnectNamedPipe(handle);
-                }
-            }
-        })
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    Listener::reserve(std::env::var_os("VCAT_INSTANCE").as_deref())?
+        .ok_or("vcat pipe is already in use")?
+        .serve(handler)
 }
 
 #[cfg(test)]
@@ -398,6 +452,19 @@ mod tests {
         .unwrap();
         assert!(serve(|_| unreachable!()).is_err());
         assert_eq!(send(&Command::Get("frame".into())).unwrap(), "42");
+
+        // Wake several clients for the same available instance. A client
+        // losing that race must wait again, without resending its request.
+        let ready = std::sync::Barrier::new(16);
+        thread::scope(|scope| {
+            for n in 0..16 {
+                let ready = &ready;
+                scope.spawn(move || {
+                    ready.wait();
+                    assert_eq!(send(&Command::Volume(n)).unwrap(), format!("volume {n}"));
+                });
+            }
+        });
         assert_eq!(send(&Command::Seek(1_020_003)).unwrap(), "1020003");
         assert_eq!(send(&Command::Pause).unwrap_err(), "unsupported");
         assert_eq!(try_send(&Command::Pause).unwrap_err(), "unsupported");

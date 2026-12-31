@@ -95,6 +95,37 @@ fn pick(view: Entity<View>, source: Source, cx: &mut App) {
     .detach();
 }
 
+// Run on the main window's thread after the GPUI entity borrow ends.
+// Restoring can re-enter GPUI through size and focus changes.
+fn activate_window(raw: isize) {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{
+            FLASHW_TRAY, FLASHWINFO, FlashWindowEx, IsIconic, IsWindowVisible, SW_RESTORE,
+            SetForegroundWindow, ShowWindow,
+        },
+    };
+    let hwnd = HWND(raw as *mut _);
+    // SAFETY: the live view owns this GPUI window. Keep hidden windows hidden.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        if !SetForegroundWindow(hwnd).as_bool() {
+            let _ = FlashWindowEx(&FLASHWINFO {
+                cbSize: size_of::<FLASHWINFO>() as u32,
+                hwnd,
+                dwFlags: FLASHW_TRAY,
+                uCount: 2,
+                dwTimeout: 0,
+            });
+        }
+    }
+}
+
 impl View {
     fn new(
         window: &mut Window,
@@ -115,7 +146,8 @@ impl View {
             let height = (f32::from(size.height) - HEADER - TRANSPORT).max(0.);
             video_rect(HEADER, width, height, window.scale_factor())
         });
-        let player = pending.attach(raw.hwnd.get(), initial_rect);
+        let hwnd = raw.hwnd.get();
+        let player = pending.attach(hwnd, initial_rect);
         let close = player.on_close();
         window.on_window_should_close(cx, move |_, _| close());
         let main_id = Window::window_handle(window).window_id();
@@ -158,8 +190,10 @@ impl View {
                 cx.background_executor()
                     .timer(Duration::from_millis(33))
                     .await;
-                if this.update(cx, Self::refresh).is_err() {
-                    break;
+                match this.update(cx, Self::refresh) {
+                    Err(_) => break,
+                    Ok(true) => activate_window(hwnd),
+                    Ok(false) => {}
                 }
             }
         })
@@ -204,14 +238,15 @@ impl View {
         self.state.settings.as_deref().unwrap_or(&self.config)
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    fn refresh(&mut self, cx: &mut Context<Self>) -> bool {
         let state = self.player.snapshot();
+        let activate = state.activation != self.state.activation;
         if !state.file.is_empty() || !state.error.is_empty() {
             self.opening_media = false;
         }
         if state.quit {
             cx.quit();
-            return;
+            return false;
         }
         if state.panel_request != self.state.panel_request {
             self.show_settings(state.panel_request.1, cx);
@@ -267,6 +302,7 @@ impl View {
             self.state = state;
             cx.notify();
         }
+        activate
     }
 
     fn place_split(&mut self, x: f32, window: &Window) {
@@ -543,9 +579,14 @@ fn title_options(title: &'static str) -> Option<TitlebarOptions> {
     })
 }
 
-pub fn run(initial: Option<PathBuf>, config: Config) {
+pub fn run(
+    initial: Option<PathBuf>,
+    config: Config,
+    listener: vcat_controls::Listener,
+) -> Result<(), String> {
     let opening_media = initial.is_some();
     let pending = Handle::start(config.clone(), initial);
+    pending.listen(listener)?;
     gpui_platform::application()
         .with_assets(icons::Icons)
         .run(move |cx: &mut App| {
@@ -584,6 +625,7 @@ pub fn run(initial: Option<PathBuf>, config: Config) {
             })
             .detach();
         });
+    Ok(())
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ mod subtitles;
 mod ui;
 mod video;
 
-use vcat_controls::{Cli, Command, Config, Review, parse_cli, send, try_send};
+use vcat_controls::{Cli, Command, Config, Listener, Review, parse_cli, send};
 
 const HELP: &str = "vcat [FILE | DIRECTORY]
 vcat ctl open PATH
@@ -43,7 +43,7 @@ vcat ctl zoom 100..800|in|out|fit | pan X Y    percentages
 vcat ctl playlist-select N | playlist-move FROM TO | playlist-remove N
 vcat ctl playlist-sort | playlist-reverse | panel list|review|off
 vcat ctl seek SECONDS        absolute position
-vcat ctl status
+vcat ctl status | activate
 vcat ctl plugin NAME [TEXT] | plugins reload | get plugin-commands
 vcat ctl get NAME            file state position duration frame resolution
                              decoder audio cache-bytes cache-hits refills index count
@@ -132,16 +132,18 @@ fn run() -> Result<(), String> {
                 }
                 return Ok(());
             }
-            Cli::Open(path) => {
-                if try_send(&Command::Open(path.clone()))?.is_some() {
-                    return Ok(());
-                }
-                Some(path)
-            }
+            Cli::Open(path) => Some(path),
         }
     };
-    ui::run(initial, Config::load()?);
-    Ok(())
+
+    // Elect the owner before GPUI starts, even for an empty window. Two
+    // simultaneous file launches must never create two independent players.
+    let name = std::env::var_os("VCAT_INSTANCE");
+    let Some(listener) = Listener::reserve(name.as_deref())? else {
+        send(&initial.map_or(Command::Activate, Command::Open))?;
+        return Ok(());
+    };
+    ui::run(initial, Config::load()?, listener)
 }
 
 fn main() -> std::process::ExitCode {

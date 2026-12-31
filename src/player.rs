@@ -58,6 +58,7 @@ pub struct Snapshot {
     pub dirty: bool,
     pub saved: bool,
     pub panel_request: (u64, Option<usize>),
+    pub activation: u64,
     pub hdr: &'static str,
     pub native_hdr_active: bool,
     pub audio_track: usize,
@@ -438,6 +439,7 @@ impl Handle {
                 caption: String::new(),
                 saved: false,
                 panel_request: Default::default(),
+                activation: 0,
                 plugins,
                 gpu: None,
                 view: shared,
@@ -463,29 +465,6 @@ impl Handle {
         }
     }
 
-    fn listen(&self) {
-        let commands = self.tx.clone();
-        if let Err(e) = vcat_controls::serve(move |cmd| {
-            // Keep endpoint discovery off the playback thread.
-            if matches!(&cmd, Command::Get(key) if key == "audio-devices") {
-                return crate::audio::output_devices().map(|devices| {
-                    devices
-                        .iter()
-                        .map(|(id, name)| format!("{id}\t{name}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                });
-            }
-            let (reply, recv) = mpsc::channel();
-            commands
-                .send(Action::Command(cmd, Some(reply)))
-                .map_err(|_| "closed")?;
-            recv.recv_timeout(Duration::from_secs(10))
-                .map_err(|_| "no playback response")?
-        }) {
-            eprintln!("Local control: {e}");
-        }
-    }
     pub fn request_quit(&self) -> bool {
         self.tx.send(Action::Command(Command::Quit, None)).is_ok()
     }
@@ -529,6 +508,28 @@ impl Handle {
 }
 
 impl PendingHandle {
+    pub fn listen(&self, listener: vcat_controls::Listener) -> Result<(), String> {
+        let commands = self.handle.tx.clone();
+        listener.serve(move |cmd| {
+            // Keep endpoint discovery off the playback thread.
+            if matches!(&cmd, Command::Get(key) if key == "audio-devices") {
+                return crate::audio::output_devices().map(|devices| {
+                    devices
+                        .iter()
+                        .map(|(id, name)| format!("{id}\t{name}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+            }
+            let (reply, recv) = mpsc::channel();
+            commands
+                .send(Action::Command(cmd, Some(reply)))
+                .map_err(|_| "closed")?;
+            recv.recv_timeout(Duration::from_secs(10))
+                .map_err(|_| "no playback response")?
+        })
+    }
+
     /// GPUI has initialized its D3D device. Overlap the video device and
     /// first decode with window creation, without racing the two devices.
     pub fn graphics_ready(&self) {
@@ -537,11 +538,7 @@ impl PendingHandle {
 
     pub fn attach(self, hwnd: isize, rect: Option<VideoRect>) -> Handle {
         // A failed GPUI open drops the sender instead and releases the worker.
-        if self.window.send(WindowStage::Created(hwnd, rect)).is_ok() {
-            // Register the endpoint even if opening a file is slow. Only the
-            // pipe thread waits for clients and playback responses.
-            self.handle.listen();
-        }
+        let _ = self.window.send(WindowStage::Created(hwnd, rect));
         self.handle
     }
 }
@@ -579,6 +576,7 @@ struct Player {
     caption: String,
     saved: bool,
     panel_request: (u64, Option<usize>),
+    activation: u64,
     view: Arc<Mutex<Snapshot>>,
     has_com: bool,
     last_error: String,
@@ -605,6 +603,7 @@ impl Player {
             notice: self.notice.clone(),
             saved: self.saved,
             panel_request: self.panel_request,
+            activation: self.activation,
             subtitle: self.subtitles.index(),
             subtitle_overlay: self.subtitles.overlay_active(),
             sub_labels: self.sub_labels.clone(),
@@ -1156,6 +1155,10 @@ impl Player {
                 }
                 return self.snapshot().get(&key);
             }
+            Activate => {
+                self.activation = self.activation.wrapping_add(1);
+                self.update();
+            }
             Status => return Ok(self.snapshot().status()),
             Quit => self.checkpoint(),
             other => {
@@ -1239,7 +1242,7 @@ impl Player {
         Ok(String::new())
     }
     fn dispatch(&mut self, cmd: Command, reply: Option<Sender<Answer>>) {
-        let query = matches!(cmd, Command::Status | Command::Get(_));
+        let query = matches!(cmd, Command::Status | Command::Get(_) | Command::Activate);
         if !query {
             self.saved = false;
         }
@@ -1376,7 +1379,10 @@ impl Player {
                 #[cfg(test)]
                 Ok(Action::ObserveRewind(tx)) => self.observer = Some(tx),
                 Ok(Action::Command(cmd, reply)) => {
-                    if !matches!(cmd, Command::Get(_) | Command::Status | Command::Rewind(_)) {
+                    if !matches!(
+                        cmd,
+                        Command::Get(_) | Command::Status | Command::Rewind(_) | Command::Activate
+                    ) {
                         self.stop_rewind();
                     }
                     let quit = cmd == Command::Quit;

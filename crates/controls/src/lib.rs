@@ -15,7 +15,7 @@ pub use command::{
 };
 pub use config::{Config, DEFAULT_PROFILE};
 #[cfg(windows)]
-pub use pipe::{send, serve, try_send};
+pub use pipe::{Listener, send, serve, try_send};
 pub use playlist::Playlist;
 
 #[cfg(not(windows))]

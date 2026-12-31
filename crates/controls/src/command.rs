@@ -176,6 +176,7 @@ pub enum Command {
     Next,
     Prev,
     Open(PathBuf),
+    Activate,
     Status,
     Get(String),
     Plugin(String),
@@ -364,6 +365,7 @@ fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
         ("repeat", Some(mode)) => Repeat(mode.parse()?),
         ("next", None) => Next,
         ("prev", None) => Prev,
+        ("activate", None) => Activate,
         ("status", None) => Status,
         ("quit", None) => Quit,
         ("plugin", Some(text)) => Plugin(plugin_invocation(text)?.into()),
@@ -464,6 +466,7 @@ impl Command {
             Review(action) => action.request()?,
             Next => "next".into(),
             Prev => "prev".into(),
+            Activate => "activate".into(),
             Status => "status".into(),
             Quit => "quit".into(),
             Step(n) => format!("frame-step {n}"),
@@ -526,6 +529,7 @@ mod tests {
             &["--bad"],
             &["a", "b"],
             &["ctl", "pause", "extra"],
+            &["ctl", "activate", "extra"],
             &["ctl", "frame-step", "0"],
             &["ctl", "get"],
             &["ctl", "seek", "-1"],
@@ -541,6 +545,7 @@ mod tests {
     #[test]
     fn media_commands_round_trip_over_the_pipe() {
         for input in [
+            "activate",
             "speed 0.25",
             "speed 1.33",
             "speed 4",

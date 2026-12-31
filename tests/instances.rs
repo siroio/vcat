@@ -152,6 +152,10 @@ fn simultaneous_opens_forward_to_one_player() {
         f.dir.join(files[client]).to_string_lossy()
     );
     f.ctl("shared", &["frame-step", "2"]);
+    // A bare relaunch only activates the existing player.
+    Process::start(&mut f.vcat("shared")).finish();
+    assert!(!owner.exited());
+    assert_eq!(f.ctl("shared", &["get", "state"]), "paused");
     assert_eq!(f.ctl("shared", &["get", "frame"]), "3");
     f.ctl("shared", &["quit"]);
     owner.finish();

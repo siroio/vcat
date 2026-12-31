@@ -20,7 +20,7 @@ const CHILD: &str = "VCAT_REVIEW_TEST_DIR";
 
 #[test]
 fn cancelled_window_creation_releases_the_idle_worker() {
-    // No window or control pipe is registered until attachment.
+    // No window or control pipe is needed to test worker cancellation.
     let pending = Handle::start(Config::default(), None);
     let view = std::sync::Arc::downgrade(&pending.handle.view);
     drop(pending);
@@ -76,7 +76,7 @@ fn hidden_review_controls() {
         return;
     }
     // Never mutate process-wide environment variables while sibling tests run.
-    // The subprocess also keeps the pipe listener out of the test runner.
+    // The subprocess keeps the temporary config out of the test runner.
     let id = format!("review-test-{}", process::id());
     let dir = env::temp_dir().join(format!("vcat {id}"));
     fs::create_dir(&dir).unwrap();
@@ -173,6 +173,11 @@ impl Session {
 
     fn with_size(cfg: Config, initial: Option<PathBuf>, width: u32, height: u32) -> Self {
         let pending = Handle::start(cfg, initial);
+        let instance = env::var_os("VCAT_INSTANCE").unwrap();
+        let listener = vcat_controls::Listener::reserve(Some(&instance))
+            .unwrap()
+            .unwrap();
+        pending.listen(listener).unwrap();
         pending.graphics_ready();
         // No WS_VISIBLE or activation. Keep pumping until the worker has
         // destroyed the child window, including during synchronous requests.
