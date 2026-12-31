@@ -9,7 +9,7 @@ permissions:
 jobs:
   macos:
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 55
     env:
       VCAT_REQUIRE_METAL: "1"
       CARGO_INCREMENTAL: "0"
@@ -34,6 +34,12 @@ jobs:
           cargo -V
           swift -e 'import Metal; print("Metal:", MTLCreateSystemDefaultDevice() != nil)'
           swift -e 'import CoreMedia; import VideoToolbox; print("H.264:", VTIsHardwareDecodeSupported(kCMVideoCodecType_H264))'
+      - name: Find the Metal compiler for GPUI
+        run: |
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun -sdk macosx metal --version
+          fi
       - name: Check configuration and controls
         run: cargo test --locked -p vcat-controls -- --test-threads=1
       - name: Install native media dependencies
@@ -51,18 +57,26 @@ jobs:
             fi
             exit 1
           fi
-      - name: Inspect AAC end padding on FFmpeg 8
-        if: ${{ !cancelled() }}
-        run: |
-          ffmpeg -v error -y -f lavfi -i testsrc2=s=164x100:r=30000/1001:d=2 -f lavfi -i sine=d=2:r=44100 -c:v libx264 -bf 0 -g 15 -c:a aac aac.mp4
-          ffprobe -v error -select_streams a:0 -show_entries stream=start_pts,duration_ts,time_base:frame=pts,duration,nb_samples -of compact aac.mp4 | tail -5
-          ffprobe -v error -select_streams a:0 -show_entries packet=pts,duration -of compact aac.mp4 | tail -3
-          xcrun -sdk macosx metal --version || true
       - name: Verify hardware decoding and Main 10 pixel buffers
         if: ${{ !cancelled() }}
         run: cargo test --locked -p vcat-decode --test decode --test hdr --no-fail-fast -- --ignored --test-threads=1
       - name: Test FFmpeg and automatic VideoToolbox fallback
         if: ${{ !cancelled() }}
-        run: |
-          ffmpeg -hide_banner -version
-          cargo test --locked -p vcat-decode --no-fail-fast -- --test-threads=1
+        run: cargo test --locked -p vcat-decode --no-fail-fast -- --test-threads=1
+      - name: Build GPUI, audio and player
+        if: ${{ !cancelled() }}
+        id: player
+        run: cargo build --locked --bin vcat
+      - name: Run shared and native player tests
+        if: ${{ !cancelled() && steps.player.outcome == 'success' }}
+        run: cargo test --locked -p vcat --no-fail-fast -- --test-threads=1
+      - name: Launch GPUI and exercise CLI, multi-instance and frame accuracy
+        if: ${{ !cancelled() && steps.player.outcome == 'success' }}
+        timeout-minutes: 6
+        run: cargo test --locked --test macos --test playback --test captions --no-fail-fast -- --ignored --nocapture --test-threads=1
+      - name: Check Apple Silicon app bundle
+        if: ${{ !cancelled() && steps.player.outcome == 'success' }}
+        run: ./build-macos.sh --debug --no-build
+      - name: Check all targets
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
