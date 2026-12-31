@@ -273,15 +273,18 @@ fn metal_releases_uhd_surfaces_after_clearing_history() -> Result<(), String> {
         let _ = tx.send(());
     }
     let mut display = Presenter::offscreen(640, 360)?;
-    let (tx, rx) = mpsc::channel::<()>();
-    for deep in [false, true] {
+    // Keep the first image pinned across a cache flush (over 64 MiB of
+    // imports). Later pictures can leave history on the next iteration.
+    let mut releases = Vec::new();
+    for deep in [false, true, true, true] {
+        let (tx, rx) = mpsc::channel::<()>();
         let buffer = test_surface(3840, 2160, deep);
         // SAFETY: The provider has a static data byte and owns its sender.
         // The buffer retains the attachment until its last reference drops.
         let frame = unsafe {
             let key = CFStringCreateWithCString(ptr::null(), c"vcat.test".as_ptr(), 0x08000100);
             let marker = CGDataProviderCreateWithData(
-                Box::into_raw(Box::new(tx.clone())).cast(),
+                Box::into_raw(Box::new(tx)).cast(),
                 c"x".as_ptr().cast(),
                 1,
                 released,
@@ -295,18 +298,21 @@ fn metal_releases_uhd_surfaces_after_clearing_history() -> Result<(), String> {
             image?
         };
         assert!(frame.recyclable());
-        assert!(rx.try_recv().is_err());
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        releases.push(rx);
         display.show_with(&frame, Delivery::Ordered { not_before: None })?;
         if !deep {
             display.pin_reference()?;
         }
     }
-    // Both pictures can leave history while a comparison draw is in flight.
+    // The last two pictures can leave history during the comparison draw.
+    assert_eq!(releases[0].try_recv(), Err(mpsc::TryRecvError::Empty));
     display.clear_reference()?;
-    for _ in 0..2 {
+    for rx in releases {
         rx.recv_timeout(Duration::from_secs(5))
             .expect("The presenter retained a 4K decoder surface after GPU completion");
     }
+    display.pump()?;
     Ok(())
 }
 
