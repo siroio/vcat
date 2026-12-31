@@ -1,6 +1,10 @@
 //! The draft is local to the preferences window. Playback continues using
 //! the live map until Apply, then Ctrl+S persists it with the other settings.
-use super::{KEYS, PROFILES, Settings, setting};
+use super::{
+    KEYS, PROFILES, Settings,
+    combo::{ACTIONS_ID, Pick, Row},
+    setting,
+};
 use crate::ui::{
     entry::{Edit, Entry},
     icons::Icon,
@@ -8,7 +12,7 @@ use crate::ui::{
     theme::*,
 };
 use gpui::{
-    AnyElement, Context, Div, Entity, KeyDownEvent, MouseDownEvent, ScrollEvent, Window, div,
+    AnyElement, App, Context, Div, Entity, KeyDownEvent, MouseDownEvent, ScrollEvent, Window, div,
     point, prelude::*, px, rgb,
 };
 use vcat_controls::{Binding, Command, Config, DEFAULT_PROFILE, Device};
@@ -89,26 +93,26 @@ struct Draft {
     original_command: String,
     key: String,
     capture: bool,
-    choosing: bool,
 }
 
 pub(super) struct Editor {
     device: Device,
     draft: Option<Draft>,
     search: Entity<Entry>,
-    choices: Entity<Entry>,
+    pub(super) choices: Entity<Entry>,
     command: Entity<Entry>,
     name: Entity<Entry>,
     pub(super) confirm: Option<Command>,
     page: Option<usize>,
     profile: String,
-    focus: bool,
+    pub(super) focus: bool,
     pub(super) error: Option<String>,
 }
 
 #[derive(Clone, Copy)]
 enum Field {
     Search,
+    Actions,
     Command,
     Profile,
 }
@@ -120,17 +124,17 @@ impl Editor {
             cx.subscribe(&entry, move |s, input, event, cx| {
                 s.editor.error = None;
                 match event {
-                    Edit::Changed => {
-                        if matches!(kind, Field::Search) {
-                            s.top(KEYS);
-                        }
-                    }
+                    Edit::Changed => match kind {
+                        Field::Search => s.top(KEYS),
+                        Field::Actions => s.refresh_menu(ACTIONS_ID, Settings::action_items, cx),
+                        _ => {}
+                    },
                     Edit::Cancel => {
                         if !matches!(kind, Field::Command) {
                             input.update(cx, |e, cx| e.set(String::new(), cx));
                         }
-                        if s.editor.draft.as_ref().is_some_and(|d| d.choosing) {
-                            s.choose_action(None, cx);
+                        if matches!(kind, Field::Actions) {
+                            s.dismiss_menu(cx);
                         } else {
                             s.cancel_edit(cx);
                         }
@@ -139,6 +143,7 @@ impl Editor {
                         Field::Command => s.apply_binding(false, cx),
                         Field::Profile => s.new_profile(cx),
                         Field::Search => s.editor.focus = true,
+                        Field::Actions => s.accept_menu(cx),
                     },
                 }
                 cx.notify();
@@ -150,7 +155,7 @@ impl Editor {
             device: Device::Keyboard,
             draft: None,
             search: field(Field::Search, "操作を検索", 100),
-            choices: field(Field::Search, "操作名・コマンドで検索", 100),
+            choices: field(Field::Actions, "操作名・コマンドで検索", 100),
             command: field(Field::Command, "例  frame-step -5", 32_768),
             name: field(Field::Profile, "新しいプロファイル名", 65),
             confirm: None,
@@ -181,7 +186,8 @@ impl Settings {
             self.editor.confirm = None;
             self.editor.error = None;
             self.editor.focus = true;
-            self.expanded = None;
+            self.menu = None;
+            self.video_info = false;
             if page == PROFILES
                 && let Some(index) = cfg.profiles.iter().position(|name| name == &cfg.profile)
             {
@@ -201,6 +207,7 @@ impl Settings {
                 != draft.original_command
         {
             // A concurrent CLI edit takes precedence over a stale draft.
+            self.menu = None;
             self.editor.draft = None;
             self.editor.focus = true;
             self.editor.error = Some("割り当てが更新されました。もう一度選択してください".into());
@@ -235,7 +242,6 @@ impl Settings {
             original_command: text,
             capture: key.is_empty(),
             key,
-            choosing: false,
         });
         self.editor.focus = true;
         self.editor.error = None;
@@ -262,9 +268,13 @@ impl Settings {
     pub(super) fn capture_key(
         &mut self,
         event: &KeyDownEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.menu.is_some() {
+            self.menu_key(event, window, cx);
+            return;
+        }
         let key = input::chord(&event.keystroke.key, event.keystroke.modifiers);
         if self
             .editor
@@ -280,6 +290,13 @@ impl Settings {
                 self.cancel_edit(cx);
             } else if self.editor.device == Device::Keyboard {
                 self.set_input(key, cx);
+            }
+        } else if matches!(key.as_str(), "tab" | "shift+tab") {
+            cx.stop_propagation();
+            if event.keystroke.modifiers.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
             }
         } else if key == "ctrl+s" {
             cx.stop_propagation();
@@ -298,17 +315,7 @@ impl Settings {
             return false;
         }
         match event.keystroke.key.as_str() {
-            "esc" | "escape" => {
-                if let Some(draft) = &mut self.editor.draft
-                    && draft.choosing
-                {
-                    draft.choosing = false;
-                    self.top(KEYS);
-                    cx.notify();
-                } else {
-                    self.cancel_edit(cx);
-                }
-            }
+            "esc" | "escape" => self.cancel_edit(cx),
             "enter" if self.editor.editing() => self.apply_binding(false, cx),
             "pageup" | "pagedown" | "home" | "end" => return false,
             _ => (),
@@ -377,16 +384,6 @@ impl Settings {
     pub(super) fn editor_toolbar(&self, page: usize, cx: &Context<Self>) -> Option<Div> {
         let bar = row().w_full().h(px(29.)).px(px(14.)).pb(px(5.)).gap(px(6.));
         match page {
-            KEYS if self.editor.draft.as_ref().is_some_and(|d| d.choosing) => Some(
-                bar.child(
-                    button("back-to-edit", "操作の選択を中止")
-                        .gap(px(4.))
-                        .child(Icon::Previous.draw(14., SUBTLE))
-                        .child("戻る")
-                        .on_click(cx.listener(|s, _, _, cx| s.choose_action(None, cx))),
-                )
-                .child(div().flex_1().min_w_0().child(self.editor.choices.clone())),
-            ),
             KEYS if !self.editor.editing() => {
                 let mut tabs = row().h_full().bg(rgb(BG)).rounded(px(2.));
                 for (title, device) in [("キーボード", Device::Keyboard), ("マウス", Device::Mouse)]
@@ -503,57 +500,37 @@ impl Settings {
         items
     }
 
-    fn choose_action(&mut self, text: Option<&str>, cx: &mut Context<Self>) {
-        if let Some(draft) = &mut self.editor.draft {
-            draft.choosing = false;
-            if let Some(text) = text {
-                self.editor
-                    .command
-                    .update(cx, |e, cx| e.set(text.into(), cx));
-            }
-            self.editor.error = None;
-            self.editor.focus = true;
-            self.top(KEYS);
-            cx.notify();
-        }
+    pub(super) fn choose_action(&mut self, action: &str, cx: &mut Context<Self>) {
+        self.editor
+            .command
+            .update(cx, |entry, cx| entry.set(action.to_owned(), cx));
+        self.editor.error = None;
+        cx.notify();
+    }
+
+    fn action_items(&self, cx: &App) -> Vec<Row> {
+        let Some(draft) = self.editor.draft.as_ref() else {
+            return Vec::new();
+        };
+        let filter = self.editor.choices.read(cx).value().trim().to_lowercase();
+        let current = self.editor.command.read(cx).value().trim();
+        let drag = self.editor.device == Device::Mouse && draft.key.ends_with("left");
+        ACTIONS
+            .iter()
+            .filter(|(action, name)| {
+                (!action.starts_with("drag-") || drag)
+                    && (filter.is_empty()
+                        || action.contains(&filter)
+                        || name.to_lowercase().contains(&filter))
+            })
+            .map(|&(action, name)| (name.to_owned(), action == current, Pick::Binding(action)))
+            .collect()
     }
 
     fn binding_editor(&self, draft: &Draft, cx: &Context<Self>) -> Vec<AnyElement> {
         let device = self.editor.device;
         let keyboard = device == Device::Keyboard;
         let text = self.editor.command.read(cx).value().trim();
-        if draft.choosing {
-            let filter = self.editor.choices.read(cx).value().trim().to_lowercase();
-            let mut items: Vec<_> = ACTIONS
-                .iter()
-                .filter(|(action, name)| {
-                    (!action.starts_with("drag-")
-                        || (device == Device::Mouse && draft.key.ends_with("left")))
-                        && (filter.is_empty()
-                            || action.contains(&filter)
-                            || name.to_lowercase().contains(&filter))
-                })
-                .enumerate()
-                .map(|(i, &(action, label))| {
-                    button(("choose-action", i), label)
-                        .w_full()
-                        .h(px(24.))
-                        .px(px(6.))
-                        .justify_between()
-                        .child(label)
-                        .when(action == text, |s| {
-                            s.bg(rgb(SELECTED)).child(Icon::Check.draw(14., ACCENT))
-                        })
-                        .tooltip(tooltip(action))
-                        .on_click(cx.listener(move |s, _, _, cx| s.choose_action(Some(action), cx)))
-                        .into_any_element()
-                })
-                .collect();
-            if items.is_empty() {
-                items.push(super::note("該当する操作はありません"));
-            }
-            return items;
-        }
         if draft.capture {
             let message = if keyboard {
                 "割り当てるキーを押してください"
@@ -624,29 +601,14 @@ impl Settings {
             ),
             setting(
                 "操作",
-                button("action-menu", "操作を選択")
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(23.))
-                    .px(px(8.))
-                    .gap(px(5.))
-                    .bg(rgb(INSET))
-                    .border_1()
-                    .border_color(rgb(OUTLINE))
-                    .child(div().flex_1().min_w_0().truncate().child(title.to_owned()))
-                    .child(Icon::Down.draw(15., MUTED))
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        if let Some(edit) = &mut s.editor.draft {
-                            edit.choosing = true;
-                            s.editor
-                                .choices
-                                .update(cx, |e, cx| e.set(String::new(), cx));
-                            s.editor.focus = true;
-                            s.editor.error = None;
-                            s.top(KEYS);
-                            cx.notify();
-                        }
-                    })),
+                self.combo_button(
+                    ACTIONS_ID,
+                    "操作を選択",
+                    title.to_owned(),
+                    Self::action_items,
+                    cx,
+                )
+                .flex_1(),
             ),
             setting(
                 "コマンド",
@@ -660,7 +622,7 @@ impl Settings {
             buttons = buttons.child(
                 push_button("default-binding", "この入力を既定の操作に戻す")
                     .child("既定に戻す")
-                    .on_click(cx.listener(move |s, _, _, cx| s.choose_action(Some(preset), cx))),
+                    .on_click(cx.listener(move |s, _, _, cx| s.choose_action(preset, cx))),
             );
         }
         if !draft.original_command.is_empty() {

@@ -1,8 +1,8 @@
 use super::icons::Icon;
 use gpui::{
-    AnyView, App, Background, Context, Div, FontWeight, Render, ScrollHandle, Stateful, Window,
-    WindowControlArea, bounds, canvas, div, fill, linear_color_stop, linear_gradient, point,
-    prelude::*, px, rgb, size,
+    AnyView, App, Background, Bounds, Context, Div, FontWeight, Pixels, Point, Render,
+    ScrollHandle, Size, Stateful, Window, WindowControlArea, bounds, canvas, div, fill,
+    linear_color_stop, linear_gradient, point, prelude::*, px, rgb, size,
 };
 
 pub(super) const BG: u32 = 0x27282a;
@@ -205,30 +205,209 @@ pub(super) fn window_buttons(window: &Window) -> Div {
     controls
 }
 
-struct Tip(gpui::SharedString);
+struct Tip {
+    text: gpui::SharedString,
+    cursor: Point<Pixels>,
+}
 
 pub(super) fn tooltip(
     text: impl Into<gpui::SharedString>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView {
     let text = text.into();
-    move |_, cx| cx.new(|_| Tip(text.clone())).into()
+    move |window, cx| {
+        cx.new(|_| Tip {
+            text: text.clone(),
+            cursor: window.mouse_position(),
+        })
+        .into()
+    }
+}
+
+// D3D's child HWND and the Metal view sit above GPUI, including its tooltip
+// layer. Keep the hint in the same uncovered strip as the hovered control.
+fn tip_region(
+    viewport: Size<Pixels>,
+    cursor: Point<Pixels>,
+    video: (i32, u32, u32),
+    scale: f32,
+) -> Bounds<Pixels> {
+    let mut region = bounds(Point::default(), viewport);
+    let (y, width, height) = video;
+    if width > 0 && height > 0 {
+        let top = px(y as f32 / scale);
+        let right = px(width as f32 / scale);
+        let bottom = px((y as f32 + height as f32) / scale);
+        if cursor.y < top {
+            region.size.height = top.floor();
+        } else if cursor.y < bottom && right.ceil() < viewport.width.floor() {
+            region.origin.x = right.ceil();
+            region.size.width -= region.origin.x;
+        } else {
+            region.origin.y = bottom.ceil();
+            region.size.height -= region.origin.y;
+        }
+    }
+    region.inset(px(2.))
+}
+
+fn tip_position(
+    region: Bounds<Pixels>,
+    cursor: Point<Pixels>,
+    extent: Size<Pixels>,
+) -> Point<Pixels> {
+    let x = if cursor.x + px(15.) + extent.width <= region.right() {
+        cursor.x + px(15.)
+    } else {
+        cursor.x - px(15.) - extent.width
+    };
+    let y = if region.size.height < px(40.) {
+        region.top() + (region.size.height - extent.height) / 2.
+    } else if cursor.y + px(18.) + extent.height <= region.bottom() {
+        cursor.y + px(18.)
+    } else {
+        cursor.y - px(8.) - extent.height
+    };
+    point(
+        x.clamp(
+            region.left(),
+            (region.right() - extent.width).max(region.left()),
+        ),
+        y.clamp(
+            region.top(),
+            (region.bottom() - extent.height).max(region.top()),
+        ),
+    )
 }
 
 impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        row()
-            .bg(rgb(0x101114))
-            .border_1()
-            .border_color(rgb(0x52565e))
-            .rounded(px(2.))
-            .font_family(JP)
-            .text_size(px(13.))
-            .line_height(px(19.))
-            .font_weight(FontWeight::NORMAL)
-            .text_color(rgb(TEXT))
-            .px(px(8.))
-            .py(px(3.))
-            .max_w(px(460.))
-            .child(self.0.clone())
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let video = window
+            .root::<super::View>()
+            .flatten()
+            .map(|view| view.read(cx).rect)
+            .unwrap_or_default();
+        let region = tip_region(
+            window.viewport_size(),
+            self.cursor,
+            video,
+            window.scale_factor(),
+        );
+        let line = px(17.);
+        let max_lines = (f32::from(region.size.height - px(8.)) / f32::from(line))
+            .floor()
+            .max(1.) as usize;
+        let width = if max_lines == 1 {
+            region.size.width
+        } else {
+            region.size.width.min(px(460.))
+        }
+        .max(px(21.));
+        // Measure in the same font as the label. A byte or character count is
+        // particularly unreliable for mixed Japanese, filenames and shortcuts.
+        let run = gpui::TextRun {
+            len: self.text.len(),
+            font: gpui::font(JP),
+            ..Default::default()
+        };
+        let mut extent = size(px(0.), px(0.));
+        if let Ok(lines) = window.text_system().shape_text(
+            self.text.clone(),
+            px(13.),
+            &[run],
+            Some(width - px(20.)),
+            None,
+        ) {
+            for wrapped in lines {
+                let measured = wrapped.size(line);
+                extent.width = extent.width.max(measured.width.ceil());
+                extent.height += measured.height;
+            }
+        }
+        let truncate = extent.height > line * max_lines as f32;
+        extent.width = (extent.width + px(20.)).min(width);
+        extent.height = extent.height.min(line * max_lines as f32) + px(8.);
+        gpui::anchored()
+            .position(tip_position(region, self.cursor, extent))
+            .snap_to_window()
+            .child(
+                div()
+                    .w(extent.width)
+                    .bg(rgb(0x101114))
+                    .border_1()
+                    .border_color(rgb(0x52565e))
+                    .rounded(px(2.))
+                    .font_family(JP)
+                    .text_size(px(13.))
+                    .line_height(line)
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(rgb(TEXT))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .whitespace_normal()
+                    .when(truncate, |s| s.line_clamp(max_lines).text_ellipsis())
+                    .child(self.text.clone()),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_video_does_not_cover_title_dock_or_transport_hints() {
+        let viewport = size(px(600.), px(320.));
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            let video = super::super::video_rect(HEADER, 348., 252., scale);
+            let top = video.0 as f32 / scale;
+            let right = video.1 as f32 / scale;
+            let bottom = (video.0 as f32 + video.2 as f32) / scale;
+            for (x, y, width, height) in [
+                (389., 15., 268., 26.),
+                (32., 302., 290., 26.),
+                (592., 304., 153., 26.),
+                (356., 137., 236., 62.),
+                (597., 272., 228., 44.),
+            ] {
+                let cursor = point(px(x), px(y));
+                let region = tip_region(viewport, cursor, video, scale);
+                let extent = size(px(width), px(height));
+                let position = tip_position(region, cursor, extent);
+                let tip = bounds(position, extent);
+                assert!(tip.left() >= px(0.) && tip.right() <= viewport.width);
+                assert!(tip.top() >= px(0.) && tip.bottom() <= viewport.height);
+                assert!(
+                    tip.bottom() <= px(top) || tip.left() >= px(right) || tip.top() >= px(bottom),
+                    "native surface covered the tip: {tip:?} at {scale}x"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_fractional_pixel_at_a_video_boundary_is_not_a_dock() {
+        let viewport = size(px(541.), px(303.));
+        let video = super::super::video_rect(HEADER, 541., 235., 1.25);
+        let cursor = point(px(540.), px(264.75));
+        let region = tip_region(viewport, cursor, video, 1.25);
+        assert!(region.size.width >= px(500.));
+        assert!(region.size.height >= px(25.));
+    }
+
+    #[test]
+    fn inspector_tips_allow_multiple_lines_and_stay_inside_the_smallest_window() {
+        let viewport = size(px(394.), px(282.));
+        for x in [1., 197., 393.] {
+            for y in [1., 141., 281.] {
+                let cursor = point(px(x), px(y));
+                let region = tip_region(viewport, cursor, (0, 0, 0), 1.);
+                let extent = size(px(380.), px(80.));
+                let tip = bounds(tip_position(region, cursor, extent), extent);
+                assert!(region.size.width >= px(380.));
+                assert!(tip.left() >= px(0.) && tip.right() <= viewport.width);
+                assert!(tip.top() >= px(0.) && tip.bottom() <= viewport.height);
+                assert!(!tip.contains(&cursor));
+            }
+        }
     }
 }

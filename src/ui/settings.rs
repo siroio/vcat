@@ -1,5 +1,6 @@
 //! The inspector is a separate GPUI window. It issues the same player commands
 //! as the transport and CLI. Opening it never resizes the video surface.
+mod combo;
 mod inputs;
 
 use super::{Source, View, icons::Icon, pick, theme::*, title_options};
@@ -27,18 +28,11 @@ pub(super) struct Settings {
     focus: FocusHandle,
     scroll: [ScrollHandle; PAGES.len()],
     devices: Outputs,
-    expanded: Option<Choice>,
+    menu: Option<combo::Menu>,
+    video_info: bool,
     editor: Editor,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Choice {
-    Speed,
-    VideoInfo,
-    Output,
-    Audio,
-    Subtitle,
-}
 #[derive(Default)]
 enum Outputs {
     #[default]
@@ -95,7 +89,8 @@ impl View {
                     focus,
                     scroll: Default::default(),
                     devices: Outputs::default(),
-                    expanded: None,
+                    menu: None,
+                    video_info: false,
                     editor: Editor::new(cx),
                 }
             })
@@ -122,38 +117,6 @@ impl View {
 }
 
 impl Settings {
-    fn pick_list(
-        &self,
-        kind: Choice,
-        label: &'static str,
-        name: String,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let open = self.expanded == Some(kind);
-        setting(
-            label,
-            button(label, label)
-                .h(px(23.))
-                .flex_1()
-                .min_w_0()
-                .aria_expanded(open)
-                .bg(rgb(INSET))
-                .border_1()
-                .border_color(rgb(if open { ACCENT } else { OUTLINE }))
-                .px(px(10.))
-                .gap(px(8.))
-                .tooltip(tooltip(name.clone()))
-                .child(div().min_w_0().flex_1().truncate().child(name))
-                .child(if open { Icon::Up } else { Icon::Down }.draw(16., MUTED))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.expanded = (!open).then_some(kind);
-                    if !open && kind == Choice::Output {
-                        s.refresh_outputs(cx);
-                    }
-                    cx.notify();
-                })),
-        )
-    }
     fn refresh_outputs(&mut self, cx: &mut Context<Self>) {
         if matches!(self.devices, Outputs::Loading) {
             return;
@@ -169,6 +132,7 @@ impl Settings {
                     Ok(outputs) => Outputs::Ready(outputs),
                     Err(e) => Outputs::Failed(e),
                 };
+                s.refresh_menu(combo::OUTPUT_ID, Self::output_items, cx);
                 cx.notify();
             });
         })
@@ -181,7 +145,8 @@ impl Settings {
     }
 
     fn select(&mut self, page: usize, cx: &mut Context<Self>) {
-        self.expanded = None;
+        self.menu = None;
+        self.video_info = false;
         self.owner.update(cx, |v, cx| {
             v.page = Some(page);
             cx.notify();
@@ -216,7 +181,7 @@ impl Settings {
             _ => (),
         }
         match event.keystroke.key.as_str() {
-            "esc" | "escape" if self.expanded.take().is_some() => cx.notify(),
+            "esc" | "escape" if std::mem::take(&mut self.video_info) => cx.notify(),
             "esc" | "escape" => window.remove_window(),
             "tab" if event.keystroke.modifiers.shift => self.select((page + count - 1) % count, cx),
             "tab" | "down" | "right" => self.select((page + 1) % count, cx),
@@ -412,7 +377,24 @@ fn radios(
     options
 }
 
-fn playback(cfg: &Config, open: bool, cx: &Context<Settings>) -> Vec<AnyElement> {
+fn speed_choices(current: u16) -> Vec<(String, bool, Command)> {
+    let mut presets = vec![25, 50, 75, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400];
+    if let Err(index) = presets.binary_search(&current) {
+        presets.insert(index, current);
+    }
+    presets
+        .into_iter()
+        .map(|rate| {
+            (
+                format!("{:.2}×", f64::from(rate) / 100.),
+                rate == current,
+                Command::Speed(rate),
+            )
+        })
+        .collect()
+}
+
+fn playback(cfg: &Config, settings: &Settings, cx: &Context<Settings>) -> Vec<AnyElement> {
     let modes = [
         ("なし", Repeat::Off),
         ("1本", Repeat::One),
@@ -420,42 +402,21 @@ fn playback(cfg: &Config, open: bool, cx: &Context<Settings>) -> Vec<AnyElement>
     ];
     let mut items = vec![stepper_with_value(
         "再生速度",
-        button("speed-choices", "再生速度を選択")
+        settings
+            .command_button(
+                "speed-choices",
+                "再生速度を選択",
+                format!("{:.2}×", f64::from(cfg.speed) / 100.),
+                |view| speed_choices(view.cfg().speed),
+                cx,
+            )
             .w(px(80.))
             .h_full()
-            .gap(px(4.))
-            .aria_expanded(open)
-            .child(number(13.).child(format!("{:.2}×", f64::from(cfg.speed) / 100.)))
-            .child(if open { Icon::Up } else { Icon::Down }.draw(12., MUTED))
-            .on_click(cx.listener(move |s, _, _, cx| {
-                s.expanded = (!open).then_some(Choice::Speed);
-                cx.notify();
-            })),
+            .font_family(MONO),
         Command::SpeedDown,
         Command::SpeedUp,
         cx,
     )];
-    if open {
-        let mut choices = row().w_full().h(px(27.)).gap(px(1.));
-        for speed in [50, 75, 100, 125, 150, 200] {
-            let text = format!("{}×", f64::from(speed) / 100.);
-            choices = choices.child(
-                button(("preset", speed as usize), "再生速度")
-                    .aria_label(text.clone())
-                    .flex_1()
-                    .h(px(22.))
-                    .font_family(MONO)
-                    .bg(rgb(if speed == cfg.speed { SELECTED } else { INSET }))
-                    .child(text)
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.expanded = None;
-                        s.command(Command::Speed(speed), cx);
-                        cx.notify();
-                    })),
-            );
-        }
-        items.push(choices.into_any_element());
-    }
     items.extend([
         setting(
             "リピート",
@@ -502,7 +463,8 @@ fn info(name: &'static str, value: impl Into<String>) -> Div {
         .child(number(13.).text_color(rgb(SUBTLE)).child(value.into()))
 }
 
-fn video(owner: &View, open: bool, cx: &Context<Settings>) -> Vec<AnyElement> {
+fn video(owner: &View, settings: &Settings, cx: &Context<Settings>) -> Vec<AnyElement> {
+    let open = settings.video_info;
     let cfg = owner.cfg();
     let state = &owner.state;
     let limit = cfg.frame_limit_mib;
@@ -564,7 +526,7 @@ fn video(owner: &View, open: bool, cx: &Context<Settings>) -> Vec<AnyElement> {
                 .child("映像情報")
                 .aria_expanded(open)
                 .on_click(cx.listener(move |s, _, _, cx| {
-                    s.expanded = (!open).then_some(Choice::VideoInfo);
+                    s.video_info = !open;
                     cx.notify();
                 }))
                 .into_any_element(),
@@ -621,14 +583,40 @@ fn video(owner: &View, open: bool, cx: &Context<Settings>) -> Vec<AnyElement> {
     items
 }
 
+impl Settings {
+    fn output_items(&self, cx: &gpui::App) -> Vec<combo::Row> {
+        use combo::Pick;
+        let selected = self.owner.read(cx).cfg().audio_device.as_deref();
+        let mut rows = vec![(
+            SYSTEM_OUTPUT.to_owned(),
+            selected.is_none(),
+            Pick::Player(Command::AudioDevice(None)),
+        )];
+        if let Outputs::Ready(outputs) = &self.devices {
+            rows.extend(outputs.iter().map(|(id, name)| {
+                (
+                    name.clone(),
+                    selected == Some(id.as_str()),
+                    Pick::Player(Command::AudioDevice(Some(id.clone()))),
+                )
+            }));
+        }
+        let refresh = if matches!(self.devices, Outputs::Loading) {
+            "取得中…"
+        } else {
+            "一覧を更新"
+        };
+        rows.push((refresh.into(), false, Pick::Refresh));
+        rows
+    }
+}
+
 fn output_choices(
     settings: &Settings,
     selected: Option<&str>,
     cx: &Context<Settings>,
 ) -> Vec<AnyElement> {
-    let devices = &settings.devices;
-    let loading = matches!(devices, Outputs::Loading);
-    let name = match (selected, devices) {
+    let name = match (selected, &settings.devices) {
         (None, _) => SYSTEM_OUTPUT,
         (Some(selected), Outputs::Ready(list)) => list
             .iter()
@@ -639,115 +627,56 @@ fn output_choices(
         (Some(_), Outputs::Failed(_)) => "取得できませんでした",
         _ => "取得中…",
     };
-    let mut items = vec![settings.pick_list(Choice::Output, "出力デバイス", name.to_owned(), cx)];
-    if settings.expanded != Some(Choice::Output) {
-        return items;
-    }
-    let mut add = |i, id: Option<String>, name: String| {
-        let on = selected == id.as_deref();
-        items.push(
-            button(("audio-device", i), "音声出力先を選択")
-                .aria_label(name.clone())
-                .w_full()
-                .h(px(25.))
-                .justify_start()
-                .px(px(8.))
-                .mb(px(1.))
-                .gap(px(9.))
-                .bg(rgb(if on { SELECTED } else { BG }))
-                .tooltip(tooltip(name.clone()))
-                .child(div().flex_1().min_w_0().truncate().child(name))
-                .when(on, |s| s.child(Icon::Check.draw(15., ACCENT)))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.expanded = None;
-                    s.command(Command::AudioDevice(id.clone()), cx);
-                    cx.notify();
-                }))
-                .into_any_element(),
-        );
-    };
-    add(0usize, None, SYSTEM_OUTPUT.into());
-    match devices {
-        Outputs::Ready(outputs) => {
-            for (i, (id, name)) in outputs.iter().enumerate() {
-                add(i + 1, Some(id.clone()), name.clone());
-            }
-            if selected.is_some_and(|s| !outputs.iter().any(|(id, _)| id == s)) {
-                items.push(note(
-                    "保存した出力先が見つかりません。デバイスを選び直してください。",
-                ));
-            }
-        }
-        Outputs::Failed(e) => items.push(note(e.clone())),
-        _ => {}
-    }
-    items.push(
-        row()
-            .w_full()
-            .justify_end()
-            .py(px(5.))
-            .child(
-                button("refresh-devices", "音声出力先を再取得")
-                    .h(px(28.))
-                    .px(px(11.))
-                    .bg(rgb(RULE))
-                    .child(if loading {
-                        "取得中…"
-                    } else {
-                        "一覧を更新"
-                    })
-                    .on_click(cx.listener(|s, _, _, cx| s.refresh_outputs(cx))),
-            )
-            .into_any_element(),
+    let device = settings.combo_button(
+        combo::OUTPUT_ID,
+        "出力デバイス",
+        name.to_owned(),
+        Settings::output_items,
+        cx,
     );
+    let mut items = vec![setting("出力デバイス", device.flex_1())];
+    if let Outputs::Failed(error) = &settings.devices {
+        items.push(note(error.clone()));
+    }
     items
 }
 
-fn output_layout(owner: &View, cx: &Context<Settings>) -> AnyElement {
+fn output_layout(owner: &View, settings: &Settings, cx: &Context<Settings>) -> AnyElement {
     use AudioLayout::*;
-    let mut choices = row()
-        .flex_1()
-        .h(px(23.))
-        .gap(px(1.))
-        .rounded(px(2.))
-        .bg(rgb(INSET));
-    for (label, layout) in [
-        ("ステレオ", Stereo),
-        ("5.1", Surround51),
-        ("7.1", Surround71),
-        ("出力先に合わせる", Native),
-    ] {
-        let active = owner.cfg().audio_layout == layout;
-        let mut tip = if layout == Native {
-            "出力先のチャンネル数とサンプルレートを使用".to_owned()
-        } else {
-            format!("{label} / 48 kHz")
-        };
-        if active && owner.state.audio {
-            let (channels, rate) = owner.state.audio_format;
-            tip.push_str(&format!(
-                "　現在 {channels} ch / {} kHz",
-                rate as f64 / 1000.
-            ));
-        }
-        choices = choices.child(
-            button(layout.name(), label)
-                .role(Role::RadioButton)
-                .aria_toggled(active.into())
-                .flex_grow(1.)
-                .h_full()
-                .px(px(4.))
-                .when(active, |s| s.bg(rgb(SELECTED)).text_color(rgb(ACCENT)))
-                .child(label)
-                .tooltip(tooltip(tip))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    if !active {
-                        s.command(Command::AudioLayout(layout), cx);
-                    }
-                })),
-        );
+    let name = |layout| match layout {
+        Stereo => "ステレオ",
+        Surround51 => "5.1",
+        Surround71 => "7.1",
+        Native => "出力先に合わせる",
+    };
+    let mut selected = name(owner.cfg().audio_layout).to_owned();
+    if owner.state.audio {
+        let (channels, rate) = owner.state.audio_format;
+        selected.push_str(&format!("  ({channels} ch / {} kHz)", rate as f64 / 1000.));
     }
-    setting("出力形式", choices)
+    settings.combo(
+        "audio-layout",
+        "出力形式",
+        selected,
+        move |view| {
+            [Stereo, Surround51, Surround71, Native]
+                .into_iter()
+                .map(|layout| {
+                    let label = if layout == Native {
+                        "出力先に合わせる（ch 数・レート）".to_string()
+                    } else {
+                        format!("{} / 48 kHz", name(layout))
+                    };
+                    (
+                        label,
+                        layout == view.cfg().audio_layout,
+                        Command::AudioLayout(layout),
+                    )
+                })
+                .collect()
+        },
+        cx,
+    )
 }
 
 fn tracks(owner: &View, sub: bool, settings: &Settings, cx: &Context<Settings>) -> Vec<AnyElement> {
@@ -844,12 +773,12 @@ fn tracks(owner: &View, sub: bool, settings: &Settings, cx: &Context<Settings>) 
     items.push(rule());
     if !sub {
         items.extend(output_choices(settings, cfg.audio_device.as_deref(), cx));
-        items.push(output_layout(owner, cx));
+        items.push(output_layout(owner, settings, cx));
     }
-    let (choice, title) = if sub {
-        (Choice::Subtitle, "字幕トラック")
+    let (id, title) = if sub {
+        ("subtitle-track", "字幕トラック")
     } else {
-        (Choice::Audio, "音声トラック")
+        ("audio-track", "音声トラック")
     };
     let selected_name = match mode {
         Track::Auto => labels
@@ -861,7 +790,49 @@ fn tracks(owner: &View, sub: bool, settings: &Settings, cx: &Context<Settings>) 
             .cloned()
             .unwrap_or_else(|| format!("トラック {n}")),
     };
-    items.push(settings.pick_list(choice, title, selected_name, cx));
+    items.push(settings.combo(
+        id,
+        title,
+        selected_name,
+        move |view| {
+            let (current, mode, labels) = if sub {
+                (
+                    view.state.subtitle,
+                    view.cfg().subtitle_track,
+                    &view.state.sub_labels,
+                )
+            } else {
+                (
+                    view.state.audio_track,
+                    view.cfg().audio_track,
+                    &view.state.audio_labels,
+                )
+            };
+            [
+                (Track::Auto, "自動選択".to_string()),
+                (Track::Off, "オフ".to_string()),
+            ]
+            .into_iter()
+            .chain(labels.iter().enumerate().map(|(i, label)| {
+                let number = i + 1;
+                let active = if current == number { "使用中  " } else { "" };
+                (
+                    Track::Number(number),
+                    format!("{number:02}  {active}{label}"),
+                )
+            }))
+            .map(|(track, label)| {
+                let command = if sub {
+                    Command::Subtitle(track)
+                } else {
+                    Command::AudioTrack(track)
+                };
+                (label, mode == track, command)
+            })
+            .collect()
+        },
+        cx,
+    ));
     if sub {
         items.push(
             row()
@@ -878,77 +849,13 @@ fn tracks(owner: &View, sub: bool, settings: &Settings, cx: &Context<Settings>) 
                 .into_any_element(),
         );
     }
-    if settings.expanded != Some(choice) {
-        return items;
-    }
-    let choices = [(Track::Auto, "自動選択"), (Track::Off, "オフ")]
-        .into_iter()
-        .chain(
-            labels
-                .iter()
-                .enumerate()
-                .map(|(i, name)| (Track::Number(i + 1), name.as_str())),
-        );
-    for (i, (track, label)) in choices.enumerate() {
-        let selected = mode == track;
-        let active = track == Track::Number(current);
-        let cmd = if sub {
-            Command::Subtitle(track)
-        } else {
-            Command::AudioTrack(track)
-        };
-        items.push(
-            button(("track", i), "トラック選択")
-                .w_full()
-                .justify_start()
-                .h(px(25.))
-                .px(px(8.))
-                .gap(px(6.))
-                .mb(px(1.))
-                .bg(rgb(if selected { SELECTED } else { INSET }))
-                .aria_label(label.to_string())
-                .child(
-                    centered()
-                        .size(px(14.))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(rgb(if selected { ACCENT } else { MUTED }))
-                        .when(selected, |s| {
-                            s.child(div().size(px(6.)).rounded_full().bg(rgb(TEXT)))
-                        }),
-                )
-                .when(i >= 2, |s| {
-                    s.child(
-                        number(12.)
-                            .text_color(rgb(MUTED))
-                            .child(format!("{:02}", i - 1)),
-                    )
-                })
-                .child(div().flex_1().min_w_0().truncate().child(label.to_string()))
-                .when(active, |s| {
-                    s.child(
-                        row()
-                            .gap(px(5.))
-                            .text_color(rgb(SIGNAL))
-                            .text_size(px(13.))
-                            .child(Icon::Check.draw(14., SIGNAL))
-                            .child("使用中"),
-                    )
-                })
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.expanded = None;
-                    s.command(cmd.clone(), cx);
-                    cx.notify();
-                }))
-                .into_any_element(),
-        );
-    }
     items
 }
 
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.owner.read(cx).page.unwrap_or(0).min(PAGES.len() - 1);
+        self.sync_menu(window, cx);
         self.sync_editor(page, window, cx);
         if page == 2
             && self.owner.read(cx).cfg().audio_device.is_some()
@@ -970,8 +877,8 @@ impl Render for Settings {
         let scroll = self.scroll[page].clone();
         // Build handlers after taking a snapshot of the owner's UI settings.
         let items = match page {
-            0 => playback(cfg, self.expanded == Some(Choice::Speed), cx),
-            1 => video(owner, self.expanded == Some(Choice::VideoInfo), cx),
+            0 => playback(cfg, self, cx),
+            1 => video(owner, self, cx),
             2 | 3 => tracks(owner, page == 3, self, cx),
             KEYS => self.shortcuts(cfg, cx),
             _ => self.profiles(cfg, cx),
@@ -1052,6 +959,9 @@ impl Render for Settings {
                             .id(("settings-body", page))
                             .overflow_y_scroll()
                             .track_scroll(&scroll)
+                            .when(self.menu.is_some(), |s| {
+                                s.on_scroll(cx.listener(|s, _, _, cx| s.dismiss_menu(cx)))
+                            })
                             .flex_1()
                             .min_h_0()
                             .w_full()
@@ -1122,5 +1032,6 @@ impl Render for Settings {
                             })),
                     ),
             )
+            .children(self.popup(cx))
     }
 }
