@@ -224,7 +224,14 @@ mod tests {
     fn a_silent_output_can_pause_seek_and_drain() {
         // Headless runners need no sound card. If an output is present,
         // exercise the complete path without changing device settings.
-        if output_devices().unwrap().is_empty() || Device::select(None).is_err() {
+        if output_devices().unwrap().is_empty() {
+            eprintln!("Skipping silent Core Audio playback because no output devices are present");
+            return;
+        }
+        if let Err(error) = Device::select(None) {
+            eprintln!(
+                "Skipping silent Core Audio playback because the default output is unavailable ({error})"
+            );
             return;
         }
         let path = env::temp_dir().join(format!("vcat-silent-{}.wav", std::process::id()));
