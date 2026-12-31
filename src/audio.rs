@@ -1,12 +1,21 @@
-//! Shared-mode WASAPI. The video worker owns all COM objects and services the queue.
+//! The video worker owns the audio output and services its bounded queue.
 use std::path::Path;
 use vcat_controls::AudioLayout;
 use vcat_decode::AudioStream;
+#[cfg(windows)]
 use windows::Win32::{Media::Audio::*, System::Com::*};
 
+#[cfg(windows)]
 mod endpoint;
+#[cfg(target_os = "macos")]
+mod macos;
 mod mix;
+#[cfg(any(target_os = "macos", test))]
+mod timeline;
+#[cfg(target_os = "macos")]
+pub use macos::{Audio, output_devices};
 use mix::Mix;
+
 #[derive(Debug)]
 pub enum AudioError {
     Media(String),
@@ -20,6 +29,7 @@ impl std::fmt::Display for AudioError {
     }
 }
 
+#[cfg(windows)]
 fn output_error(e: windows::core::Error) -> AudioError {
     AudioError::Device(endpoint::output_error(e))
 }
@@ -27,7 +37,7 @@ fn output_error(e: windows::core::Error) -> AudioError {
 // The compact display has two meters even for multichannel output.
 const CHANNELS: usize = 2;
 
-// Keep pending levels separate from the visible meter. WASAPI can accept
+// Keep pending levels separate from the visible meter. The device can accept
 // 80 ms of audio before any of those samples have actually played.
 const METER_BINS: usize = 32;
 
@@ -133,6 +143,14 @@ impl PeakMeter {
 pub struct ComApartment;
 
 impl ComApartment {
+    // Core Audio needs no per-thread initialization. Individual endpoints
+    // are checked lazily when a clip contains an enabled audio track.
+    #[cfg(target_os = "macos")]
+    pub fn open() -> Option<Self> {
+        Some(Self)
+    }
+
+    #[cfg(windows)]
     pub fn open() -> Option<Self> {
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED)
@@ -143,6 +161,7 @@ impl ComApartment {
     }
 }
 
+#[cfg(windows)]
 impl Drop for ComApartment {
     fn drop(&mut self) {
         unsafe { CoUninitialize() }
@@ -151,6 +170,7 @@ impl Drop for ComApartment {
 
 /// Active render endpoint IDs and localized names. No audio clients are
 /// activated. Calling this on demand also works outside the playback thread.
+#[cfg(windows)]
 pub fn output_devices() -> Result<Vec<(String, String)>, String> {
     // Balance a successful COM initialization, including nested MTA calls.
     // A UI thread already in an STA keeps its existing apartment.
@@ -158,6 +178,7 @@ pub fn output_devices() -> Result<Vec<(String, String)>, String> {
     endpoint::list().map_err(endpoint::output_error)
 }
 
+#[cfg(windows)]
 pub struct Audio {
     default_id: Option<String>,
     stream: AudioStream,
@@ -173,6 +194,7 @@ pub struct Audio {
     meter: PeakMeter,
 }
 
+#[cfg(windows)]
 impl Audio {
     /// Use the multimedia default for None. Never silently reroute a selected
     /// endpoint to another device or change Windows audio settings.
@@ -351,6 +373,7 @@ impl Audio {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Audio {
     fn drop(&mut self) {
         self.stop();
