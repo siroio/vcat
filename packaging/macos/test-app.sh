@@ -39,10 +39,11 @@ wait_for_draw() {
     exit 1
 }
 
-printf '%s\n' 'playback.autoplay=false' 'playback.resume=false' 'audio.muted=true' \
+printf '%s\n' 'playback.autoplay=false' 'audio.muted=true' \
     'plugins.enabled=["review"]' > "$VCAT_CONFIG"
 mkdir "$work/試験" "$work/plugins"
 cp "$(dirname "$0")/../../examples/review.lua" "$work/plugins/"
+cp "$(dirname "$0")/../../examples/step.lua" "$work/plugins/"
 media="$work/試験/映像 #1.mp4"
 second="$work/試験/映像 #2.mp4"
 ffmpeg -v error -nostdin -f lavfi -i 'testsrc2=s=640x360:r=30:d=3' -an \
@@ -73,8 +74,22 @@ wait_for frame 69
 "$cli" ctl plugin jump
 wait_for frame 64
 echo "Lua mark and jump restored the expected frame."
-"$cli" ctl settings video
-"$cli" ctl settings off
+wait_for resume false
+wait_for volume 30
+"$cli" ctl plugins enable step
+"$cli" ctl plugins set step frames 6
+"$cli" ctl plugins set step backward true
+"$cli" ctl plugin skip
+wait_for frame 58
+"$cli" ctl plugins reload
+"$cli" ctl plugins disable step
+wait_for plugins review
+for page in playback video audio subtitle interface keys profiles plugins updates off; do
+    "$cli" ctl settings "$page"
+    sleep 0.2
+    wait_for state paused
+done
+echo "Configured Lua commands and all settings pages verified."
 open -a "$app" "$work/試験"
 wait_for file "$media"
 wait_for count 2

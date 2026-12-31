@@ -107,6 +107,11 @@ jobs:
           ./build.ps1
           python packaging/notices.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:Path = "$env:FFMPEG_DIR/bin;$env:Path"
+          cargo test --release --locked -p vcat-controls -- --test-threads=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --release --locked --bin vcat -- update:: ui:: plugins:: example_configuration_matches_defaults --test-threads=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --release --locked --test version
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./packaging/windows/build-installer.ps1 -Version $env:VERSION
@@ -156,6 +161,8 @@ jobs:
         run: |
           ./build-macos.sh
           python3 packaging/notices.py
+          cargo test --release --locked -p vcat-controls -- --test-threads=1
+          cargo test --release --locked --bin vcat -- update:: ui:: plugins:: example_configuration_matches_defaults --test-threads=1
           cargo test --release --locked --test version
           bash packaging/macos/build-dmg.sh "$VERSION"
           brew install ffmpeg@8

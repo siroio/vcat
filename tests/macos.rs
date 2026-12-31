@@ -262,11 +262,18 @@ fn named_players_control_frames_and_relaunch() {
     a.ready(&mut owner, &second);
     a.ctl(&["next"]);
     assert_eq!(a.get("file"), tenth.to_string_lossy());
+    a.ctl(&["volume", "14"]);
+    a.ctl(&["mute"]);
+    a.ctl(&["speed", "1.25"]);
+    assert_eq!(a.get("muted"), "true");
     a.ctl(&["quit"]);
     // Acknowledging quit must release the name even during GUI teardown.
     let mut replacement = a.open(&first);
     owner.finish();
     a.ready(&mut replacement, &first);
+    assert_eq!(a.get("volume"), "14");
+    assert_eq!(a.get("muted"), "true");
+    assert_eq!(a.get("speed"), "1.00");
     a.ctl(&["quit"]);
     replacement.finish();
     assert!(a.request(&["get", "state"]).is_none());
