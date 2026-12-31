@@ -1195,6 +1195,20 @@ int vcat_audio(Input *d, unsigned mask, int64_t *pts_us, const float **data) {
             return 0;
 
         AVFrame *src = got ? d->frame : NULL;
+#if LIBAVFORMAT_VERSION_MAJOR == 62
+        // FFmpeg 8 may return a full AAC frame at the end of an MP4 even
+        // when its edit list ends partway through the frame. The packet
+        // duration depends on the muxer. Trim on the track's sample clock
+        // before resampling so the filter still drains the real tail.
+        const AVStream *s = d->stream;
+        if (src && d->codec->codec_id == AV_CODEC_ID_AAC && src->pts != AV_NOPTS_VALUE &&
+            s->start_time != AV_NOPTS_VALUE && s->duration > 0 &&
+            s->time_base.num == 1 && s->time_base.den == src->sample_rate) {
+            int64_t left = av_sat_sub64(av_sat_add64(s->start_time, s->duration), src->pts);
+            if (left > 0 && left < src->nb_samples && av_match_name("mov", d->file->iformat->name))
+                src->nb_samples = (int)left;
+        }
+#endif
         // When a container only stores a channel count, swresample infers a
         // layout on init. Normalize here too, or each packet appears to change
         // the layout and resetting the filter drops its delayed samples.

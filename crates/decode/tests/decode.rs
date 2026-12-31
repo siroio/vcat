@@ -431,6 +431,17 @@ fn aac_seek_and_fractional_video_rate() {
         samples += (block.samples.len() / 2) as i64;
     }
     assert_eq!(samples, 96_000);
+
+    // At the native rate only 136 samples of the last 1,024-sample AAC
+    // frame belong to the track. Seeking must discard the same padding.
+    let mut native = AudioDecoder::open(&clip.0, 44_100).unwrap();
+    native.seek(1_980_000).unwrap();
+    let mut tail = 0;
+    while let Some(block) = native.next_frame().unwrap() {
+        tail += block.samples.len() / 2;
+    }
+    assert_eq!(tail, 882);
+
     for target in [1_880_005, 713_001, 0] {
         audio.seek(target).unwrap();
         let block = audio.next_frame().unwrap().unwrap();
