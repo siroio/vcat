@@ -15,14 +15,8 @@ env:
 jobs:
   media:
     if: github.ref_type == 'branch'
-    name: Media libraries (${{ matrix.platform }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { platform: windows, os: ubuntu-24.04 }
-          - { platform: macos, os: macos-15 }
-    runs-on: ${{ matrix.os }}
+    name: Media libraries (windows)
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - &checkout
@@ -39,49 +33,40 @@ jobs:
           [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]]
           if [[ $GITHUB_REF_TYPE == tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
-      - name: Reuse libraries for the same sources and recipe
+      - &media-cache
+        name: Reuse libraries for the same sources and recipe
         id: cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/media
-          key: media-${{ matrix.os }}-${{ hashFiles('packaging/runtime/**') }}
+          key: media-${{ runner.os == 'macOS' && 'macos-15' || 'ubuntu-24.04' }}-${{ hashFiles('packaging/runtime/**') }}
       - name: Install build tools
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          if [[ $RUNNER_OS == macOS ]]; then
-            brew install autoconf automake libtool meson ninja pkgconf
-          else
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-win32 nasm meson ninja-build libtool autoconf automake pkg-config
-          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-win32 nasm meson ninja-build libtool autoconf automake pkg-config
       - name: Build LGPL libraries and verify codec support
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p target
-          bash packaging/runtime/build.sh ${{ matrix.platform }} "$PWD/target/media"
-      - name: Archive the SDK with links and permissions intact
+          bash packaging/runtime/build.sh windows "$PWD/target/media"
+      - name: Archive the Windows SDK
         run: |
-          if [[ $RUNNER_OS == macOS ]]; then
-            tar -czf target/media.tar.gz -C target media
-          else
-            (cd target && tar -czf media.tar.gz media/{bin/*.dll,include,lib/*.lib,notices})
-          fi
+          (cd target && tar -czf media.tar.gz media/{bin/*.dll,include,lib/*.lib,notices})
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.platform }}-sdk
+          name: windows-sdk
           path: target/media.tar.gz
           compression-level: 0
           if-no-files-found: error
           retention-days: 3
       - name: Collect the corresponding unmodified sources and recipes
-        if: matrix.platform == 'windows'
         run: |
           bash packaging/runtime/fetch.sh
           mkdir -p dist
           tar -cf "dist/vcat-$VERSION-media-sources.tar" -C packaging/runtime \
             README.md NOTICE build.sh fetch.sh windows.ini sources.sha256 archives
-      - if: matrix.platform == 'windows'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: release-sources
           path: dist/*-media-sources.tar
@@ -89,22 +74,16 @@ jobs:
           compression-level: 0
           retention-days: 5
 
-  installers:
+  windows:
+    name: Install and test (windows)
     needs: media
-    name: Install and test (${{ matrix.platform }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { platform: windows, os: windows-2025 }
-          - { platform: macos, os: macos-15 }
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-2025
     timeout-minutes: 65
     steps:
       - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ matrix.platform }}-sdk
+          name: windows-sdk
           path: target
       - name: Select the bundled libraries and prepare the compiler
         shell: bash
@@ -112,30 +91,18 @@ jobs:
           tar -xzf target/media.tar.gz -C target
           cp -R target/media/notices target/notices
           rustc -Vv
-          if [[ $RUNNER_OS == macOS ]]; then
-            test "$(uname -m)" = arm64
-            if ! xcrun -sdk macosx metal --version; then
-              xcodebuild -downloadComponent MetalToolchain
-              xcrun -sdk macosx metal --version
-            fi
-            echo "FFMPEG_DIR=$PWD/target/media" >> "$GITHUB_ENV"
-            echo "LIBASS_DIR=$PWD/target/media" >> "$GITHUB_ENV"
-            echo 'MACOSX_DEPLOYMENT_TARGET=15.0' >> "$GITHUB_ENV"
-            echo "TOOLCHAIN=$( (rustc -Vv; xcodebuild -version) | shasum | cut -d' ' -f1)" >> "$GITHUB_ENV"
-          else
-            echo "FFMPEG_DIR=$(cygpath -m "$PWD/target/media")" >> "$GITHUB_ENV"
-            echo 'RUSTFLAGS=-C target-feature=+crt-static' >> "$GITHUB_ENV"
-            echo "TOOLCHAIN=windows-static-$(rustc -Vv | sha256sum | cut -d' ' -f1)" >> "$GITHUB_ENV"
-          fi
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+          echo "FFMPEG_DIR=$(cygpath -m "$PWD/target/media")" >> "$GITHUB_ENV"
+          echo 'RUSTFLAGS=-C target-feature=+crt-static' >> "$GITHUB_ENV"
+          echo "TOOLCHAIN=windows-static-$(rustc -Vv | sha256sum | cut -d' ' -f1)" >> "$GITHUB_ENV"
+      - &rust-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          key: installer-${{ env.TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'packaging/runtime/**') }}
+          key: installer-${{ env.TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'packaging/runtime/**', '!packaging/runtime/archives/**') }}
           path: |
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
             target/release
       - name: Build Windows and test an actual installation
-        if: runner.os == 'Windows'
         run: |
           ./build.ps1
           python packaging/notices.py
@@ -144,8 +111,48 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./packaging/windows/build-installer.ps1 -Version $env:VERSION
           ./packaging/windows/test-installer.ps1 -Version $env:VERSION
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-windows
+          path: dist/*-windows-x64-setup.exe
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 5
+
+  # Request a single Apple Silicon runner, independent of the Windows build.
+  macos:
+    if: github.ref_type == 'branch'
+    name: Install and test (macos)
+    runs-on: macos-15
+    timeout-minutes: 80
+    steps:
+      - *checkout
+      - *media-cache
+      - name: Install build tools
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          brew install autoconf automake libtool meson ninja pkgconf
+      - name: Build LGPL libraries and verify codec support
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p target
+          bash packaging/runtime/build.sh macos "$PWD/target/media"
+      - name: Select the bundled libraries and prepare the compiler
+        shell: bash
+        run: |
+          cp -R target/media/notices target/notices
+          rustc -Vv
+          test "$(uname -m)" = arm64
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun -sdk macosx metal --version
+          fi
+          echo "FFMPEG_DIR=$PWD/target/media" >> "$GITHUB_ENV"
+          echo "LIBASS_DIR=$PWD/target/media" >> "$GITHUB_ENV"
+          echo 'MACOSX_DEPLOYMENT_TARGET=15.0' >> "$GITHUB_ENV"
+          echo "TOOLCHAIN=$( (rustc -Vv; xcodebuild -version) | shasum | cut -d' ' -f1)" >> "$GITHUB_ENV"
+      - *rust-cache
       - name: Build Apple Silicon and test the mounted disk image
-        if: runner.os == 'macOS'
         run: |
           ./build-macos.sh
           python3 packaging/notices.py
@@ -157,22 +164,21 @@ jobs:
           # The command-line FFmpeg is only used for making test fixtures.
           mkdir -p "$FFMPEG_DIR/bin"
           ln -s "$(brew --prefix ffmpeg@8)/bin/ffmpeg" "$FFMPEG_DIR/bin/ffmpeg"
+          trap 'unlink "$FFMPEG_DIR/bin/ffmpeg"' EXIT
           cargo test --release --locked -p vcat-decode -- --test-threads=1
           cargo test --release --locked -p vcat-decode --test decode -- --ignored --exact release_mp4_index_supports_long_gop_rewind_with_b_frames
           cargo test --release --locked --test macos --test playback --test captions -- --ignored --test-threads=1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: release-${{ matrix.platform }}
-          path: |
-            dist/*.exe
-            dist/*.dmg
+          name: release-macos
+          path: dist/*-macos-arm64.dmg
           compression-level: 0
           if-no-files-found: error
           retention-days: 5
 
   verify:
     name: Verify the exact release files
-    needs: installers
+    needs: [windows, macos]
     runs-on: ubuntu-24.04
     steps:
       - *checkout
