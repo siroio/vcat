@@ -161,8 +161,8 @@ fn simultaneous_opens_forward_to_one_player() {
     // happens to have a file open with the same name.
     use windows::{
         Win32::UI::WindowsAndMessaging::{
-            FindWindowExW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_MINIMIZE,
-            ShowWindowAsync,
+            FindWindowExW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SMTO_ABORTIFHUNG,
+            SW_MINIMIZE, SendMessageTimeoutW, ShowWindowAsync, WM_CLOSE,
         },
         core::{HSTRING, PCWSTR},
     };
@@ -197,10 +197,37 @@ fn simultaneous_opens_forward_to_one_player() {
     assert!(!owner.exited());
     assert_eq!(f.ctl("shared", &["get", "state"]), "paused");
     assert_eq!(f.ctl("shared", &["get", "frame"]), "3");
-    f.ctl("shared", &["quit"]);
-    // Reuse the name before waiting for the previous process to exit.
-    let mut next = Process::start(&mut f.vcat("shared"));
+
+    // The native close button does not pass through the control pipe.
+    // Start the next file before waiting for the previous process to exit.
+    // SAFETY: hwnd still belongs to the player under test.
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_CLOSE,
+            Default::default(),
+            Default::default(),
+            SMTO_ABORTIFHUNG,
+            3000,
+            None,
+        )
+    };
+    assert_ne!(sent.0, 0);
+    let mut reopened = f.open("shared", files[1 - client]);
     owner.finish();
+    until("file after window close", || {
+        assert!(!reopened.exited());
+        (f.request("shared", &["get", "state"]).as_deref() == Some("paused")).then_some(())
+    });
+    assert_eq!(
+        f.ctl("shared", &["get", "file"]),
+        f.dir.join(files[1 - client]).to_string_lossy()
+    );
+
+    f.ctl("shared", &["quit"]);
+    // A successful CLI quit must release the name before the launcher returns.
+    let mut next = Process::start(&mut f.vcat("shared"));
+    reopened.finish();
     until("replacement player", || {
         assert!(!next.exited());
         (f.request("shared", &["get", "state"]).as_deref() == Some("idle")).then_some(())

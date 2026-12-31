@@ -585,8 +585,7 @@ pub fn run(
     listener: vcat_controls::Listener,
 ) -> Result<(), String> {
     let opening_media = initial.is_some();
-    let pending = Handle::start(config.clone(), initial);
-    pending.listen(listener)?;
+    let pending = Handle::start(config.clone(), initial, listener)?;
     gpui_platform::application()
         .with_assets(icons::Icons)
         .run(move |cx: &mut App| {

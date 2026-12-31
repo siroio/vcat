@@ -404,11 +404,40 @@ impl Parent {
 }
 
 impl Handle {
+    fn listen(
+        listener: vcat_controls::Listener,
+        commands: Sender<Action>,
+    ) -> Result<impl FnOnce() + Send, String> {
+        listener.serve(move |cmd| {
+            // Keep endpoint discovery off the playback thread.
+            if matches!(&cmd, Command::Get(key) if key == "audio-devices") {
+                return crate::audio::output_devices().map(|devices| {
+                    devices
+                        .iter()
+                        .map(|(id, name)| format!("{id}\t{name}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+            }
+            let (reply, recv) = mpsc::channel();
+            commands
+                .send(Action::Command(cmd, Some(reply)))
+                .map_err(|_| "closed")?;
+            recv.recv_timeout(Duration::from_secs(10))
+                .map_err(|_| "no playback response")?
+        })
+    }
+
     /// Start the playback thread before GPUI creates the main window. The
     /// worker owns the GPU and decoder throughout, including during startup.
-    pub fn start(config: Config, initial: Option<PathBuf>) -> PendingHandle {
+    pub fn start(
+        config: Config,
+        initial: Option<PathBuf>,
+        listener: vcat_controls::Listener,
+    ) -> Result<PendingHandle, String> {
         let (window, parent) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
+        let stop_listening = Self::listen(listener, tx.clone())?;
         let view = Arc::new(Mutex::new(Snapshot::default()));
         let shared = view.clone();
         thread::spawn(move || {
@@ -454,15 +483,18 @@ impl Handle {
             if player.parent.wait(&mut player.video_rect).is_ok() {
                 player.run(rx);
             }
+            // A window close does not send a pipe command. Release the name
+            // after the final checkpoint, before tearing down media and GPU.
+            stop_listening();
         });
-        PendingHandle {
+        Ok(PendingHandle {
             window,
             handle: Self {
                 tx,
                 view,
                 last_step: None,
             },
-        }
+        })
     }
 
     pub fn request_quit(&self) -> bool {
@@ -508,28 +540,6 @@ impl Handle {
 }
 
 impl PendingHandle {
-    pub fn listen(&self, listener: vcat_controls::Listener) -> Result<(), String> {
-        let commands = self.handle.tx.clone();
-        listener.serve(move |cmd| {
-            // Keep endpoint discovery off the playback thread.
-            if matches!(&cmd, Command::Get(key) if key == "audio-devices") {
-                return crate::audio::output_devices().map(|devices| {
-                    devices
-                        .iter()
-                        .map(|(id, name)| format!("{id}\t{name}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                });
-            }
-            let (reply, recv) = mpsc::channel();
-            commands
-                .send(Action::Command(cmd, Some(reply)))
-                .map_err(|_| "closed")?;
-            recv.recv_timeout(Duration::from_secs(10))
-                .map_err(|_| "no playback response")?
-        })
-    }
-
     /// GPUI has initialized its D3D device. Overlap the video device and
     /// first decode with window creation, without racing the two devices.
     pub fn graphics_ready(&self) {

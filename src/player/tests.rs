@@ -20,8 +20,9 @@ const CHILD: &str = "VCAT_REVIEW_TEST_DIR";
 
 #[test]
 fn cancelled_window_creation_releases_the_idle_worker() {
-    // No window or control pipe is needed to test worker cancellation.
-    let pending = Handle::start(Config::default(), None);
+    let instance = std::ffi::OsString::from(format!("cancel-{}", process::id()));
+    let reserve = || vcat_controls::Listener::reserve(Some(&instance)).unwrap();
+    let pending = Handle::start(Config::default(), None, reserve().unwrap()).unwrap();
     let view = std::sync::Arc::downgrade(&pending.handle.view);
     drop(pending);
     let deadline = Instant::now() + LIMIT;
@@ -31,6 +32,13 @@ fn cancelled_window_creation_releases_the_idle_worker() {
             "player still waiting for a parent"
         );
         thread::sleep(Duration::from_millis(1));
+    }
+    // A detached listener must not keep claiming this name after its
+    // playback worker exits, even though our process is still running.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while reserve().is_none() {
+        assert!(Instant::now() < deadline, "player pipe still reserved");
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -172,12 +180,11 @@ impl Session {
     }
 
     fn with_size(cfg: Config, initial: Option<PathBuf>, width: u32, height: u32) -> Self {
-        let pending = Handle::start(cfg, initial);
         let instance = env::var_os("VCAT_INSTANCE").unwrap();
         let listener = vcat_controls::Listener::reserve(Some(&instance))
             .unwrap()
             .unwrap();
-        pending.listen(listener).unwrap();
+        let pending = Handle::start(cfg, initial, listener).unwrap();
         pending.graphics_ready();
         // No WS_VISIBLE or activation. Keep pumping until the worker has
         // destroyed the child window, including during synchronous requests.

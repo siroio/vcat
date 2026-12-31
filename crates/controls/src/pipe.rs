@@ -9,6 +9,10 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     ptr::null_mut,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -280,7 +284,7 @@ pub fn try_send(cmd: &Command) -> Result<Option<String>, String> {
 
 /// A name reserved before any window or decoder is created. Dropping
 /// the handle also releases the name if initialization fails.
-pub struct Listener(File);
+pub struct Listener(File, String);
 
 impl Listener {
     /// Only a collision on the first pipe instance can select an existing player.
@@ -288,7 +292,7 @@ impl Listener {
         let sid = user_sid().map_err(|e| format!("vcat user: {e}"))?;
         let path = name(&sid, instance).map_err(|e| e.to_string())?;
         match create(&sid, &path) {
-            Ok(pipe) => Ok(Some(Self(pipe))),
+            Ok(pipe) => Ok(Some(Self(pipe, path))),
             Err(e) if matches!(e.raw_os_error(), Some(code) if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_PIPE_BUSY as i32) => {
                 Ok(None)
             }
@@ -296,20 +300,27 @@ impl Listener {
         }
     }
 
+    /// Call the returned function when the playback worker exits. Dropping
+    /// it leaves the server running until the process exits or a client quits.
     pub fn serve(
         self,
         handler: impl Fn(Command) -> Result<String, String> + Send + 'static,
-    ) -> Result<(), String> {
-        let mut pipe = self.0;
-        thread::Builder::new()
+    ) -> Result<impl FnOnce() + Send, String> {
+        let Self(mut pipe, path) = self;
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = stopping.clone();
+        let server = thread::Builder::new()
             .name("vcat-ctl".into())
             .spawn(move || {
                 let handle = pipe.as_raw_handle();
-                loop {
+                while !stopping.load(Ordering::Acquire) {
                     // A client may connect between DisconnectNamedPipe and the next ConnectNamedPipe.
                     let connected = unsafe { ConnectNamedPipe(handle, null_mut()) } != 0
                         || io::Error::last_os_error().raw_os_error()
                             == Some(ERROR_PIPE_CONNECTED as i32);
+                    if stopping.load(Ordering::Acquire) {
+                        return;
+                    }
                     if connected && let Ok(request) = read_message(&mut pipe) {
                         let cmd = parse_command(&request);
                         let quitting = matches!(cmd, Ok(Command::Quit));
@@ -325,7 +336,8 @@ impl Listener {
                                 FlushFileBuffers(handle);
                             }
                         }
-                        if close {
+                        if close || stopping.load(Ordering::Acquire) {
+                            stopping.store(true, Ordering::Release);
                             // Drop the listener without making it available
                             // to a new client during the last UI refresh.
                             return;
@@ -337,7 +349,21 @@ impl Listener {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(move || {
+            if stop.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            // Wake a synchronous ConnectNamedPipe without issuing a command.
+            // A busy pipe finishes its in-flight reply and exits on its own.
+            if let Ok(wake) = OpenOptions::new()
+                .read(true)
+                .security_qos_flags(SECURITY_IDENTIFICATION)
+                .open(path)
+            {
+                drop(wake);
+                let _ = server.join();
+            }
+        })
     }
 }
 
@@ -348,11 +374,44 @@ pub fn serve(
     Listener::reserve(std::env::var_os("VCAT_INSTANCE").as_deref())?
         .ok_or("vcat pipe is already in use")?
         .serve(handler)
+        .map(drop)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retiring_a_player_preserves_an_in_flight_reply() {
+        use std::sync::mpsc;
+
+        let instance = Some(OsStr::new("retiring"));
+        let listener = Listener::reserve(instance).unwrap().unwrap();
+        let path = listener.1.clone();
+        let (ready, entered) = mpsc::channel();
+        let (finish, proceed) = mpsc::channel();
+        let stop = listener
+            .serve(move |cmd| {
+                assert_eq!(cmd, Command::Status);
+                ready.send(()).unwrap();
+                proceed.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok("finished".into())
+            })
+            .unwrap();
+        let mut client = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        write_message(&mut client, &Command::Status.request().unwrap()).unwrap();
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        stop();
+        finish.send(()).unwrap();
+        assert_eq!(read_message(&mut client).unwrap(), "+finished");
+        assert!(matches!(client.read(&mut [0]), Ok(0) | Err(_)));
+        drop(client);
+        assert!(Listener::reserve(instance).unwrap().is_some());
+    }
 
     #[test]
     fn named_pipes_isolate_instances_and_reject_invalid_names() {
