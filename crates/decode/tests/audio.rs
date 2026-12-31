@@ -1,10 +1,14 @@
-use std::{path::PathBuf, process::Command, ptr};
+use std::{collections::BTreeMap, path::PathBuf, process::Command, ptr};
 use vcat_decode::{AudioStream, Decoder};
 
 struct Clip(PathBuf);
 
 impl Clip {
     fn new(name: &str) -> Self {
+        Self::tracks(name, "pcm_s16le", "pcm_s16le")
+    }
+
+    fn tracks(name: &str, first: &str, second: &str) -> Self {
         let path = std::env::temp_dir().join(format!("vcat-{}-{name}.mkv", std::process::id()));
         let output = Command::new(env!("VCAT_TEST_FFMPEG"))
             .args([
@@ -32,16 +36,8 @@ impl Clip {
                 "sine=f=880:r=48000:d=3:samples_per_frame=960",
             ])
             .args([
-                "-map",
-                "0",
-                "-map",
-                "1",
-                "-map",
-                "2",
-                "-c:v",
-                "ffv1",
-                "-c:a",
-                "pcm_s16le",
+                "-map", "0", "-map", "1", "-map", "2", "-c:v", "ffv1", "-c:a:0", first, "-c:a:1",
+                second,
             ])
             .args(["-disposition:a:0", "0", "-disposition:a:1", "default"])
             .args([
@@ -89,6 +85,36 @@ fn frequency(data: &[f32]) -> f64 {
         .filter(|w| w[0] <= 0. && w[1] > 0.)
         .count();
     crossings as f64 * 48_000. / center.len() as f64
+}
+
+#[test]
+fn named_audio_decoder_follows_the_selected_track_through_seek_and_tempo() {
+    let clip = Clip::tracks("audio-rules", "pcm_s16le", "aac");
+    let open = |track, speed, decoder: &str| {
+        let rules = BTreeMap::from([("aac".into(), decoder.to_owned())]);
+        AudioStream::open_mask_with_options(&clip.0, 48_000, track, speed, 3, &rules)
+    };
+    let mut stream = open(None, 1.5, "aac_fixed").unwrap();
+    assert_eq!(stream.track(), 2);
+    assert_eq!(stream.codec_name(), "aac");
+    assert_eq!(stream.decoder_name(), "aac_fixed");
+    stream.seek(1_000_000).unwrap();
+    let samples = read_all(&mut stream);
+    assert!(samples.len().abs_diff(64_000) < 2000);
+    assert!((frequency(&samples) - 880.).abs() < 5.);
+    assert!(samples.iter().all(|v| v.is_finite()));
+    let first = open(Some(1), 1., "missing").unwrap();
+    assert_eq!(first.codec_name(), "pcm_s16le");
+    assert_eq!(first.decoder_name(), "pcm_s16le");
+    let default = AudioStream::open(&clip.0, 48_000, None, 1.).unwrap();
+    assert_eq!(
+        open(Some(2), 1., "auto").unwrap().decoder_name(),
+        default.decoder_name()
+    );
+    for bad in ["missing", "h264", "mp3float", "cpu", "gpu"] {
+        let error = open(Some(2), 1., bad).err().unwrap();
+        assert!(error.contains("aac") && error.contains(bad), "{error}");
+    }
 }
 
 #[test]

@@ -4,7 +4,7 @@
 pub mod subtitles;
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     ffi::{CStr, CString, c_char, c_int, c_void},
     path::Path,
     ptr, slice,
@@ -23,13 +23,26 @@ enum DecoderMode {
 }
 
 unsafe extern "C" {
+    fn vcat_next_decoder(
+        iter: *mut *mut c_void,
+        audio: c_int,
+        codec: *mut *const c_char,
+        decoder: *mut *const c_char,
+        hardware: *mut c_int,
+        software: *mut c_int,
+    ) -> c_int;
     fn vcat_probe(decoder: *mut *mut c_void, path: *const c_char) -> c_int;
+    fn vcat_select_audio(decoder: *mut c_void, track: *mut c_int) -> c_int;
+    fn vcat_codec_name(decoder: *mut c_void) -> *const c_char;
+    fn vcat_decoder_name(decoder: *mut c_void) -> *const c_char;
+    fn vcat_threads(decoder: *mut c_void) -> c_int;
     fn vcat_start(
         decoder: *mut c_void,
         device: *mut c_void,
         audio_rate: c_int,
-        track: *mut c_int,
         mode: DecoderMode,
+        requested: *const c_char,
+        threads: c_int,
         duration_us: *mut i64,
         fps: *mut f64,
     ) -> c_int;
@@ -103,6 +116,54 @@ fn check(code: c_int, operation: &str) -> Result<c_int, String> {
     Err(format!("{operation}: {reason} ({code})"))
 }
 
+/// An implementation registered by the linked FFmpeg build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecoderChoice {
+    /// Canonical codec descriptor, independent of the implementation.
+    pub codec: String,
+    pub decoder: String,
+    /// Supports the platform's surface path. Device and profile support may vary.
+    pub hardware: bool,
+    pub software: bool,
+}
+
+// SAFETY: callers pass only NUL-terminated names from the linked FFmpeg
+// libraries' static AVCodecDescriptor and AVCodec registries, never metadata.
+unsafe fn registry_name(name: *const c_char) -> &'static str {
+    unsafe { CStr::from_ptr(name) }
+        .to_str()
+        .unwrap_or("unknown")
+}
+
+/// Enumerate audio or video decoders on demand, without opening a device or file.
+pub fn decoder_choices(audio: bool) -> Vec<DecoderChoice> {
+    let mut choices = Vec::new();
+    let mut iter = ptr::null_mut();
+    loop {
+        let (mut codec, mut decoder) = (ptr::null(), ptr::null());
+        let (mut hardware, mut software) = (0, 0);
+        let found = unsafe {
+            vcat_next_decoder(
+                &mut iter,
+                audio.into(),
+                &mut codec,
+                &mut decoder,
+                &mut hardware,
+                &mut software,
+            )
+        };
+        if found == 0 {
+            return choices;
+        }
+        choices.push(DecoderChoice {
+            codec: unsafe { registry_name(codec) }.into(),
+            decoder: unsafe { registry_name(decoder) }.into(),
+            hardware: hardware != 0,
+            software: software != 0,
+        });
+    }
+}
+
 struct Input {
     raw: *mut c_void,
     track: c_int,
@@ -137,27 +198,61 @@ impl<'a> Source<'a> {
         self.path
     }
 
+    /// Canonical name of the best video stream selected during the probe.
+    pub fn video_codec(&self) -> Option<&'static str> {
+        self.input.codec_name()
+    }
+
     unsafe fn start(
         self,
         device: *mut c_void,
         rate: c_int,
         track: c_int,
         mode: DecoderMode,
+        rules: &BTreeMap<String, String>,
+        threads: u16,
     ) -> Result<Input, String> {
+        if threads > 32 {
+            return Err("Video decoder threads must be between 0 and 32".into());
+        }
         let mut input = self.input;
         input.track = track;
+        if rate != 0 {
+            let status = unsafe { vcat_select_audio(input.raw, &mut input.track) };
+            check(status, "Select audio").map_err(|e| format!("{}: {e}", self.path.display()))?;
+        }
+        let rule = if rules.is_empty() {
+            None
+        } else {
+            input
+                .codec_name()
+                .and_then(|codec| rules.get(codec))
+                .filter(|s| *s != "auto")
+        };
+        let requested = rule
+            .map(|s| CString::new(s.as_str()))
+            .transpose()
+            .map_err(|_| "NUL in decoder name")?;
         let status = unsafe {
             vcat_start(
                 input.raw,
                 device,
                 rate,
-                &mut input.track,
                 mode,
+                requested.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                threads.into(),
                 &mut input.duration_us,
                 &mut input.fps,
             )
         };
-        check(status, "Open media").map_err(|e| format!("{}: {e}", self.path.display()))?;
+        check(status, "Open media").map_err(|e| match rule {
+            Some(name) => format!(
+                "{}: decoder '{name}' for {}: {e}",
+                self.path.display(),
+                input.codec_name().unwrap_or("unknown")
+            ),
+            None => format!("{}: {e}", self.path.display()),
+        })?;
         Ok(input)
     }
 
@@ -166,15 +261,33 @@ impl<'a> Source<'a> {
     /// # Safety
     /// Same device requirements as [`Decoder::open`].
     pub unsafe fn video(self, device: *mut c_void) -> Result<Decoder, String> {
-        unsafe { self.video_with_mode(device, DecoderMode::Normal) }
+        unsafe { self.video_with_options(device, &BTreeMap::new(), 0) }
+    }
+
+    /// Apply a per-codec rule to playback. Missing or `auto` keeps FFmpeg's
+    /// default, `cpu` disables the device, `gpu` requests it when available,
+    /// and an implementation name selects that CPU decoder. Zero threads
+    /// leaves FFmpeg's default intact. Explicit CPU counts range from 1 to 32.
+    ///
+    /// # Safety
+    /// Same device requirements as [`Decoder::open`].
+    pub unsafe fn video_with_options(
+        self,
+        device: *mut c_void,
+        rules: &BTreeMap<String, String>,
+        threads: u16,
+    ) -> Result<Decoder, String> {
+        unsafe { self.video_with_mode(device, DecoderMode::Normal, rules, threads) }
     }
 
     unsafe fn video_with_mode(
         self,
         device: *mut c_void,
         mode: DecoderMode,
+        rules: &BTreeMap<String, String>,
+        threads: u16,
     ) -> Result<Decoder, String> {
-        let input = unsafe { self.start(device, 0, 0, mode) }?;
+        let input = unsafe { self.start(device, 0, 0, mode, rules, threads) }?;
         Ok(Decoder {
             input,
             seek_target: None,
@@ -183,6 +296,15 @@ impl<'a> Source<'a> {
 }
 
 impl Input {
+    fn codec_name(&self) -> Option<&'static str> {
+        let name = unsafe { vcat_codec_name(self.raw) };
+        (!name.is_null()).then(|| unsafe { registry_name(name) })
+    }
+
+    fn decoder_name(&self) -> &'static str {
+        unsafe { registry_name(vcat_decoder_name(self.raw)) }
+    }
+
     fn seek(&mut self, time_us: i64) -> Result<(), String> {
         check(unsafe { vcat_seek(self.raw, time_us.max(0)) }, "Seek")?;
         Ok(())
@@ -206,8 +328,15 @@ pub struct TimestampDecoder(Decoder);
 
 impl TimestampDecoder {
     pub fn open(path: &Path) -> Result<Self, String> {
-        unsafe { Source::probe(path)?.video_with_mode(ptr::null_mut(), DecoderMode::Index) }
-            .map(Self)
+        unsafe {
+            Source::probe(path)?.video_with_mode(
+                ptr::null_mut(),
+                DecoderMode::Index,
+                &BTreeMap::new(),
+                0,
+            )
+        }
+        .map(Self)
     }
 
     pub fn seek(&mut self, time_us: i64) -> Result<(), String> {
@@ -247,7 +376,27 @@ impl Decoder {
     /// Open a CPU decoder for on-demand previews. Request
     /// two threads to balance decoding speed and memory for queued frames.
     pub fn open_worker(path: &Path) -> Result<Self, String> {
-        unsafe { Source::probe(path)?.video_with_mode(ptr::null_mut(), DecoderMode::Worker) }
+        unsafe {
+            Source::probe(path)?.video_with_mode(
+                ptr::null_mut(),
+                DecoderMode::Worker,
+                &BTreeMap::new(),
+                0,
+            )
+        }
+    }
+
+    pub fn codec_name(&self) -> &'static str {
+        self.input.codec_name().unwrap_or("unknown")
+    }
+
+    pub fn decoder_name(&self) -> &'static str {
+        self.input.decoder_name()
+    }
+
+    /// Thread count reported by the open FFmpeg decoder context.
+    pub fn threads(&self) -> u16 {
+        unsafe { vcat_threads(self.input.raw) as u16 }
     }
 
     /// Decode one frame in presentation order, including delayed frames at EOF.
@@ -670,7 +819,7 @@ impl AudioDecoder {
 
     /// Select one available audio track by one-based number or use FFmpeg's default.
     pub fn open_track(path: &Path, sample_rate: u32, track: Option<usize>) -> Result<Self, String> {
-        Self::open_mask(path, sample_rate, track, 3)
+        Self::open_mask(path, sample_rate, track, 3, &BTreeMap::new())
     }
 
     fn open_mask(
@@ -678,6 +827,7 @@ impl AudioDecoder {
         sample_rate: u32,
         track: Option<usize>,
         mask: u32,
+        rules: &BTreeMap<String, String>,
     ) -> Result<Self, String> {
         if mask == 0 || mask > 0x3ffff || mask.count_ones() > 8 {
             return Err("Expected one to eight standard speaker positions".into());
@@ -692,7 +842,7 @@ impl AudioDecoder {
             .filter(|&r| r > 0)
             .ok_or("Invalid output sample rate")?;
         let input = unsafe {
-            Source::probe(path)?.start(ptr::null_mut(), rate, track, DecoderMode::Normal)
+            Source::probe(path)?.start(ptr::null_mut(), rate, track, DecoderMode::Normal, rules, 0)
         }?;
         Ok(Self {
             input,

@@ -14,6 +14,7 @@ typedef void VideoDevice;
 #endif
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
+#include <libavcodec/codec_desc.h>
 #include <libavutil/avstring.h>
 #include <libavutil/hwcontext.h>
 #ifdef _WIN32
@@ -30,6 +31,8 @@ enum { MAX_TRACKED_SURFACES = 20 };
 typedef struct Input {
     AVFormatContext *file;
     AVCodecContext *codec;
+    const AVCodec *preferred;
+    int video;
     AVStream *stream;
     AVPacket *packet;
     AVFrame *frame;
@@ -128,16 +131,72 @@ static int protect_device(ID3D11Device *device) {
 }
 #endif
 
-static AVBufferRef *wrap_device(VideoDevice *device, const AVCodec *codec) {
+static int supports_device(const AVCodec *codec) {
     for (int i = 0;; ++i) {
         const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
         if (!cfg)
-            return NULL;
+            return 0;
         if (cfg->device_type == VIDEO_DEVICE_TYPE &&
             cfg->pix_fmt == VIDEO_FORMAT &&
             (cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
-            break;
+            return 1;
     }
+}
+
+// Keep only implementations usable with our CPU output or native surface
+// path. Device-specific wrappers such as QSV and CUVID own a different path.
+static int compatible(const AVCodec *codec) {
+    return !(codec->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID |
+                                   AV_CODEC_CAP_EXPERIMENTAL));
+}
+
+static int software_decoder(const AVCodec *codec) {
+    // The native AV1 decoder parses the stream for hwaccels only. It does
+    // not advertise AV_CODEC_CAP_HARDWARE like standalone wrappers do.
+    return compatible(codec) && !(codec->id == AV_CODEC_ID_AV1 && !strcmp(codec->name, "av1"));
+}
+
+static int hardware_decoder(const AVCodec *codec) {
+    return codec->type == AVMEDIA_TYPE_VIDEO && compatible(codec) && supports_device(codec);
+}
+
+// Only search for alternatives on an explicit CPU/GPU request. For example,
+// AV1 defaults to libdav1d, while the native decoder can expose GPU surfaces.
+static const AVCodec *video_decoder(const AVCodec *preferred, int hardware) {
+    const AVCodec *c = preferred;
+    void *iter = NULL;
+    do {
+        if (c->id == preferred->id && av_codec_is_decoder(c) &&
+            (hardware ? hardware_decoder(c) : software_decoder(c)))
+            return c;
+    } while ((c = av_codec_iterate(&iter)));
+    return NULL;
+}
+
+int vcat_next_decoder(void **iter, int audio, const char **codec_name, const char **name,
+                      int *hardware, int *software) {
+    const AVCodec *c;
+    while ((c = av_codec_iterate(iter))) {
+        if (c->type != (audio ? AVMEDIA_TYPE_AUDIO : AVMEDIA_TYPE_VIDEO) ||
+            !av_codec_is_decoder(c))
+            continue;
+        const AVCodecDescriptor *desc = avcodec_descriptor_get(c->id);
+        if (!desc)
+            continue;
+        *hardware = hardware_decoder(c);
+        *software = software_decoder(c);
+        if (!*hardware && !*software)
+            continue;
+        *codec_name = desc->name;
+        *name = c->name;
+        return 1;
+    }
+    return 0;
+}
+
+static AVBufferRef *wrap_device(VideoDevice *device, const AVCodec *codec) {
+    if (!supports_device(codec))
+        return NULL;
 #ifdef _WIN32
     if (!protect_device(device))
         return NULL;
@@ -261,7 +320,8 @@ int vcat_playback_slots(const Input *d) {
 
 enum DecoderMode { DECODE_NORMAL, DECODE_WORKER, DECODE_INDEX };
 
-static int open_codec(Input *d, const AVCodec *codec, VideoDevice *device, enum DecoderMode mode) {
+static int open_codec(Input *d, const AVCodec *codec, VideoDevice *device,
+                      enum DecoderMode mode, int threads) {
     AVCodecContext *ctx = d->codec = avcodec_alloc_context3(codec);
     if (!ctx)
         return AVERROR(ENOMEM);
@@ -271,6 +331,8 @@ static int open_codec(Input *d, const AVCodec *codec, VideoDevice *device, enum 
     ctx->pkt_timebase = d->stream->time_base;
     if (mode != DECODE_NORMAL)
         ctx->thread_count = 2;
+    else if (threads)
+        ctx->thread_count = threads;
     // Keep actual decoder output order, including delayed and duplicate PTS.
     // Recent FFmpeg can omit pixel reconstruction while emitting metadata
     // for every picture. Older SDKs fall back to a full decode.
@@ -320,16 +382,19 @@ static int next_audio(AVFormatContext *file, int from, const AVCodec **codec) {
     return AVERROR_STREAM_NOT_FOUND;
 }
 
-static int select_audio(AVFormatContext *file, int video, int *track, const AVCodec **codec) {
+int vcat_select_audio(Input *d, int *track) {
+    AVFormatContext *file = d->file;
+    int video = d->video;
     int preferred = *track ? -1 : av_find_best_stream(file, AVMEDIA_TYPE_AUDIO, -1,
-                                                      video >= 0 ? video : -1, codec, 0);
+                                                      video >= 0 ? video : -1, &d->preferred, 0);
     int index = -1;
     for (int n = 1;; ++n) {
-        index = next_audio(file, index + 1, codec);
+        index = next_audio(file, index + 1, &d->preferred);
         if (index < 0)
             return index;
         if (n == *track || index == preferred || (!*track && preferred < 0)) {
             *track = n;
+            d->stream = file->streams[index];
             return index;
         }
     }
@@ -366,7 +431,7 @@ int vcat_audio_info(const Input *d, int from, const char **language, const char 
     const AVDictionaryEntry *label = av_dict_get(metadata, "title", NULL, 0);
     *language = lang ? lang->value : "";
     *title = label ? label->value : "";
-    *name = codec->name;
+    *name = avcodec_get_name(codec->id);
     return index + 1;
 }
 
@@ -407,18 +472,67 @@ int vcat_probe(Input **out, const char *path) {
     av_dict_free(&options);
     if (ret < 0)
         return ret;
-    return find_stream_info(d->file);
+    ret = find_stream_info(d->file);
+    if (ret < 0)
+        return ret;
+    // Cache the same selection used for playback and the audio time origin.
+    // A media file without video can still be opened for audio.
+    d->video = av_find_best_stream(d->file, AVMEDIA_TYPE_VIDEO, -1, -1, &d->preferred, 0);
+    if (d->video >= 0)
+        d->stream = d->file->streams[d->video];
+    return 0;
 }
 
-int vcat_start(Input *d, VideoDevice *device, int rate, int *track,
-               enum DecoderMode mode, int64_t *duration_us, double *fps) {
-    const AVCodec *codec = NULL;
-    int video = av_find_best_stream(d->file, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
-    int index = rate ? select_audio(d->file, video, track, &codec) : video;
-    if (index < 0)
-        return index;
-    AVStream *stream = d->stream = d->file->streams[index];
-    AVStream *origin = video >= 0 ? d->file->streams[video] : stream;
+// Only return names from FFmpeg's static descriptor and decoder registries.
+const char *vcat_codec_name(const Input *d) {
+    if (!d->stream)
+        return NULL;
+    const AVCodecDescriptor *desc = avcodec_descriptor_get(d->stream->codecpar->codec_id);
+    return desc ? desc->name : "unknown";
+}
+
+const char *vcat_decoder_name(const Input *d) {
+    return d->codec->codec->name;
+}
+
+int vcat_threads(const Input *d) {
+    return d->codec->thread_count;
+}
+
+static int read_packet(Input *d) {
+    for (;;) {
+        int ret = av_read_frame(d->file, d->packet);
+        if (ret < 0 || d->packet->stream_index == d->stream->index)
+            return ret;
+        av_packet_unref(d->packet);
+    }
+}
+
+int vcat_start(Input *d, VideoDevice *device, int rate, enum DecoderMode mode,
+               const char *requested, int threads, int64_t *duration_us, double *fps) {
+    AVStream *stream = d->stream;
+    if (!stream)
+        return d->video;
+    const AVCodec *cpu = d->preferred;
+    const AVCodec *codec = cpu;
+    if (!rate && requested && (!strcmp(requested, "cpu") || !strcmp(requested, "gpu"))) {
+        cpu = video_decoder(d->preferred, 0);
+        codec = device && !strcmp(requested, "gpu") ? video_decoder(d->preferred, 1) : NULL;
+        if (!codec) {
+            codec = cpu;
+            device = NULL;
+        }
+        if (!codec)
+            return AVERROR_DECODER_NOT_FOUND;
+    } else if (requested) {
+        cpu = avcodec_find_decoder_by_name(requested);
+        if (!cpu || cpu->id != stream->codecpar->codec_id ||
+            cpu->type != stream->codecpar->codec_type || !software_decoder(cpu))
+            return AVERROR_DECODER_NOT_FOUND;
+        codec = cpu;
+        device = NULL;
+    }
+    AVStream *origin = d->video >= 0 ? d->file->streams[d->video] : stream;
     if (origin->start_time != AV_NOPTS_VALUE)
         d->origin_us = av_rescale_q(origin->start_time, origin->time_base, AV_TIME_BASE_Q);
     else if (d->file->start_time != AV_NOPTS_VALUE)
@@ -443,13 +557,30 @@ int vcat_start(Input *d, VideoDevice *device, int rate, int *track,
     d->packet = av_packet_alloc();
     if (!d->frame || !d->packet)
         return AVERROR(ENOMEM);
-    int ret = open_codec(d, codec, device, mode);
-    if (ret < 0 && d->hardware) {
+    int ret = open_codec(d, codec, device, mode, threads);
+    // Hardware format negotiation happens on the first coded picture. When
+    // falling back requires a different implementation or thread count, keep
+    // that packet for the new context instead of seeking or probing again.
+    if (ret >= 0 && d->hardware && (codec != cpu || threads > 1)) {
+        ret = read_packet(d);
+        if (ret < 0)
+            return ret;
+        ret = avcodec_send_packet(d->codec, d->packet);
+        if (ret >= 0 && d->codec->pix_fmt == VIDEO_FORMAT) {
+            av_packet_unref(d->packet);
+            return 0;
+        }
+        d->primed = 1;
+        ret = AVERROR(ENOSYS);
+    }
+    if ((ret < 0 && d->hardware) || (codec != cpu && !d->hardware)) {
+        if (!cpu)
+            return AVERROR_DECODER_NOT_FOUND;
 #ifdef _WIN32
         release_surfaces(d, 1);
 #endif
         avcodec_free_context(&d->codec);
-        ret = open_codec(d, codec, NULL, mode);
+        ret = open_codec(d, cpu, NULL, mode, threads);
     }
     return ret;
 }
@@ -801,12 +932,7 @@ static int receive(Input *d, int64_t before_us) {
             d->primed = 0;
             ret = 0;
         } else {
-            for (;;) {
-                ret = av_read_frame(d->file, d->packet);
-                if (ret < 0 || d->packet->stream_index == d->stream->index)
-                    break;
-                av_packet_unref(d->packet);
-            }
+            ret = read_packet(d);
         }
         if (ret < 0 && ret != AVERROR_EOF)
             return ret;
