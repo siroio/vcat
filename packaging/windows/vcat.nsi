@@ -12,6 +12,12 @@ OutFile "${OUTPUT}"
 !include "${PAYLOAD}"
 
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\vcat"
+!define REGISTERED_APPS "Software\RegisteredApplications"
+!define APP_KEY "Software\io.github.siroio.vcat"
+!define CAPABILITIES "${APP_KEY}\Capabilities"
+!define PROGID "io.github.siroio.vcat.Video"
+!define VIDEO_KEY "Software\Classes\${PROGID}"
+!define OPEN_COMMAND '"$INSTDIR\vcat.exe" -- "%1"'
 !define MUI_ICON "assets\vcat.ico"
 !define MUI_UNICON "assets\vcat.ico"
 !define MUI_WELCOMEPAGE_TEXT "$(Welcome)"
@@ -42,6 +48,10 @@ LangString Conflict ${LANG_ENGLISH} "Another installation uses this location. Ch
 LangString Conflict ${LANG_JAPANESE} "同じ場所に既存のファイルがあります。$INSTDIR とスタートメニューの vcat ショートカットを確認してください。"
 LangString Failed ${LANG_ENGLISH} "Could not update vcat. Check write permissions and free space, then try again."
 LangString Failed ${LANG_JAPANESE} "vcat を変更できません。書き込み権限と空き容量を確認してから、もう一度お試しください。"
+LangString Description ${LANG_ENGLISH} "Play videos and inspect individual frames."
+LangString Description ${LANG_JAPANESE} "動画の再生とコマ送り・コマ戻しができます。"
+LangString Video ${LANG_ENGLISH} "Video"
+LangString Video ${LANG_JAPANESE} "動画"
 
 !macro Stop Message
     MessageBox MB_OK|MB_ICONSTOP "$(${Message})" /SD IDOK
@@ -98,6 +108,19 @@ FunctionEnd
     Delete "$INSTDIR${Dir}\${Name}"
 !macroend
 
+; Offer vcat in Settings and Open with. The extension default and Explorer's
+; UserChoice are the user's, even when upgrading a previous installation.
+!macro RegisterType Extension
+    WriteRegStr HKCU "${CAPABILITIES}\FileAssociations" "${Extension}" "${PROGID}"
+    WriteRegStr HKCU "Software\Classes\${Extension}\OpenWithProgids" "${PROGID}" ""
+!macroend
+
+!macro UnregisterType Extension
+    DeleteRegValue HKCU "Software\Classes\${Extension}\OpenWithProgids" "${PROGID}"
+    DeleteRegKey /ifempty HKCU "Software\Classes\${Extension}\OpenWithProgids"
+    DeleteRegKey /ifempty HKCU "Software\Classes\${Extension}"
+!macroend
+
 Section "vcat"
     ReadRegStr $1 HKCU "${UNINSTALL_KEY}" "InstallLocation"
     ${If} $1 != ""
@@ -110,6 +133,16 @@ Section "vcat"
     ${EndIf}
     !insertmacro CheckFile "" "" "Uninstall.exe"
     !insertmacro Payload CheckFile
+    ReadRegStr $0 HKCU "${REGISTERED_APPS}" "vcat"
+    ${If} $0 != ""
+    ${AndIf} $0 != "${CAPABILITIES}"
+        !insertmacro Stop Conflict
+    ${EndIf}
+    ReadRegStr $0 HKCU "${VIDEO_KEY}\shell\open\command" ""
+    ${If} $0 != ""
+    ${AndIf} $0 != '${OPEN_COMMAND}'
+        !insertmacro Stop Conflict
+    ${EndIf}
 
     ; Record ownership before extraction so a failed first install can be retried.
     ClearErrors
@@ -130,9 +163,18 @@ Section "vcat"
     WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" ${SIZE_KB}
     WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
     WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+    WriteRegStr HKCU "${VIDEO_KEY}" "" "$(Video)"
+    WriteRegStr HKCU "${VIDEO_KEY}\DefaultIcon" "" '"$INSTDIR\vcat.exe",0'
+    WriteRegStr HKCU "${VIDEO_KEY}\shell\open\command" "" '${OPEN_COMMAND}'
+    WriteRegStr HKCU "${CAPABILITIES}" "ApplicationName" "vcat"
+    WriteRegStr HKCU "${CAPABILITIES}" "ApplicationDescription" "$(Description)"
+    WriteRegStr HKCU "${CAPABILITIES}" "ApplicationIcon" '"$INSTDIR\vcat.exe",0'
+    !insertmacro VideoTypes RegisterType
+    WriteRegStr HKCU "${REGISTERED_APPS}" "vcat" "${CAPABILITIES}"
     ${If} ${Errors}
         !insertmacro Stop Failed
     ${EndIf}
+    System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)' ; SHCNE_ASSOCCHANGED
 SectionEnd
 
 Section "Uninstall"
@@ -156,6 +198,19 @@ Section "Uninstall"
     ${If} ${Errors}
         !insertmacro Stop Failed
     ${EndIf}
+    ReadRegStr $0 HKCU "${REGISTERED_APPS}" "vcat"
+    ${If} $0 == "${CAPABILITIES}"
+        DeleteRegValue HKCU "${REGISTERED_APPS}" "vcat"
+    ${EndIf}
+    ReadRegStr $0 HKCU "${VIDEO_KEY}\shell\open\command" ""
+    ${If} $0 == '${OPEN_COMMAND}'
+    ${OrIf} $0 == ""
+        !insertmacro VideoTypes UnregisterType
+        DeleteRegKey HKCU "${VIDEO_KEY}"
+        DeleteRegKey HKCU "${CAPABILITIES}"
+        DeleteRegKey /ifempty HKCU "${APP_KEY}"
+    ${EndIf}
+    System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
     ; Directory removal is deliberately non-recursive. Preserve all other files
     ; and the entire settings tree under Roaming AppData.
     !insertmacro RemoveEmptyNoticeDirectories

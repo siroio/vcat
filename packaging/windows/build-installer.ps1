@@ -25,6 +25,7 @@ function Assert-X64Binary([IO.FileInfo] $File) {
 function Get-VcatRuntime {
     Get-Item -LiteralPath 'target\release\vcat.exe'
     Get-Item -LiteralPath 'target\release\vcat-start.exe'
+    Get-Item -LiteralPath 'target\release\vcat.com'
     $dlls = Get-ChildItem -LiteralPath 'target\release' -File -Filter '*.dll'
     foreach ($name in 'avformat', 'avcodec', 'avfilter', 'avutil', 'swscale', 'swresample') {
         $matching = @($dlls | Where-Object { $_.Name -match "^$name-[0-9]+\.dll$" })
@@ -52,9 +53,6 @@ function Get-NsisCompiler([string] $Destination) {
 
 Push-Location -LiteralPath "$PSScriptRoot\..\.."
 try {
-    & rustc --edition=2024 -C opt-level=s -C panic=abort -C target-feature=+crt-static `
-        -C strip=symbols packaging/windows/start.rs -o target/release/vcat-start.exe
-    if ($LASTEXITCODE -ne 0) { throw 'Compiling the Start menu launcher failed.' }
     $runtime = @(Get-VcatRuntime)
     foreach ($file in $runtime) { Assert-X64Binary $file }
     $noticeRoot = Get-Item -LiteralPath 'target\notices'
@@ -70,7 +68,17 @@ try {
     try {
         # Generate one file list for installation and selective removal. Never glob
         # target/release or recursively remove directories on a user's machine.
+        # Use the same video types as Playlist::open.
+        $extensions = @(
+            'mkv mp4 mov m4v avi webm wmv flv 3gp 3g2 ts m2ts mts'
+            'm2v mpg mpeg vob ogv asf divx f4v mxf ivf rm rmvb'
+        ) -split ' '
         $payload = @(
+            '!macro VideoTypes Action'
+            foreach ($ext in $extensions) {
+                '  !insertmacro ${Action} ".' + $ext + '"'
+            }
+            '!macroend'
             '!macro Payload Action'
             foreach ($file in $runtime + $licenses) {
                 $source = [IO.Path]::GetRelativePath($root, $file.FullName)

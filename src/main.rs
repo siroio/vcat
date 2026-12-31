@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 // A detached player can outlive the editor that reads its stderr.
 // A broken diagnostic stream must not terminate the playback worker.
 macro_rules! diagnostic {
@@ -125,12 +127,25 @@ fn control(cmd: &Command) -> Result<String, String> {
     }
 }
 
+#[cfg(windows)]
+fn attach_terminal() {
+    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // Never allocate a console. Reuse the caller's terminal for CLI output.
+    // Editors can pass redirected stdio even when the parent has no console.
+    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
 fn run() -> Result<(), String> {
     let args = std::env::args_os().skip(1);
     let initial = if args.len() == 0 {
         None
     } else {
-        match parse_cli(args)? {
+        let cli = parse_cli(args)?;
+        #[cfg(windows)]
+        if !matches!(cli, Cli::Open(_)) {
+            attach_terminal();
+        }
+        match cli {
             Cli::Version => {
                 println!("vcat {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
@@ -164,6 +179,8 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(message) => {
+            #[cfg(windows)]
+            attach_terminal();
             diagnostic!("vcat: {message}");
             std::process::ExitCode::FAILURE
         }
