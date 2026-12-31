@@ -11,6 +11,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 45
     env:
+      VCAT_REQUIRE_METAL: "1"
       CARGO_INCREMENTAL: "0"
       CARGO_TERM_COLOR: never
       MACOSX_DEPLOYMENT_TARGET: "15.0"
@@ -41,7 +42,13 @@ jobs:
           echo "FFMPEG_DIR=$(brew --prefix ffmpeg@8)" >> "$GITHUB_ENV"
           echo "LIBASS_DIR=$(brew --prefix libass)" >> "$GITHUB_ENV"
           echo "$(brew --prefix ffmpeg@8)/bin" >> "$GITHUB_PATH"
+      - name: Exercise Metal, Core Video and HDR output
+        run: cargo test --locked -p vcat-render -- --nocapture --test-threads=1
+      - name: Verify hardware decoding and Main 10 pixel buffers
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vcat-decode --test decode --test hdr --no-fail-fast -- --ignored --test-threads=1
       - name: Test FFmpeg and automatic VideoToolbox fallback
+        if: ${{ !cancelled() }}
         run: |
           ffmpeg -hide_banner -version
-          cargo test --locked -p vcat-decode -- --test-threads=1
+          cargo test --locked -p vcat-decode --no-fail-fast -- --test-threads=1

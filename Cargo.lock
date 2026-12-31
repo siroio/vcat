@@ -4904,6 +4904,7 @@ dependencies = [
  "gpui_platform",
  "mlua",
  "raw-window-handle",
+ "url",
  "vcat-controls",
  "vcat-decode",
  "vcat-render",
@@ -4930,6 +4931,7 @@ dependencies = [
 name = "vcat-render"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "find-msvc-tools",
  "png",
  "windows 0.62.2",
