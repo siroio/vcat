@@ -627,6 +627,33 @@ fn automatic_decode_preserves_reordered_timestamps_and_forced_cpu() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn automatic_decode_falls_back_for_h264_444() {
+    // H.264 is eligible for VideoToolbox, but this stream cannot use
+    // the renderer's NV12 or P010 path. Keep its chroma on the CPU.
+    let clip = Clip::generate(
+        "h264-444.mp4",
+        &[
+            "-i",
+            "testsrc2=s=128x72:r=25:d=0.2,format=yuv444p",
+            "-c:v",
+            H264,
+            "-pix_fmt",
+            "yuv444p",
+        ],
+    );
+    // SAFETY: on macOS a non-null token only requests VideoToolbox.
+    let mut d = unsafe { Decoder::open(&clip.0, ptr::dangling_mut()) }.unwrap();
+    for i in 0..5 {
+        let f = d.next_frame().unwrap().unwrap();
+        assert_eq!(f.pts_us, i * 40_000);
+        assert!(!d.hardware() && !f.has_surface());
+        assert_eq!(f.bgra().unwrap().len(), 128 * 72 * 4);
+    }
+    assert!(d.next_frame().unwrap().is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 #[ignore = "requires VideoToolbox H.264 decoding on a Mac"]
 fn videotoolbox_surfaces_outlive_decoder() {
     use std::ffi::c_void;
