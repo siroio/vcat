@@ -265,7 +265,14 @@ pub fn try_send(cmd: &Command) -> Result<Option<String>, String> {
     write_message(&mut pipe, &request).map_err(|e| e.to_string())?;
     let response = read_message(&mut pipe).map_err(|e| e.to_string())?;
     match response.split_at_checked(1) {
-        Some(("+", value)) => Ok(Some(value.into())),
+        Some(("+", value)) => {
+            if matches!(cmd, Command::Quit) {
+                // The server closes after flushing this reply. Wait for
+                // EOF so the next launch cannot reach a retiring player.
+                let _ = pipe.read(&mut [0]);
+            }
+            Ok(Some(value.into()))
+        }
         Some(("-", msg)) => Err(msg.into()),
         _ => Err("invalid vcat response".into()),
     }
@@ -304,7 +311,11 @@ impl Listener {
                         || io::Error::last_os_error().raw_os_error()
                             == Some(ERROR_PIPE_CONNECTED as i32);
                     if connected && let Ok(request) = read_message(&mut pipe) {
-                        let response = match parse_command(&request).and_then(&handler) {
+                        let cmd = parse_command(&request);
+                        let quitting = matches!(cmd, Ok(Command::Quit));
+                        let result = cmd.and_then(&handler);
+                        let close = quitting && result.is_ok();
+                        let response = match result {
                             Ok(value) => format!("+{value}"),
                             Err(msg) => format!("-{msg}"),
                         };
@@ -313,6 +324,11 @@ impl Listener {
                             unsafe {
                                 FlushFileBuffers(handle);
                             }
+                        }
+                        if close {
+                            // Drop the listener without making it available
+                            // to a new client during the last UI refresh.
+                            return;
                         }
                     }
                     unsafe {
@@ -441,7 +457,7 @@ mod tests {
             Command::Open(p) => Ok(p.to_string_lossy().into_owned()),
             Command::Seek(t) => Ok(t.to_string()),
             Command::Plugin(name) => Ok(name),
-            Command::Play => Ok(String::new()),
+            Command::Play | Command::Quit => Ok(String::new()),
             Command::Volume(n) => Ok(format!("volume {n}")),
             Command::VolumeUp => Ok("volume-up".into()),
             Command::VolumeDown => Ok("volume-down".into()),
@@ -485,5 +501,15 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&child.stdout)
         );
+        // A successful quit must free the name even if the old process
+        // has not finished tearing down its window and GPU resources yet.
+        for _ in 0..12 {
+            send(&Command::Quit).unwrap();
+            serve(|cmd| match cmd {
+                Command::Quit => Ok(String::new()),
+                _ => Err("unsupported".into()),
+            })
+            .unwrap();
+        }
     }
 }
