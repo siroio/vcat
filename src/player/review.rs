@@ -125,7 +125,7 @@ fn frame_stamp(movie: &Movie, map: &FrameIndex, n: u64) -> Option<(i64, usize)> 
     Some((us, (n - start) as usize))
 }
 
-fn output_name(path: &Path, us: i64, k: usize) -> Result<PathBuf, String> {
+fn output_names(path: &Path, us: i64, k: usize) -> Result<impl Iterator<Item = PathBuf>, String> {
     let stem = path
         .file_stem()
         .ok_or("video has no file name")?
@@ -141,18 +141,13 @@ fn output_name(path: &Path, us: i64, k: usize) -> Result<PathBuf, String> {
         t % 1_000_000,
         k + 1
     );
-    for i in 0..10000 {
-        let name = if i == 0 {
-            format!("{base}.png")
+    Ok((0..10000).map(move |i| {
+        if i == 0 {
+            dir.join(format!("{base}.png"))
         } else {
-            format!("{base}-{i}.png")
-        };
-        let dest = dir.join(name);
-        if !dest.try_exists().map_err(|e| e.to_string())? {
-            return Ok(dest);
+            dir.join(format!("{base}-{i}.png"))
         }
-    }
-    Err("no free PNG filename".into())
+    }))
 }
 
 impl Player {
@@ -585,19 +580,20 @@ impl Player {
                 return self.execute(Command::Seek(us));
             }
             SaveFrame(output) => {
-                let path = match output {
-                    Some(p) => p,
-                    None => {
-                        output_name(self.playlist.as_ref().unwrap().current(), time, occurrence)?
+                let display = self.display.as_ref().ok_or("no display")?;
+                let path = if let Some(path) = output {
+                    if !path
+                        .extension()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("png"))
+                    {
+                        return Err("snapshot requires a .png path".into());
                     }
+                    display.save_png(&path)?;
+                    path
+                } else {
+                    let file = self.playlist.as_ref().unwrap().current();
+                    display.save_png_first_available(output_names(file, time, occurrence)?)?
                 };
-                if !path
-                    .extension()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("png"))
-                {
-                    return Err("snapshot requires a .png path".into());
-                }
-                self.display.as_ref().ok_or("no display")?.save_png(&path)?;
                 self.note(format!(
                     "PNG 保存   {}",
                     path.file_name().unwrap_or_default().to_string_lossy()

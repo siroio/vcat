@@ -251,6 +251,12 @@ fn paused_redraw_and_source_png_preserve_display_and_pixels() -> Result<(), Stri
     p.save_png(&path)?;
     let collision = p.save_png(&path);
     let bytes = std::fs::read(&path).unwrap();
+    let second = path.with_extension("second.png");
+    let chosen = p.save_png_first_available([path.clone(), second.clone()])?;
+    assert_eq!(chosen, second);
+    assert_eq!(std::fs::read(&second).unwrap(), bytes);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    std::fs::remove_file(second).unwrap();
     std::fs::remove_file(&path).unwrap();
     assert!(collision.is_err());
     assert_eq!(p.gpu.view, View::new(2.0, -1.0, 1.0));

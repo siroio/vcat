@@ -163,7 +163,15 @@ fn simultaneous_opens_forward_to_one_player() {
     assert_eq!(f.ctl("shared", &["get", "state"]), "paused");
     assert_eq!(f.ctl("shared", &["get", "frame"]), "3");
     f.ctl("shared", &["quit"]);
+    // Reuse the name before waiting for the previous process to exit.
+    let mut next = Process::start(&mut f.vcat("shared"));
     owner.finish();
+    until("replacement player", || {
+        assert!(!next.exited());
+        (f.request("shared", &["get", "state"]).as_deref() == Some("idle")).then_some(())
+    });
+    f.ctl("shared", &["quit"]);
+    next.finish();
 }
 
 #[test]
@@ -178,6 +186,24 @@ fn distinct_instances_keep_independent_playheads_and_lifetimes() {
             (f.request(name, &["get", "state"]).as_deref() == Some("paused")).then_some(())
         });
     }
+    // Both windows start on the same picture, with the same default name.
+    let export = |name| PathBuf::from(f.ctl(name, &["snapshot"]));
+    let (left, right) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| export("review"));
+        let b = export("Review");
+        (a.join().unwrap(), b)
+    });
+    let folder = f.dir.join("vcat-frames");
+    assert_eq!(left.parent(), Some(folder.as_path()));
+    assert_eq!(right.parent(), Some(folder.as_path()));
+    assert_ne!(left, right);
+    let png = fs::read(&left).unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(png, fs::read(&right).unwrap());
+    fs::remove_file(left).unwrap();
+    fs::remove_file(right).unwrap();
+    fs::remove_dir(folder).unwrap();
+
     f.ctl("review", &["frame-step", "8"]);
     f.ctl("Review", &["frame-step", "3"]);
     assert_eq!(f.ctl("review", &["get", "frame"]), "9");

@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File},
-    io::{BufWriter, Write},
-    path::Path,
+    io::{BufWriter, ErrorKind, Write},
+    path::{Path, PathBuf},
 };
 use windows::{
     Win32::{
@@ -29,13 +29,33 @@ impl Presenter {
     /// Save the current picture at its original pixel dimensions as an SDR PNG.
     /// Excludes zoom, bars, subtitles and UI. Never replaces an existing file.
     pub fn save_png(&self, path: &Path) -> Result<(), String> {
+        self.save_png_first_available([path.to_owned()]).map(drop)
+    }
+
+    /// Capture once. Atomically reserve a name even if several players
+    /// are exporting the same picture to the same directory.
+    pub fn save_png_first_available(
+        &self,
+        paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<PathBuf, String> {
         let image = self.capture()?;
-        let file = File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        image.write_png(BufWriter::new(file)).map_err(|e| {
-            // Only remove our own incomplete file after the writer has closed.
-            let _ = fs::remove_file(path);
-            format!("PNG export to {}: {e}", path.display())
-        })
+        let mut paths = paths.into_iter().peekable();
+        while let Some(path) = paths.next() {
+            let file = match File::create_new(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && paths.peek().is_some() => {
+                    continue;
+                }
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            };
+            image.write_png(BufWriter::new(file)).map_err(|e| {
+                // Only remove our own incomplete file after the writer has closed.
+                let _ = fs::remove_file(&path);
+                format!("PNG export to {}: {e}", path.display())
+            })?;
+            return Ok(path);
+        }
+        Err("no PNG filename supplied".into())
     }
 
     /// Copy the same full-resolution SDR picture to the Windows clipboard.
