@@ -129,6 +129,29 @@ fn ass_styles_motion_japanese_and_reverse_seek() -> Result<(), String> {
 }
 
 #[test]
+fn inline_ass_fonts_do_not_swallow_events() -> Result<(), String> {
+    let path = std::env::temp_dir().join(format!("vcat-fonts-{}.ass", std::process::id()));
+    // A bad font attachment should not hide a vector drawing in [Events].
+    let fonts = "[Fonts]\nfontname: broken.ttf\n!!!!\n";
+    for text in [
+        format!("{ASS}{fonts}"),
+        ASS.replace("[Events]", &format!("{fonts}[Events]")),
+    ] {
+        fs::write(&path, text).unwrap();
+        let mut reader = Input::sidecar(&path)?;
+        let header = reader.ass_header()?.unwrap();
+        let Some(Event::Cue(cue)) = reader.read()? else {
+            panic!("missing drawing");
+        };
+        let script = Arc::new(header.script(&[cue])?);
+        let mut renderer = AssRenderer::new(script, (320, 180))?;
+        assert_red_square(&renderer.render(250_000)?.unwrap(), 10);
+    }
+    fs::remove_file(path).unwrap();
+    Ok(())
+}
+
+#[test]
 fn legacy_ssa_preserves_v4_styles() -> Result<(), String> {
     let path = std::env::temp_dir().join(format!("vcat 旧字幕-{}.ssa", std::process::id()));
     fs::write(&path, r#"[Script Info]
