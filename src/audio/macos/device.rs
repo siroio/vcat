@@ -3,7 +3,11 @@ use super::{AudioError, Mix, check};
 use std::{ffi::c_void, ptr};
 
 const SYSTEM: u32 = 1; // kAudioObjectSystemObject
-pub(super) const BITMAP: u32 = 1 << 16; // kAudioChannelLayoutTag_UseChannelBitmap
+const BITMAP: u32 = 1 << 16; // kAudioChannelLayoutTag_UseChannelBitmap
+const MPEG_5_1_A: u32 = (121 << 16) | 6; // L R C LFE Ls Rs
+const WAVE_5_1_B: u32 = (187 << 16) | 6; // L R C LFE Rls Rrs
+const MPEG_7_1_C: u32 = (128 << 16) | 8; // L R C LFE Ls Rs Rls Rrs
+const WAVE_7_1: u32 = (189 << 16) | 8; // L R C LFE Rls Rrs Ls Rs
 const UID: Address = Address::global(b"uid ");
 const NAME: Address = Address::global(b"lnam");
 const DEVICES: Address = Address::global(b"dev#");
@@ -53,7 +57,7 @@ unsafe extern "C" {
         spec_size: u32,
         spec: &u32,
         size: &mut u32,
-        bitmap: &mut u32,
+        data: *mut c_void,
     ) -> i32;
 }
 
@@ -293,33 +297,62 @@ fn channel_count(id: u32) -> Option<u16> {
     n.try_into().ok()
 }
 
+// FFmpeg emits channels in increasing mask order. On 7.1, that puts the
+// rear pair before the side pair, the reverse of AudioUnit / MPEG 7.1 C.
+pub(super) fn queue_layout(mask: u32) -> (u32, u32) {
+    match mask {
+        0x60f => (MPEG_5_1_A, 0),
+        0x3f => (WAVE_5_1_B, 0),
+        0x63f => (WAVE_7_1, 0),
+        _ => (BITMAP, mask),
+    }
+}
+
 fn speaker_mask(layout: &[u32]) -> Option<u32> {
     let &[tag, bitmap, n, ref desc @ ..] = layout else {
         return None;
     };
     match tag {
+        MPEG_5_1_A => Some(0x60f),
+        WAVE_5_1_B => Some(0x3f),
+        MPEG_7_1_C | WAVE_7_1 => Some(0x63f),
         BITMAP => Some(bitmap),
         0 => {
-            // Each AudioChannelDescription is five words. The first 18
-            // position labels map one-to-one onto the standard bitmap.
+            // Each AudioChannelDescription is five words. Core Audio has
+            // explicit rear labels 33/34 outside its 32-bit channel bitmap.
             if n > 8 || desc.len() < n as usize * 5 {
                 return None;
             }
             let mut mask = 0u32;
+            let mut rear = 0u32;
             for ch in desc.as_chunks::<5>().0.iter().take(n as usize) {
                 match ch[0] {
                     1..=18 => mask |= 1 << (ch[0] - 1),
+                    33 => rear |= 0x10,
+                    34 => rear |= 0x20,
                     _ => return None,
                 }
+            }
+            // In a 5.1 or 7.1 description Ls/Rs (5/6) are the side
+            // channels. Reserve FFmpeg's back slots for Rls/Rrs (33/34).
+            if rear != 0 || mask == 0x3f {
+                let sides = (mask & 0x30) << 5;
+                mask = (mask & !0x30) | sides | rear;
             }
             (mask.count_ones() == n).then_some(mask)
         }
         _ => {
             let mut size = 4;
-            let mut bits = 0;
+            let mut bits = 0u32;
             // SAFETY: BitmapForLayoutTag takes a layout tag and returns a UInt32.
             let result = unsafe {
-                AudioFormatGetProperty(u32::from_be_bytes(*b"bmtg"), 4, &tag, &mut size, &mut bits)
+                AudioFormatGetProperty(
+                    u32::from_be_bytes(*b"bmtg"),
+                    4,
+                    &tag,
+                    &mut size,
+                    ptr::from_mut(&mut bits).cast(),
+                )
             };
             (result == 0 && size == 4).then_some(bits)
         }
@@ -329,6 +362,56 @@ fn speaker_mask(layout: &[u32]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_audio_confirms_each_output_tag_matches_ffmpeg_sample_order() {
+        // kAudioFormatProperty_ChannelLayoutForTag works without a device.
+        for (mask, labels) in [
+            (0x60f, &[1, 2, 3, 4, 5, 6][..]),
+            (0x3f, &[1, 2, 3, 4, 33, 34]),
+            (0x63f, &[1, 2, 3, 4, 33, 34, 5, 6]),
+        ] {
+            let (tag, _) = queue_layout(mask);
+            let mut layout = [0u32; 3 + 8 * 5];
+            let mut bytes = size_of_val(&layout) as u32;
+            // SAFETY: a 3-word header and space for 8 channel descriptions.
+            let status = unsafe {
+                AudioFormatGetProperty(
+                    u32::from_be_bytes(*b"cmpl"),
+                    4,
+                    &tag,
+                    &mut bytes,
+                    layout.as_mut_ptr().cast(),
+                )
+            };
+            assert_eq!(status, 0, "Core Audio rejected tag {tag:#x}");
+            assert_eq!(layout[2] as usize, labels.len());
+            for (i, &label) in labels.iter().enumerate() {
+                assert_eq!(layout[3 + i * 5], label, "tag {tag:#x}, channel {i}");
+            }
+            assert_eq!(speaker_mask(&layout), Some(mask));
+        }
+    }
+
+    #[test]
+    fn surround_layouts_keep_side_and_rear_channels_in_ffmpeg_order() {
+        for (labels, mask, tag) in [
+            (&[1, 2, 3, 4, 5, 6][..], 0x60f, MPEG_5_1_A),
+            (&[1, 2, 3, 4, 33, 34], 0x3f, WAVE_5_1_B),
+            (&[1, 2, 3, 4, 5, 6, 33, 34], 0x63f, WAVE_7_1),
+            (&[1, 2, 3, 4, 33, 34, 5, 6], 0x63f, WAVE_7_1),
+        ] {
+            let mut layout = vec![0, 0, labels.len() as u32];
+            for &label in labels {
+                layout.extend([label, 0, 0, 0, 0]);
+            }
+            assert_eq!(speaker_mask(&layout), Some(mask));
+            assert_eq!(queue_layout(mask), (tag, 0));
+            assert_eq!(speaker_mask(&[tag, 0, 0]), Some(mask));
+        }
+        assert_eq!(speaker_mask(&[MPEG_7_1_C, 0, 0]), Some(0x63f));
+        assert_eq!(queue_layout(0x107), (BITMAP, 0x107));
+    }
 
     #[test]
     fn native_layouts_reject_ambiguous_or_truncated_channel_descriptions() {

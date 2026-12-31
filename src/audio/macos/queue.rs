@@ -1,7 +1,7 @@
 //! Playback queue. Only the worker touches PCM, FFmpeg and Core Audio control calls.
 use super::{
     AudioError, Mix, check,
-    device::{BITMAP, Device},
+    device::{Device, queue_layout},
 };
 use crate::audio::timeline::BUFFER_COUNT;
 use std::{
@@ -159,11 +159,12 @@ impl Queue {
         queue.set_property(b"aqcd", &device.uid())?;
         if !matches!(mix.mask, 3 | 4) {
             // sizeof(AudioChannelLayout) includes one unused description.
+            let (tag, bitmap) = queue_layout(mix.mask);
             queue.set_property(
                 b"aqcl",
                 &Layout {
-                    tag: BITMAP,
-                    bitmap: mix.mask,
+                    tag,
+                    bitmap,
                     descriptions: 0,
                     first_description: [0; 5],
                 },
