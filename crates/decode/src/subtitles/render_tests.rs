@@ -43,6 +43,31 @@ fn mux(path: &Path, sidecar: &Path, codec: &str) {
     );
 }
 
+// The square's nominal alpha is 127. libass can spread one alpha unit
+// onto neighbouring pixels, so test its exact footprint at half coverage.
+fn assert_red_square(image: &Image, left: u32) {
+    let (width, height) = image.size;
+    assert!((50..=52).contains(&width) && (50..=52).contains(&height));
+    let mut covered = 0;
+    for (i, &[b, g, r, a]) in image.pixels.as_chunks::<4>().0.iter().enumerate() {
+        if a < 64 {
+            continue;
+        }
+        let x = image.origin.0 + i as u32 % width;
+        let y = image.origin.1 + i as u32 / width;
+        assert!(
+            (left..left + 50).contains(&x) && (10..60).contains(&y),
+            "({x}, {y})"
+        );
+        assert!(r >= a - 2 && g < 10 && b < 10);
+        if x == left + 25 && y == 35 {
+            assert!((125..=128).contains(&a));
+        }
+        covered += 1;
+    }
+    assert_eq!(covered, 50 * 50);
+}
+
 #[test]
 fn ass_styles_motion_japanese_and_reverse_seek() -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!("vcat ASS-{}", std::process::id()));
@@ -70,12 +95,9 @@ fn ass_styles_motion_japanese_and_reverse_seek() -> Result<(), String> {
         let mut renderer = AssRenderer::new(Arc::new(header.script(&cues)?), canvas)?;
         assert!(renderer.render(249_999)?.is_none());
         let start = renderer.render(250_000)?.unwrap();
-        assert_eq!(start.origin, (10, 10));
-        assert_eq!(start.size, (50, 50));
-        let [b, g, r, a] = start.pixels.as_chunks::<4>().0[600];
-        assert!((125..=128).contains(&a) && r > 110 && g < 10 && b < 10);
+        assert_red_square(&start, 10);
         let middle = renderer.render(750_000)?.unwrap();
-        assert_eq!(middle.origin, (60, 10));
+        assert_red_square(&middle, 60);
         let kanji = renderer.render(1_250_000)?.unwrap();
         assert!((60..80).contains(&kanji.origin.0) && kanji.size.0 > 35);
         assert!(
@@ -97,8 +119,7 @@ fn ass_styles_motion_japanese_and_reverse_seek() -> Result<(), String> {
         cues[1].start_us = 1_253_000;
         renderer.update(Arc::new(header.script(&cues)?), canvas)?;
         let edge = renderer.render(1_252_999)?.unwrap();
-        // Subpixel motion may partially cover one extra column.
-        assert!(matches!(edge.size, (50 | 51, 50)));
+        assert_red_square(&edge, 109);
         assert!(edge.pixels.as_chunks::<4>().0.iter().all(|p| p[1] < 10));
         assert_eq!(renderer.render(1_253_000)?.unwrap().pixels, kanji.pixels);
         assert_eq!(renderer.render(1_252_999)?.unwrap().pixels, edge.pixels);
