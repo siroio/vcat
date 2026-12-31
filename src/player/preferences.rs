@@ -28,8 +28,20 @@ impl Player {
             return Err(err);
         }
         self.review.map.set_persistent(self.config.resume);
-        self.baseline = self.config.clone();
-        self.saved = true;
+        // Switching profiles keeps the live Lua VMs. Their global edits still
+        // need an explicit save, even after applying another profile.
+        let mut baseline = self.config.clone();
+        if baseline.plugins != self.baseline.plugins
+            || baseline.plugin_options != self.baseline.plugin_options
+        {
+            let target = Arc::make_mut(&mut baseline);
+            target.plugins.clone_from(&self.baseline.plugins);
+            target
+                .plugin_options
+                .clone_from(&self.baseline.plugin_options);
+        }
+        self.baseline = baseline;
+        self.saved = self.config == self.baseline;
         Ok(())
     }
 

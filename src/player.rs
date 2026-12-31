@@ -57,6 +57,7 @@ pub struct Snapshot {
     pub audio_format: (usize, u32),
     pub peaks: [f32; 2],
     pub settings: Option<Arc<Config>>,
+    pub scripts: Option<Arc<crate::plugins::Scripts>>,
     pub dirty: bool,
     pub saved: bool,
     pub panel_request: (u64, Option<usize>),
@@ -94,6 +95,7 @@ impl Snapshot {
         Ok(match key {
             "profile" => cfg.profile.clone(),
             "profiles" => cfg.profiles.join("\n"),
+            "plugins" => cfg.plugins.join("\n"),
             "keybinds" | "mouse" => {
                 let device = if key == "mouse" {
                     vcat_controls::Device::Mouse
@@ -634,6 +636,7 @@ impl Player {
             muted: self.config.muted,
             repeat: self.config.repeat,
             settings: Some(self.config.clone()),
+            scripts: self.plugins.scripts.clone(),
             dirty: self.config != self.baseline,
             playlist: self.playlist.clone(),
             dock: self.dock,
@@ -1212,6 +1215,14 @@ impl Player {
                     answer = self.execute(cmd)?;
                 }
                 return Ok(answer);
+            }
+            EnablePlugin(name, enable) => {
+                self.plugins
+                    .set_enabled(Arc::make_mut(&mut self.config), name, enable)?
+            }
+            PluginOption(name, key, value) => {
+                self.plugins
+                    .set_option(Arc::make_mut(&mut self.config), name, key, value)?
             }
             ReloadPlugins => {
                 self.plugins.reload(&self.config)?;

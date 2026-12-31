@@ -2,14 +2,15 @@
 use std::{
     collections::BTreeMap,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use mlua::{
     ChunkMode, Error, Function, HookTriggers, Lua, LuaOptions, StdLib, Table, Value, VmState,
 };
-use vcat_controls::{Command, Config, parse_command};
+use vcat_controls::{Command, Config, PluginValue, parse_command, plugin_name};
 
 use crate::player::Snapshot;
 
@@ -17,9 +18,35 @@ use crate::player::Snapshot;
 pub struct Plugins {
     commands: BTreeMap<String, Callback>,
     events: Vec<(String, Callback)>,
+    pub scripts: Option<Arc<Scripts>>,
+}
+
+/// Only metadata crosses to the UI. Never create a Lua VM to discover files.
+pub type Scripts = BTreeMap<String, Result<Script, String>>;
+
+#[derive(Clone, PartialEq)]
+pub struct Script {
+    pub defaults: BTreeMap<String, PluginValue>,
+    pub labels: BTreeMap<String, String>,
+    pub commands: Vec<String>,
+}
+
+impl Script {
+    pub fn value<'a>(
+        name: &str,
+        key: &str,
+        default: &'a PluginValue,
+        cfg: Option<&'a Config>,
+    ) -> &'a PluginValue {
+        cfg.and_then(|c| c.plugin_options.get(name)?.get(key))
+            // An older version of a script may have used a different type.
+            .filter(|v| std::mem::discriminant(*v) == std::mem::discriminant(default))
+            .unwrap_or(default)
+    }
 }
 
 struct Callback {
+    owner: String,
     lua: Lua,
     function: Function,
 }
@@ -39,8 +66,27 @@ fn limit(lua: &Lua) -> mlua::Result<()> {
 }
 
 impl Callback {
-    fn call(&self, state: &Snapshot, arg: Option<&str>) -> mlua::Result<Value> {
+    fn call(
+        &self,
+        state: &Snapshot,
+        arg: Option<&str>,
+        scripts: Option<&Scripts>,
+    ) -> mlua::Result<Value> {
         let t = self.lua.create_table()?;
+        if let Some(Ok(script)) = scripts.and_then(|s| s.get(&self.owner))
+            && !script.defaults.is_empty()
+        {
+            let options = self.lua.create_table()?;
+            for (key, default) in &script.defaults {
+                let value = Script::value(&self.owner, key, default, state.settings.as_deref());
+                match value {
+                    PluginValue::Boolean(v) => options.set(key.as_str(), *v)?,
+                    PluginValue::Integer(v) => options.set(key.as_str(), *v)?,
+                    PluginValue::Text(v) => options.set(key.as_str(), v.as_str())?,
+                }
+            }
+            t.set("options", options)?;
+        }
         t.set("file", state.file.as_str())?;
         t.set("width", state.size.0)?;
         t.set("height", state.size.1)?;
@@ -168,14 +214,25 @@ impl Callback {
 }
 
 impl Plugins {
+    pub fn directory() -> Result<PathBuf, String> {
+        Config::path()
+            .map(|path| path.with_file_name("plugins"))
+            .ok_or_else(|| "設定フォルダーが見つかりません".into())
+    }
+
+    fn catalog(&mut self) -> &mut Scripts {
+        Arc::make_mut(self.scripts.get_or_insert_with(Arc::default))
+    }
+
     pub fn load(config: &Config) -> Self {
         let mut plugins = Self::default();
-        if let Some(path) = Config::path() {
-            let dir = path.with_file_name("plugins");
+        if !config.plugins.is_empty()
+            && let Ok(dir) = Self::directory()
+        {
             for name in &config.plugins {
-                let file = dir.join(format!("{name}.lua"));
-                if let Err(err) = plugins.add(&file) {
-                    diagnostic!("{}: {err}", file.display());
+                if let Err(err) = plugins.add(&dir, name) {
+                    diagnostic!("{err}");
+                    plugins.catalog().insert(name.clone(), Err(err));
                 }
             }
         }
@@ -184,15 +241,10 @@ impl Plugins {
 
     /// Replace all active VMs only after the last script has been checked.
     pub fn reload(&mut self, config: &Config) -> Result<(), String> {
-        let dir = Config::path()
-            .ok_or("configuration directory unavailable")?
-            .with_file_name("plugins");
+        let dir = Self::directory()?;
         let mut staged = Self::default();
         for name in &config.plugins {
-            let file = dir.join(format!("{name}.lua"));
-            staged
-                .add(&file)
-                .map_err(|e| format!("{}: {e}", file.display()))?;
+            staged.add(&dir, name)?;
         }
         *self = staged;
         Ok(())
@@ -206,9 +258,63 @@ impl Plugins {
         self.events.iter().any(|(name, _)| name == event)
     }
 
-    fn add(&mut self, path: &Path) -> mlua::Result<()> {
-        let source = fs::read_to_string(path)?;
-        self.register(&source, &path.to_string_lossy())
+    fn add(&mut self, dir: &Path, name: &str) -> Result<(), String> {
+        let path = dir.join(format!("{}.lua", plugin_name(name)?));
+        let source = fs::read_to_string(&path).map_err(|e| format!("{name}.lua: {e}"))?;
+        self.register(&source, name)
+            .map_err(|e| format!("{name}.lua: {e}"))
+    }
+
+    pub fn set_enabled(
+        &mut self,
+        cfg: &mut Config,
+        name: String,
+        enable: bool,
+    ) -> Result<(), String> {
+        let index = cfg
+            .plugins
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(&name));
+        if enable && index.is_none() {
+            if let Err(error) = self.add(&Self::directory()?, &name) {
+                self.catalog().insert(name, Err(error.clone()));
+                return Err(error);
+            }
+            cfg.plugins.push(name);
+        } else if !enable && let Some(index) = index {
+            let id = cfg.plugins.remove(index);
+            self.commands.retain(|_, callback| callback.owner != id);
+            self.events.retain(|(_, callback)| callback.owner != id);
+            self.catalog().remove(&id);
+        }
+        Ok(())
+    }
+
+    pub fn set_option(
+        &self,
+        cfg: &mut Config,
+        name: String,
+        key: String,
+        input: Option<String>,
+    ) -> Result<(), String> {
+        if let Some(input) = input {
+            let default = self
+                .scripts
+                .as_ref()
+                .and_then(|all| all.get(&name)?.as_ref().ok()?.defaults.get(&key))
+                .ok_or_else(|| format!("有効な設定がありません: {name}.{key}"))?;
+            let value = default.parse_input(&input)?;
+            cfg.plugin_options
+                .entry(name)
+                .or_default()
+                .insert(key, value);
+        } else if let Some(values) = cfg.plugin_options.get_mut(&name) {
+            values.remove(&key);
+            if values.is_empty() {
+                cfg.plugin_options.remove(&name);
+            }
+        }
+        Ok(())
     }
 
     fn register(&mut self, source: &str, name: &str) -> mlua::Result<()> {
@@ -236,6 +342,42 @@ impl Plugins {
             .set_name(name)
             .set_mode(ChunkMode::Text)
             .eval()?;
+        let mut defaults = BTreeMap::new();
+        if let Some(options) = exports.get::<Option<Table>>("options")? {
+            for pair in options.pairs::<Value, Value>() {
+                let (Value::String(key), value) = pair? else {
+                    return Err(Error::runtime("option keys must be strings"));
+                };
+                let key = key.to_str()?;
+                plugin_name(&key).map_err(Error::runtime)?;
+                let value = match value {
+                    Value::Boolean(v) => PluginValue::Boolean(v),
+                    Value::Integer(n) => PluginValue::Integer(n),
+                    Value::String(text) => PluginValue::Text(
+                        PluginValue::text(&text.to_str()?)
+                            .map_err(Error::runtime)?
+                            .to_owned(),
+                    ),
+                    _ => {
+                        return Err(Error::runtime(
+                            "expected a boolean, integer or string in options",
+                        ));
+                    }
+                };
+                defaults.insert(key.to_owned(), value);
+            }
+        }
+        let mut labels = BTreeMap::new();
+        if let Some(titles) = exports.get::<Option<Table>>("option_labels")? {
+            for pair in titles.pairs::<String, String>() {
+                let (key, label) = pair?;
+                if !defaults.contains_key(&key) || label.trim().is_empty() {
+                    return Err(Error::runtime(format!("invalid option label: {key}")));
+                }
+                PluginValue::text(&label).map_err(Error::runtime)?;
+                labels.insert(key, label);
+            }
+        }
         let mut callbacks = Vec::new();
         let mut commands = BTreeMap::new();
         if let Some(table) = exports.get::<Option<Table>>("commands")? {
@@ -253,6 +395,7 @@ impl Plugins {
                 commands.insert(
                     key,
                     Callback {
+                        owner: name.into(),
                         lua: lua.clone(),
                         function,
                     },
@@ -282,12 +425,21 @@ impl Plugins {
                 callbacks.push((
                     key,
                     Callback {
+                        owner: name.into(),
                         lua: lua.clone(),
                         function,
                     },
                 ));
             }
         }
+        self.catalog().insert(
+            name.into(),
+            Ok(Script {
+                defaults,
+                labels,
+                commands: commands.keys().cloned().collect(),
+            }),
+        );
         self.events.extend(callbacks);
         self.commands.extend(commands);
         Ok(())
@@ -301,7 +453,9 @@ impl Plugins {
             .commands
             .get(name)
             .ok_or_else(|| format!("unknown plugin command: {name}"))?;
-        let value = callback.call(state, arg).map_err(|e| e.to_string())?;
+        let value = callback
+            .call(state, arg, self.scripts.as_deref())
+            .map_err(|e| e.to_string())?;
         let mut commands = Vec::new();
         let mut push = |value: Value| -> Result<(), String> {
             let Value::String(text) = value else {
@@ -313,7 +467,11 @@ impl Plugins {
             let command = parse_command(&text.to_str().map_err(|e| e.to_string())?)?;
             if matches!(
                 command,
-                Command::Plugin(_) | Command::ReloadPlugins | Command::Quit
+                Command::Plugin(_)
+                    | Command::EnablePlugin(..)
+                    | Command::PluginOption(..)
+                    | Command::ReloadPlugins
+                    | Command::Quit
             ) {
                 return Err("plugins cannot call or reload plugins or quit".into());
             }
@@ -351,7 +509,7 @@ impl Plugins {
     pub fn notify(&mut self, name: &str, state: &Snapshot) {
         self.events.retain(|(key, callback)| {
             if key == name
-                && let Err(err) = callback.call(state, None)
+                && let Err(err) = callback.call(state, None, self.scripts.as_deref())
             {
                 diagnostic!("Disabled {key} handler: {err}");
                 return false;
@@ -364,6 +522,81 @@ impl Plugins {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_options_are_typed_current_and_private_to_each_script() {
+        let mut p = Plugins::default();
+        p.register(
+            r#"return { options = {frames = 5, direction = true, caption = "A"},
+            commands = {skip = function(s)
+                local n = s.options.frames
+                if not s.options.direction then n = -n end
+                s.options.frames = 999
+                return {"mark " .. s.options.caption, "frame-step " .. n}
+            end}}"#,
+            "jump",
+        )
+        .unwrap();
+        p.register(
+            r#"return { options = {frames = 2},
+            commands = {other = function(s)
+                assert(s.options.caption == nil)
+                return "frame-step " .. s.options.frames
+            end}}"#,
+            "other",
+        )
+        .unwrap();
+        let mut state = Snapshot::default();
+        assert_eq!(p.run("skip", &state).unwrap()[1], Command::Step(5));
+        state.settings = Some(std::sync::Arc::new(
+            r#"plugins.options.jump = {frames=7, direction=false, caption='テイク 1'}"#
+                .parse()
+                .unwrap(),
+        ));
+        let expected = vec![parse_command("mark テイク 1").unwrap(), Command::Step(-7)];
+        assert_eq!(p.run("skip", &state).unwrap(), expected);
+        assert_eq!(p.run("skip", &state).unwrap(), expected);
+        assert_eq!(p.run("other", &state).unwrap(), [Command::Step(2)]);
+    }
+
+    #[test]
+    fn malformed_option_declarations_never_register_commands() {
+        let mut p = Plugins::default();
+        for value in [
+            "{x={}}",
+            "{x=function() end}",
+            "{['bad.key']=1}",
+            "{[1]=2}",
+            "{x=1}, option_labels={unknown='test'}",
+        ] {
+            let source =
+                format!("return {{ options={value}, commands={{ test=function() end }} }}");
+            assert!(p.register(&source, "invalid").is_err(), "{value}");
+            assert!(p.names().is_empty());
+        }
+    }
+
+    #[test]
+    fn step_sample_accepts_overrides_without_reloading_its_vm() {
+        let mut plugins = Plugins::default();
+        plugins
+            .register(include_str!("../examples/step.lua"), "step")
+            .unwrap();
+        let script = plugins.scripts.as_ref().unwrap()["step"].as_ref().unwrap();
+        assert_eq!(script.labels["frames"], "移動コマ数");
+        let mut state = Snapshot::default();
+        assert_eq!(plugins.run("skip", &state).unwrap(), [Command::Step(10)]);
+        state.settings = Some(
+            r#"plugins.options.step = {frames=6, backward=true, marker='見直し'}"#
+                .parse::<Config>()
+                .unwrap()
+                .into(),
+        );
+        assert_eq!(
+            plugins.run("skip", &state).unwrap(),
+            [Command::Step(-6), parse_command("mark 見直し").unwrap()]
+        );
+    }
 
     #[test]
     fn callbacks_use_current_state_and_can_return_a_builtin_command() {
@@ -434,6 +667,8 @@ mod tests {
             keys=function() return {a="play"} end,
             recursive=function() return {"pause", "plugin list"} end,
             reload=function() return "plugins reload" end,
+            enable=function() return "plugins enable untrusted" end,
+            options=function() return "plugins set other key value" end,
             bad=function() return {"frame-seek 4", "mark"} end,
             long=function() local a = {} for i=1,17 do a[i]="play" end return a end
         }}"#,
@@ -458,7 +693,16 @@ mod tests {
                 parse_command("frame-seek 1").unwrap()
             ]
         );
-        for name in ["sparse", "keys", "recursive", "reload", "bad", "long"] {
+        for name in [
+            "sparse",
+            "keys",
+            "recursive",
+            "reload",
+            "enable",
+            "options",
+            "bad",
+            "long",
+        ] {
             assert!(p.run(name, &s).is_err(), "{name}");
         }
     }

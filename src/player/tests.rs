@@ -837,8 +837,68 @@ fn exercise(dir: &Path) {
     assert!(first.is_file());
     exercise_profiles(&p);
     exercise_recovery(&p, dir, &first);
+    exercise_plugin_settings(&p, &plugins);
     #[cfg(windows)]
     assert!(!unsafe { IsWindowVisible(p.parent) }.as_bool());
+}
+
+fn exercise_plugin_settings(p: &Session, dir: &Path) {
+    let path = dir.join("skip.lua");
+    let source = r#"return {options={frames=3},commands={jump=function(s)
+        return "frame-step " .. s.options.frames end}}"#;
+    // This synthetic session supplied "compare" directly. Seed that same consent
+    // on disk before checking that unrelated plugins survive concurrent edits.
+    let cfg = Config::path().unwrap();
+    let saved = fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg, format!("plugins.enabled = ['compare']\n{saved}")).unwrap();
+    fs::write(&path, "return {oops").unwrap();
+    assert!(p.send("plugins enable skip").is_err());
+    assert!(p.handle.snapshot().scripts.unwrap()["skip"].is_err());
+    assert_eq!(p.run("get plugins"), "compare");
+    fs::write(&path, source).unwrap();
+    p.run("plugins enable skip");
+    assert_eq!(p.run("get plugins"), "compare\nskip");
+    assert!(p.send("plugins set skip frames abc").is_err());
+    assert!(p.send("plugins set skip typo 1").is_err());
+    p.run("plugins set skip frames 12");
+    p.run("profile default");
+    assert!(p.handle.snapshot().dirty);
+    assert_eq!(p.run("get plugins"), "compare\nskip");
+    p.run("save-settings");
+    let config = Config::load().unwrap();
+    let restored = crate::plugins::Plugins::load(&config);
+    let state = Snapshot {
+        settings: Some(config.into()),
+        ..Snapshot::default()
+    };
+    assert_eq!(
+        restored.run("jump", &state).unwrap(),
+        [vcat_controls::Command::Step(12)]
+    );
+    fs::write(&path, "return {oops").unwrap();
+    assert!(p.send("plugins reload").is_err());
+    assert!(
+        p.run("get plugin-commands")
+            .lines()
+            .any(|name| name == "jump")
+    );
+    fs::write(&path, source.replace("frames=3", "frames=9")).unwrap();
+    p.run("plugins reload");
+    let scripts = p.handle.snapshot().scripts.unwrap();
+    assert_eq!(
+        scripts["skip"].as_ref().unwrap().defaults["frames"],
+        vcat_controls::PluginValue::Integer(9)
+    );
+    p.run("plugins reset skip frames");
+    p.run("plugins disable skip");
+    p.run("save-settings");
+    assert_eq!(Config::load().unwrap().plugins, ["compare"]);
+    assert!(!Config::load().unwrap().plugin_options.contains_key("skip"));
+    assert!(
+        !p.run("get plugin-commands")
+            .lines()
+            .any(|name| name == "jump")
+    );
 }
 
 fn exercise_profiles(p: &Session) {

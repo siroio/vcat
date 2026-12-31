@@ -70,6 +70,11 @@ fn cli_and_bindings_share_validation() {
         "profile-save 視聴",
         "profile-delete 視聴",
         "settings profiles",
+        "settings plugins",
+        "plugins enable review",
+        "plugins disable review",
+        "plugins set review prefix テイク 2",
+        "plugins reset review prefix",
     ] {
         let command = parse_command(text).unwrap();
         let args = std::iter::once("ctl")
@@ -105,6 +110,12 @@ fn cli_and_bindings_share_validation() {
         "profile",
         "profile-save  ",
         "profile-delete n\nx",
+        "plugins enable ../startup",
+        "plugins disable a.b",
+        "plugins set name key",
+        "plugins set name key unsafe\nquit",
+        "plugins reset name bad.key",
+        "plugins enable test extra",
     ] {
         assert!(parse_command(text).is_err(), "{text}");
     }

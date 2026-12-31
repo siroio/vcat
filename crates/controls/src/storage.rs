@@ -170,6 +170,70 @@ impl Config {
         persist(path, doc).map(|_| ())
     }
 
+    fn use_live_plugins(&mut self, live: &Config) {
+        self.plugins.clone_from(&live.plugins);
+        self.plugin_options.clone_from(&live.plugin_options);
+    }
+
+    // These settings are global. A profile can never turn on new scripts.
+    fn save_plugins(
+        &self,
+        doc: &mut DocumentMut,
+        before: &Config,
+        disk: &Config,
+    ) -> Result<(), String> {
+        if self.plugins != before.plugins {
+            if disk.plugins != before.plugins && disk.plugins != self.plugins {
+                return Err(
+                    "他のプレイヤーがプラグイン一覧を変更しました。再起動して確認してください"
+                        .into(),
+                );
+            }
+            let names = self.plugins.iter().map(String::as_str).collect::<Array>();
+            put(
+                doc.as_table_mut(),
+                "plugins",
+                "enabled",
+                Value::Array(names),
+            )?;
+        }
+        if self.plugin_options == before.plugin_options {
+            return Ok(());
+        }
+        let plugins = table(doc.as_table_mut(), "plugins")?;
+        let options = table(plugins, "options")?;
+        for (name, fields) in &self.plugin_options {
+            for (key, value) in fields {
+                if before.plugin_options.get(name).and_then(|t| t.get(key)) == Some(value) {
+                    continue;
+                }
+                let val = match value {
+                    crate::PluginValue::Integer(n) => Value::from(*n),
+                    crate::PluginValue::Boolean(b) => Value::from(*b),
+                    crate::PluginValue::Text(s) => Value::from(s.as_str()),
+                };
+                put(options, name, key, val)?;
+            }
+        }
+        for (name, fields) in &before.plugin_options {
+            if let Some(dest) = options.get_mut(name).and_then(Item::as_table_like_mut) {
+                for key in fields.keys() {
+                    if !self
+                        .plugin_options
+                        .get(name)
+                        .is_some_and(|t| t.contains_key(key))
+                    {
+                        dest.remove(key);
+                    }
+                }
+                if dest.is_empty() {
+                    options.remove(name);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn save(&self) -> Result<(), String> {
         self.save_to(&config_path()?, &self.profile, None)
             .map(|_| ())
@@ -201,9 +265,10 @@ impl Config {
         let full = new || baseline.is_none() || doc.is_empty();
         if !full && loaded.profile == name && baseline == Some(self) {
             let mut saved = loaded;
-            saved.plugins.clone_from(&self.plugins);
+            saved.use_live_plugins(self);
             return Ok(saved);
         }
+        self.save_plugins(&mut doc, baseline.unwrap_or(&loaded), &loaded)?;
         if name != DEFAULT_PROFILE || doc.contains_key("profile") {
             put(doc.as_table_mut(), "profile", "active", name.into())?;
         }
@@ -324,7 +389,7 @@ impl Config {
             }
         }
         let mut saved = persist(path, doc)?;
-        saved.plugins.clone_from(&self.plugins);
+        saved.use_live_plugins(self);
         Ok(saved)
     }
 
@@ -332,7 +397,7 @@ impl Config {
     /// player can reject an unavailable output or invalid track first.
     pub fn load_profile(&self, name: &str) -> Result<Self, String> {
         let mut cfg = Self::from_document(&read(&config_path()?)?, Some(name))?;
-        cfg.plugins.clone_from(&self.plugins);
+        cfg.use_live_plugins(self);
         Ok(cfg)
     }
 
@@ -340,7 +405,7 @@ impl Config {
         let path = config_path()?;
         let (_guard, mut doc) = edit(&path)?;
         let mut latest = Self::from_document(&doc, Some(&self.profile))?;
-        latest.plugins.clone_from(&self.plugins);
+        latest.use_live_plugins(self);
         if &latest != self {
             return Err("適用中に設定が変更されました。もう一度お試しください".into());
         }
@@ -592,6 +657,79 @@ mod tests {
         fs::write(&path, "invalid = [").unwrap();
         assert!(cfg.save_to(&path, DEFAULT_PROFILE, None).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "invalid = [");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_stale_player_cannot_reenable_scripts_disabled_elsewhere() {
+        let path =
+            std::env::temp_dir().join(format!("vcat-plugin-conflict-{}.toml", std::process::id()));
+        let before = "plugins.enabled = ['first']".parse::<Config>().unwrap();
+        let edited = "plugins.enabled = ['first', 'second']"
+            .parse::<Config>()
+            .unwrap();
+        let disk = "plugins.enabled = []";
+        fs::write(&path, disk).unwrap();
+        assert!(
+            edited
+                .save_to(&path, DEFAULT_PROFILE, Some(&before))
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), disk);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn plugin_edits_are_global_and_survive_profile_saves() {
+        let path = std::env::temp_dir().join(format!("vcat-plugins-{}.toml", std::process::id()));
+        let start = r#"
+profile.active = "Review"
+profiles.Review.plugins.enabled = ["not-consented"]
+plugins.enabled = ["existing"] # keep
+plugins.options.existing.name = "セリフ"
+"#;
+        let before = start.parse::<Config>().unwrap();
+        let edited = r#"
+profile.active = "Review"
+profiles.Review.plugins.enabled = ["not-consented"]
+plugins.enabled = ["existing", "steps"]
+plugins.options.existing.name = "セリフ"
+plugins.options.steps.frames = -4
+plugins.options.steps.pause = true
+"#
+        .parse::<Config>()
+        .unwrap();
+        fs::write(&path, start.replace("セリフ", "同時変更")).unwrap();
+        edited.save_to(&path, "Review", Some(&before)).unwrap();
+        let stored = fs::read_to_string(&path).unwrap();
+        let doc = read(&path).unwrap();
+        assert_eq!(doc["plugins"]["enabled"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            doc["plugins"]["options"]["steps"]["frames"].as_integer(),
+            Some(-4)
+        );
+        assert_eq!(
+            doc["plugins"]["options"]["steps"]["pause"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            doc["plugins"]["options"]["existing"]["name"].as_str(),
+            Some("同時変更")
+        );
+        assert!(stored.contains("# keep"));
+        let default = Config::from_document(&doc, Some(DEFAULT_PROFILE)).unwrap();
+        assert_eq!(default.plugins, ["existing", "steps"]);
+        before.save_to(&path, "Review", Some(&edited)).unwrap();
+        let doc = read(&path).unwrap();
+        assert!(
+            doc["plugins"]["options"]
+                .get("steps")
+                .is_none_or(|t| t.get("frames").is_none())
+        );
+        assert_eq!(
+            Config::from_document(&doc, None).unwrap().plugins,
+            ["existing"]
+        );
         fs::remove_file(path).unwrap();
     }
 

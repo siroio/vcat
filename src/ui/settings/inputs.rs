@@ -49,6 +49,7 @@ const ACTIONS: &[(&str, &str)] = &[
     ("settings subtitle", "字幕設定"),
     ("settings keys", "キー・マウス設定"),
     ("settings profiles", "プロファイル設定"),
+    ("settings plugins", "プラグイン設定"),
     ("toggle-list", "再生リスト"),
     ("search", "リスト内を検索"),
     ("toggle-review", "レビュー"),
@@ -305,7 +306,7 @@ impl Settings {
             if !event.is_held && self.editor.confirm.is_none() {
                 if self.editor.editing() {
                     self.apply_binding(true, cx);
-                } else {
+                } else if self.apply_plugin_edit(cx) {
                     self.command(Command::SaveSettings, cx);
                 }
             }
