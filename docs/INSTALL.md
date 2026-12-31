@@ -32,7 +32,7 @@ Get-FileHash -Algorithm SHA256 .\vcat-0.1.0-beta.2-windows-x64-setup.exe
 
 動画の関連付け先は `%LOCALAPPDATA%\Programs\vcat\vcat.exe`。beta.1 でこのファイルを直接指定した場合も、更新後はコンソールを開かずに再生できる。
 
-セットアップは PATH を変更しない。以下で現在の PowerShell から CLI を利用できる。標準の Windows 環境で `vcat` と入力すると、同じフォルダの `vcat.com` が実行される。シェルで終了待ちや終了コードが必要な場合は `vcat.com` を明示できる。エディタから `vcat.exe` を直接実行して標準出力を受け取る方法も引き続き使える。
+セットアップは PATH を変更しない。以下で現在の PowerShell から CLI を利用できる。標準の Windows 環境で `vcat` と入力すると、同じフォルダの `vcat.com` が実行される。シェルで出力を変数に入れる場合や終了コードを調べる場合は `vcat` または `vcat.com` を使う。`vcat.exe` は GUI アプリのため、シェルによっては終了を待たない。エディタがプロセスを直接起動して終了まで標準出力を読む場合は、引き続き `vcat.exe` も使える。
 
 ```powershell
 $env:Path = "$env:LOCALAPPDATA\Programs\vcat;$env:Path"
