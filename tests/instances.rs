@@ -157,8 +157,43 @@ fn simultaneous_opens_forward_to_one_player() {
         f.dir.join(files[client]).to_string_lossy()
     );
     f.ctl("shared", &["frame-step", "2"]);
-    // A bare relaunch only activates the existing player.
+    // Minimize only the window from this test, even if another player
+    // happens to have a file open with the same name.
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{
+            FindWindowExW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_MINIMIZE,
+            ShowWindowAsync,
+        },
+        core::{HSTRING, PCWSTR},
+    };
+    let title = HSTRING::from(format!("{} - vcat", files[client]));
+    let hwnd = until("player window", || {
+        let mut previous = None;
+        loop {
+            let mut pid = 0;
+            // SAFETY: title lives through the call. Query only top-level
+            // windows and verify the owner before acting on the handle.
+            unsafe {
+                let hwnd = FindWindowExW(None, previous, PCWSTR::null(), &title).ok()?;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == owner.0.id() && IsWindowVisible(hwnd).as_bool() {
+                    return Some(hwnd);
+                }
+                previous = Some(hwnd);
+            }
+        }
+    });
+    // SAFETY: the test owns the player throughout this check.
+    unsafe {
+        let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+    }
+    until("minimized", || unsafe {
+        IsIconic(hwnd).as_bool().then_some(())
+    });
     Process::start(&mut f.vcat("shared")).finish();
+    until("restored", || unsafe {
+        (IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()).then_some(())
+    });
     assert!(!owner.exited());
     assert_eq!(f.ctl("shared", &["get", "state"]), "paused");
     assert_eq!(f.ctl("shared", &["get", "frame"]), "3");
