@@ -54,6 +54,17 @@ try {
     if (!(Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw "Missing $exe. Check CARGO_TARGET_DIR."
     }
+    # vcat.exe is the Explorer entry point. Keep terminal commands synchronous
+    # with a console companion resolved by the default Windows PATHEXT.
+    $launcher = @(
+        '--edition=2024', '-C', 'opt-level=s', '-C', 'panic=abort',
+        '-C', 'target-feature=+crt-static', '-C', 'strip=symbols',
+        '-C', 'link-arg=/DEBUG:NONE', 'packaging/windows/start.rs'
+    )
+    & rustc @launcher -o (Join-Path $output 'vcat-start.exe')
+    if ($LASTEXITCODE) { throw 'Compiling the Start menu launcher failed.' }
+    & rustc @launcher --cfg console_launcher -o (Join-Path $output 'vcat.com')
+    if ($LASTEXITCODE) { throw 'Compiling the terminal launcher failed.' }
     foreach ($dll in $runtime) {
         Copy-Item -LiteralPath $dll.FullName -Destination $output -Force
     }

@@ -22,7 +22,17 @@ $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'vcat.lnk'
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\vcat'
 $config = "$env:APPDATA\vcat\config.toml"
 $extra = "$install\notices\追加のファイル.txt"
-foreach ($path in $install, $shortcut, $key, $config) {
+$registered = 'Software\RegisteredApplications'
+$capabilities = 'Software\io.github.siroio.vcat\Capabilities'
+$video = 'io.github.siroio.vcat.Video'
+$videoKey = "Software\Classes\$video"
+$extensions = 'mkv mp4 mov m4v avi webm wmv flv 3gp 3g2 ts m2ts mts m2v mpg mpeg vob ogv asf divx f4v mxf ivf rm rmvb'.Split(' ')
+function Read-UserValue([string] $Path, [string] $Name = '') {
+    [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$Path", $Name, $null)
+}
+
+if ($null -ne (Read-UserValue $registered 'vcat')) { throw 'vcat already registered.' }
+foreach ($path in $install, $shortcut, $key, $config, "HKCU:\$videoKey", "HKCU:\$capabilities") {
     if (Test-Path -LiteralPath $path) { throw "Refusing to touch an existing file or installation: $path" }
 }
 
@@ -34,36 +44,101 @@ function Invoke-SilentSetup([string] $File, [int] $ExpectedExitCode = 0) {
     }
 }
 
-function Invoke-InstalledVcat([string] $Argument) {
-    # Do not let the SDK or build directory supply missing DLLs.
-    $info = [Diagnostics.ProcessStartInfo]::new($exe, $Argument)
-    $info.WorkingDirectory = $env:RUNNER_TEMP
-    $info.Environment['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
-    $info.CreateNoWindow = $true
-    $info.UseShellExecute = $false
-    $info.RedirectStandardOutput = $true
-    $process = [Diagnostics.Process]::Start($info)
-    try {
-        $output = $process.StandardOutput.ReadToEndAsync()
-        if (!$process.WaitForExit(30000)) {
-            $process.Kill($true)
-            throw "vcat $Argument timed out."
+function Get-VideoDefaults {
+    foreach ($ext in $extensions) {
+        $default = Read-UserValue "Software\Classes\.$ext"
+        $choice = Read-UserValue "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.$ext\UserChoice" 'ProgId'
+        "$ext=$default/$choice"
+        $others = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\Classes\.$ext\OpenWithProgids")
+        if ($others) {
+            try {
+                foreach ($other in $others.GetValueNames()) {
+                    if ($other -ne $video) { "$ext/openwith=$other" }
+                }
+            } finally { $others.Dispose() }
         }
-        if ($process.ExitCode) { throw "vcat $Argument exited with $($process.ExitCode)." }
-        $output.Result.Trim()
+    }
+}
+
+$defaults = Get-VideoDefaults
+function Assert-VideoRegistration([bool] $Installed) {
+    if (Compare-Object $defaults (Get-VideoDefaults)) { throw 'Changed a default app.' }
+    $app = Read-UserValue $registered 'vcat'
+    if ($Installed) {
+        if ($app -ne $capabilities -or (Read-UserValue $app 'ApplicationName') -ne 'vcat' -or
+            !(Read-UserValue $app 'ApplicationDescription') -or
+            (Read-UserValue "$videoKey\shell\open\command") -ne ('"{0}" -- "%1"' -f $exe)) {
+            throw 'Missing or incorrect default app candidate.'
+        }
+    } elseif ($null -ne $app -or (Test-Path -LiteralPath "HKCU:\$videoKey") -or
+              (Test-Path -LiteralPath "HKCU:\$capabilities")) {
+        throw 'Application registration left behind.'
+    }
+    foreach ($ext in $extensions) {
+        $item = Read-UserValue "Software\Classes\.$ext\OpenWithProgids" $video
+        if ($Installed) {
+            if ($item -ne '' -or (Read-UserValue "$capabilities\FileAssociations" ".$ext") -ne $video) {
+                throw "Missing file association for .$ext."
+            }
+        } elseif ($null -ne $item) {
+            throw "Uninstaller left .$ext registration."
+        }
+    }
+}
+
+# Launch the regular updater while the installed executable is locked.
+# Its Welcome page must be usable before closing the player.
+function Test-SetupWelcome {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class VcatSetupProbe {
+    delegate bool Window(IntPtr h, IntPtr unused);
+    [DllImport("user32.dll")] static extern bool EnumThreadWindows(int id, Window callback, IntPtr unused);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr h, int id);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint msg, IntPtr wp, IntPtr lp);
+    public static bool CancelWelcome(int thread) {
+        bool found = false;
+        EnumThreadWindows(thread, (h, _) => {
+            // A blocking message box lacks the wizard's Back and Cancel pair.
+            if (GetDlgItem(h, 3) != IntPtr.Zero && GetDlgItem(h, 2) != IntPtr.Zero &&
+                IsWindowEnabled(GetDlgItem(h, 1)))
+                found = PostMessageW(h, 0x111, (IntPtr)2, IntPtr.Zero); // WM_COMMAND, IDCANCEL
+            return !found;
+        }, IntPtr.Zero);
+        return found;
+    }
+}
+'@
+    $wizard = Start-Process -FilePath $setup -WindowStyle Hidden -PassThru
+    try {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        while (!$wizard.HasExited -and $timer.Elapsed.TotalSeconds -lt 25) {
+            $wizard.Refresh()
+            foreach ($thread in $wizard.Threads) {
+                if ([VcatSetupProbe]::CancelWelcome($thread.Id)) {
+                    if (!$wizard.WaitForExit(10000)) { throw 'Cancel failed.' }
+                    return
+                }
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        throw 'The update wizard could not open while the player was in use.'
     } finally {
-        $process.Dispose()
+        if (!$wizard.HasExited) { $wizard.Kill($true) }
+        $wizard.Dispose()
     }
 }
 
 $target = "$root\target"
 $files = @{}
 foreach ($file in Get-ChildItem -LiteralPath "$target\release" -File) {
-    if ($file.Name -match '^(vcat(-start)?\.exe|(avformat|avcodec|avfilter|avutil|swscale|swresample)-[0-9]+\.dll)$') {
+    if ($file.Name -match '^(vcat(-start)?\.exe|vcat\.com|(avformat|avcodec|avfilter|avutil|swscale|swresample)-[0-9]+\.dll)$') {
         $files[$file.Name] = (Get-FileHash -LiteralPath $file.FullName).Hash
     }
 }
-if ($files.Count -ne 8) { throw 'Expected the launcher, player and six FFmpeg DLLs.' }
+if ($files.Count -ne 9) { throw 'Expected both launchers, player and six FFmpeg DLLs.' }
 $notices = @(Get-ChildItem -LiteralPath "$target\notices" -Force -Recurse -File)
 if (!$notices.Count) { throw 'Expected dependency notices.' }
 foreach ($file in $notices) {
@@ -82,20 +157,13 @@ function Assert-VcatInstalled {
     if ($link.TargetPath -ne $start -or $link.IconLocation.Split(',')[0] -ne $exe) {
         throw 'Incorrect Start menu shortcut.'
     }
-    # IMAGE_OPTIONAL_HEADER64.Subsystem must be WINDOWS_GUI. Keep vcat.exe
-    # as a regular console application for editors and command pipelines.
-    $bytes = [IO.File]::ReadAllBytes($start)
-    $header = [BitConverter]::ToInt32($bytes, 0x3c)
-    if ([BitConverter]::ToUInt16($bytes, $header + 24 + 68) -ne 2) {
-        throw 'The Start menu launcher would allocate a console.'
-    }
     foreach ($name in $files.Keys) {
         if ((Get-FileHash -LiteralPath "$install\$name").Hash -ne $files[$name]) {
             throw "Incorrect installed file: $name"
         }
     }
-    if ((Invoke-InstalledVcat '--version') -cne "vcat $Version") { throw 'Wrong version of vcat.' }
-    if ((Invoke-InstalledVcat '--help') -notmatch 'vcat ctl') { throw 'Unexpected vcat --help output.' }
+    Assert-VideoRegistration $true
+    & "$PSScriptRoot/test-entrypoints.ps1" -Directory $install -Version $Version
 }
 
 $null = New-Item -ItemType Directory -Path "$env:APPDATA\vcat" -Force
@@ -112,6 +180,7 @@ Set-Content -LiteralPath $extra -Value 'Preserve this file'
 $extraHash = (Get-FileHash -LiteralPath $extra).Hash
 $lock = [IO.File]::Open($exe, 'Open', 'Read', 'None')
 try {
+    Test-SetupWelcome
     Invoke-SilentSetup $setup -ExpectedExitCode 2
 } finally {
     $lock.Dispose()
@@ -120,6 +189,7 @@ Remove-Item -LiteralPath (Join-Path $install ([IO.Path]::GetRelativePath($target
 Invoke-SilentSetup $setup
 Assert-VcatInstalled
 Invoke-SilentSetup $uninstall
+Assert-VideoRegistration $false
 foreach ($path in $key, $shortcut, $uninstall) {
     if (Test-Path -LiteralPath $path) { throw "Uninstall left $path." }
 }
@@ -131,3 +201,22 @@ if ((Get-FileHash -LiteralPath $config).Hash -ne $configHash -or
     throw 'User files were changed or deleted.'
 }
 Write-Host "vcat $Version installed, ran, reinstalled and uninstalled with user files intact."
+
+# Cover direct upgrades from the first public installer, which included no
+# terminal companion or file associations. Never run an unchecked download.
+$old = Join-Path $env:RUNNER_TEMP 'vcat-0.1.0-beta.1-windows-x64-setup.exe'
+$uri = 'https://github.com/siroio/vcat/releases/download/v0.1.0-beta.1/vcat-0.1.0-beta.1-windows-x64-setup.exe'
+Invoke-WebRequest -Uri $uri -OutFile $old -MaximumRetryCount 2
+if ((Get-FileHash -LiteralPath $old).Hash -ne '818e5b042cebcb46e831960013486a68bf2fa5776e8878ec143ea5d9525fc1eb') {
+    throw 'Unexpected beta.1 installer checksum.'
+}
+Invoke-SilentSetup $old
+if ((Get-ItemProperty -LiteralPath $key).DisplayVersion -cne '0.1.0-beta.1' -or
+    (Test-Path -LiteralPath "$install\vcat.com")) { throw 'Missing beta.1 installation.' }
+Invoke-SilentSetup $setup
+Assert-VcatInstalled
+Invoke-SilentSetup $uninstall
+Assert-VideoRegistration $false
+if ((Get-FileHash -LiteralPath $config).Hash -ne $configHash -or
+    (Get-FileHash -LiteralPath $extra).Hash -ne $extraHash) { throw 'Upgrade changed user files.' }
+Write-Host "Upgraded beta.1 to $Version with settings intact."

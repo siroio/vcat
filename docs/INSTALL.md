@@ -13,13 +13,16 @@
 
 1. vcat が起動していればすべて終了する。セットアップをダブルクリックし、画面に従ってインストールする。現在のユーザーだけが対象で、管理者権限は不要。
 2. スタートメニューの「vcat」を開き、動画やフォルダをドロップする。
-3. 更新時は vcat を終了してから新しいセットアップを実行する。削除するときは Windows の「インストールされているアプリ」から vcat を選ぶ。
+3. ダブルクリックで再生する場合は Windows の「設定」→「アプリ」→「既定のアプリ」で vcat を選び、使いたい拡張子を指定する。動画の右クリックメニュー「プログラムから開く」でも選べる。セットアップは現在の既定のアプリを変更しない。
+4. 更新するときはセットアップでインストールを開始する前に vcat を終了する。削除するときは Windows の「インストールされているアプリ」から vcat を選ぶ。
 
 ```powershell
 Get-FileHash -Algorithm SHA256 .\vcat-0.1.0-beta.1-windows-x64-setup.exe
 ```
 
-CLI は `%LOCALAPPDATA%\Programs\vcat\vcat.exe`。セットアップは PATH や既定の動画プレイヤーを変更しない。以下で現在の PowerShell から利用できる。
+動画の関連付け先は `%LOCALAPPDATA%\Programs\vcat\vcat.exe`。beta.1 でこのファイルを直接指定した場合も、更新後はコンソールを開かずに再生できる。
+
+セットアップは PATH を変更しない。以下で現在の PowerShell から CLI を利用できる。標準の Windows 環境で `vcat` と入力すると、同じフォルダの `vcat.com` が実行される。シェルで終了待ちや終了コードが必要な場合は `vcat.com` を明示できる。エディタから `vcat.exe` を直接実行して標準出力を受け取る方法も引き続き使える。
 
 ```powershell
 $env:Path = "$env:LOCALAPPDATA\Programs\vcat;$env:Path"

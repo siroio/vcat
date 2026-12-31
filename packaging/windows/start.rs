@@ -1,14 +1,15 @@
-//! Start menu entry point. Leave vcat.exe as a console application so shells
-//! wait for commands and can read stdout, stderr and the exit status.
-#![windows_subsystem = "windows"]
+//! The Start menu launcher returns immediately. A shell resolves `vcat` to
+//! vcat.com before vcat.exe and waits for the player's actual exit status.
+#![cfg_attr(not(console_launcher), windows_subsystem = "windows")]
 
-use std::{env, io, os::windows::process::CommandExt, process::Command};
+use std::{env, io, process};
 
 fn main() -> io::Result<()> {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    Command::new(env::current_exe()?.with_file_name("vcat.exe"))
-        .args(env::args_os().skip(1))
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()?;
+    let mut player = process::Command::new(env::current_exe()?.with_file_name("vcat.exe"));
+    player.args(env::args_os().skip(1));
+    if cfg!(console_launcher) {
+        process::exit(player.status()?.code().unwrap_or(1));
+    }
+    player.spawn()?;
     Ok(())
 }
