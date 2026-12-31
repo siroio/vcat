@@ -256,8 +256,10 @@ impl Settings {
             rule(),
         ];
         if cfg.plugins.is_empty() && files.is_empty() {
-            items.push(note(if self.plugins.loading { "読み込み中…" } else {
-                "フォルダーに .lua を置いて「再読み込み」を押してください。ファイル名には半角英数字と - _ が使えます。"
+            items.push(note(if self.plugins.loading {
+                "読み込み中…"
+            } else {
+                "フォルダーに .lua ファイルを置いて「再読み込み」を押してください。"
             }));
         }
         for (index, (name, on)) in listed(files, &cfg.plugins).enumerate() {
@@ -288,11 +290,7 @@ impl Settings {
                             .truncate()
                             .child(format!("{name}.lua")),
                     )
-                    .tooltip(tooltip(if on {
-                        "無効にする"
-                    } else {
-                        "このスクリプトを有効にする"
-                    }))
+                    .tooltip(tooltip(format!("{name}.lua の有効・無効を切り替え")))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.editor.error = None;
                         s.command(toggle.clone(), cx);
@@ -406,6 +404,16 @@ impl Settings {
                         field
                             .role(Role::CheckBox)
                             .aria_toggled((*on).into())
+                            .justify_start()
+                            .gap(px(7.))
+                            .child(
+                                centered()
+                                    .size(px(14.))
+                                    .rounded(px(2.))
+                                    .border_1()
+                                    .border_color(rgb(EDGE))
+                                    .when(*on, |check| check.child(Icon::Check.draw(14., TEXT))),
+                            )
                             .child(if *on { "オン" } else { "オフ" })
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if s.apply_plugin_edit(cx) {
@@ -422,10 +430,12 @@ impl Settings {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .when(text.is_empty(), |s| {
-                                        s.text_color(rgb(MUTED)).child("未入力")
-                                    })
-                                    .child(text),
+                                    .when(text.is_empty(), |s| s.text_color(rgb(MUTED)))
+                                    .child(if text.is_empty() {
+                                        "未入力".to_owned()
+                                    } else {
+                                        text
+                                    }),
                             )
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 s.edit_plugin(key.clone(), value.clone(), w, cx)

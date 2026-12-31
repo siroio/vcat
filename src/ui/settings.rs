@@ -2,7 +2,9 @@
 //! as the transport and CLI. Opening it never resizes the video surface.
 mod combo;
 mod inputs;
+mod options;
 mod plugins;
+mod updates;
 
 use super::{Source, View, icons::Icon, pick, theme::*, title_options};
 use gpui::{
@@ -21,17 +23,22 @@ const SYSTEM_OUTPUT: &str = "システムの既定のデバイス";
 const KEYS: usize = 4;
 const PROFILES: usize = 5;
 const PLUGINS: usize = 6;
-// Leave the entire playback page visible, including the resume privacy note.
-const MIN_HEIGHT: f32 = 282.;
-const PAGES: [&str; 7] = [
+const UPDATES: usize = 7;
+const INTERFACE: usize = 8;
+const MIN_HEIGHT: f32 = 350.;
+const PAGES: [&str; 9] = [
     "再生",
     "映像",
     "音声",
     "字幕",
-    "操作",
+    "キー・マウス",
     "プロファイル",
     "プラグイン",
+    "アップデート",
+    "画面表示",
 ];
+// Retain the IPC page IDs while grouping related pages in the sidebar.
+const ORDER: [usize; PAGES.len()] = [0, 1, 2, 3, INTERFACE, KEYS, PLUGINS, PROFILES, UPDATES];
 
 pub(super) struct Settings {
     owner: Entity<View>,
@@ -42,6 +49,7 @@ pub(super) struct Settings {
     video_info: bool,
     editor: Editor,
     plugins: plugins::Manager,
+    updater: updates::Updater,
 }
 
 #[derive(Default)]
@@ -82,10 +90,10 @@ impl View {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 self.display,
-                size(px(424.), px(MIN_HEIGHT)),
+                size(px(548.), px(368.)),
                 cx,
             ))),
-            window_min_size: Some(size(px(394.), px(MIN_HEIGHT))),
+            window_min_size: Some(size(px(512.), px(MIN_HEIGHT))),
             display_id: self.display,
             titlebar: title_options("環境設定 - vcat"),
             ..Default::default()
@@ -104,6 +112,7 @@ impl View {
                     video_info: false,
                     editor: Editor::new(cx),
                     plugins: plugins::Manager::default(),
+                    updater: Default::default(),
                 }
             })
         });
@@ -170,7 +179,8 @@ impl Settings {
             return;
         }
         let page = self.owner.read(cx).page.unwrap_or(0);
-        let count = PAGES.len();
+        let index = ORDER.iter().position(|&id| id == page).unwrap_or_default();
+        let count = ORDER.len();
         if self.editor_key(event, cx) {
             return;
         }
@@ -201,9 +211,11 @@ impl Settings {
         match event.keystroke.key.as_str() {
             "esc" | "escape" if std::mem::take(&mut self.video_info) => cx.notify(),
             "esc" | "escape" => window.remove_window(),
-            "tab" if event.keystroke.modifiers.shift => self.select((page + count - 1) % count, cx),
-            "tab" | "down" | "right" => self.select((page + 1) % count, cx),
-            "up" | "left" => self.select((page + count - 1) % count, cx),
+            "tab" if event.keystroke.modifiers.shift => {
+                self.select(ORDER[(index + count - 1) % count], cx)
+            }
+            "tab" | "down" | "right" => self.select(ORDER[(index + 1) % count], cx),
+            "up" | "left" => self.select(ORDER[(index + count - 1) % count], cx),
             key @ ("pageup" | "pagedown" | "home" | "end") => {
                 let scroll = &self.scroll[page];
                 let bottom = -scroll.max_offset().y;
@@ -227,20 +239,42 @@ impl Settings {
     }
 
     fn navigation(&self, page: usize, cx: &mut Context<Self>) -> Div {
-        let mut tabs = row().h(px(28.)).w_full();
-        for (i, title) in PAGES.into_iter().enumerate() {
-            tabs = tabs.child(
-                tab(("page", i), title, page == i)
-                    .on_click(cx.listener(move |s, _, _, cx| s.select(i, cx))),
+        let mut nav = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(112.))
+            .h_full()
+            .pt(px(6.))
+            .border_r_1()
+            .border_color(rgb(OUTLINE))
+            .bg(rgb(BG));
+        for id in ORDER {
+            if matches!(id, INTERFACE | PROFILES) {
+                nav = nav.child(div().mx(px(10.)).my(px(5.)).h(px(1.)).bg(rgb(RULE)));
+            }
+            let selected = page == id;
+            let title = PAGES[id];
+            nav = nav.child(
+                button_base(("page", id), title)
+                    .role(Role::Tab)
+                    .aria_selected(selected)
+                    .rounded_none()
+                    .w_full()
+                    .h(px(27.))
+                    .flex_none()
+                    .justify_start()
+                    .pl(px(11.))
+                    .border_l_2()
+                    .border_color(rgb(if selected { ACCENT } else { BG }))
+                    .bg(rgb(if selected { CONTROL } else { BG }))
+                    .when(!selected, |s| s.hover(|s| s.bg(rgb(PANEL))))
+                    .text_color(rgb(if selected { TEXT } else { SUBTLE }))
+                    .child(title)
+                    .on_click(cx.listener(move |s, _, _, cx| s.select(id, cx))),
             );
         }
-        tabs.child(
-            div()
-                .flex_1()
-                .h_full()
-                .border_b_1()
-                .border_color(rgb(OUTLINE)),
-        )
+        nav
     }
 }
 
@@ -435,6 +469,7 @@ fn playback(cfg: &Config, settings: &Settings, cx: &Context<Settings>) -> Vec<An
         Command::SpeedUp,
         cx,
     )];
+    items.extend(options::playback_steps(cfg, cx));
     items.extend([
         setting(
             "リピート",
@@ -463,7 +498,7 @@ fn playback(cfg: &Config, settings: &Settings, cx: &Context<Settings>) -> Vec<An
             Command::Resume(!cfg.resume),
             cx,
         ),
-        hint("動画のパスと再生位置をこの PC に最大200件保存します。")
+        hint("オンにすると動画のパスと再生位置を最大200件保存します。")
             .pl(px(21.))
             .into_any_element(),
     ]);
@@ -510,6 +545,13 @@ fn video(owner: &View, settings: &Settings, cx: &Context<Settings>) -> Vec<AnyEl
             cx,
         ),
         rule(),
+        stepper(
+            "コマ送りの速さ",
+            format!("{} コマ/秒", cfg.step_rate),
+            Command::StepRate((cfg.step_rate - 1).max(1)),
+            Command::StepRate((cfg.step_rate + 1).min(1000)),
+            cx,
+        ),
         stepper(
             "逆送りの速さ",
             format!("{} コマ/秒", cfg.backstep_rate),
@@ -743,6 +785,9 @@ fn tracks(owner: &View, sub: bool, settings: &Settings, cx: &Context<Settings>) 
                 .into_any_element(),
         ]
     };
+    if sub {
+        items.extend(settings.captions(cfg, cx));
+    }
     if !sub && state.audio {
         let mut meter = div()
             .flex_none()
@@ -866,6 +911,8 @@ fn tracks(owner: &View, sub: bool, settings: &Settings, cx: &Context<Settings>) 
                 )
                 .into_any_element(),
         );
+    } else {
+        items.extend(options::mixer(cfg, cx));
     }
     items
 }
@@ -901,6 +948,8 @@ impl Render for Settings {
             2 | 3 => tracks(owner, page == 3, self, cx),
             KEYS => self.shortcuts(cfg, cx),
             PLUGINS => self.plugins_page(cfg, cx),
+            INTERFACE => self.interface(cfg, cx),
+            UPDATES => self.updates(cfg, cx),
             _ => self.profiles(cfg, cx),
         };
         let conflict = self.conflict(cfg);
@@ -964,33 +1013,41 @@ impl Render for Settings {
                     )
                     .when(cfg!(windows), |row| row.child(window_buttons(window))),
             )
-            .child(self.navigation(page, cx))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
+                row()
+                    .w_full()
                     .flex_1()
                     .min_h_0()
-                    .bg(rgb(PANEL))
-                    .py(px(7.))
-                    .children(toolbar)
+                    .child(self.navigation(page, cx))
                     .child(
                         div()
-                            .id(("settings-body", page))
-                            .overflow_y_scroll()
-                            .track_scroll(&scroll)
-                            .when(self.menu.is_some(), |s| {
-                                s.on_scroll(cx.listener(|s, _, _, cx| s.dismiss_menu(cx)))
-                            })
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
                             .flex()
                             .flex_col()
-                            .px(px(14.))
-                            .children(items),
-                    )
-                    .child(scroll_indicator(scroll, 3., 3., 3.)),
+                            .flex_1()
+                            .h_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .bg(rgb(PANEL))
+                            .py(px(7.))
+                            .children(toolbar)
+                            .child(
+                                div()
+                                    .id(("settings-body", page))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&scroll)
+                                    .when(self.menu.is_some(), |s| {
+                                        s.on_scroll(cx.listener(|s, _, _, cx| s.dismiss_menu(cx)))
+                                    })
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .px(px(14.))
+                                    .children(items),
+                            )
+                            .child(scroll_indicator(scroll, 3., 3., 3.)),
+                    ),
             )
             .child(
                 row()

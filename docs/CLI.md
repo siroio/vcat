@@ -4,7 +4,7 @@
 
 Windows でコマンドの完了を待つ場合や終了コードを取得する場合は `vcat.com` を使う。通常は `vcat` で同じコマンドが選ばれる。動画の関連付けには `vcat.exe` を使う。
 
-Windows は `vcat.exe`、[Apple Silicon Mac](MACOS.md) は `vcat` が PATH にあることを前提とする。コマンドと引数は共通。PowerShell の例を Mac で使う場合は実行ファイル名とパスを置き換える。
+Windows と [Apple Silicon Mac](MACOS.md) のどちらも `vcat` が PATH にあることを前提とする。コマンドと引数は共通。PowerShell の例を Mac で使う場合はパスを置き換える。
 
 ```sh
 vcat -- "$HOME/Movies/第2話.mkv" &
@@ -208,7 +208,7 @@ vcat ctl get gpu-bytes
 
 ### 状態を取得する
 
-`vcat.exe ctl get 名前` で値だけを取得する。真偽値は `true` / `false`。`status` にはトラック一覧と字幕本文は含まれない。
+`vcat ctl get 名前` で値だけを取得する。真偽値は `true` / `false`。`status` にはトラック一覧と字幕本文は含まれない。
 
 | 名前 | 戻り値 |
 | --- | --- |
@@ -251,7 +251,7 @@ vcat ctl get gpu-bytes
 シーク後などでコマ番号が未確定なら `status` は `frame=?` を返す。`get frame` は表示順を確認して番号を返す。`frame-seek` とともに、初めて遠い位置を指定すると照合に時間がかかる。別の端末から `status` で進捗を確認できる。終端を越えた場合や移動を取り消した場合は非ゼロで終了する。スクリプトでは[終了コード](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_automatic_variables#lastexitcode)を確認する。
 
 ```powershell
-$frame = vcat.exe ctl get frame
+$frame = vcat ctl get frame
 if ($LASTEXITCODE -eq 0) { $frame }
 ```
 
@@ -313,7 +313,7 @@ end, { nargs = "?", complete = "file" })
 - Mac では `:Vcat ~/Movies/第2話.mkv` で動画を開く。
 - Windows では `:Vcat C:\動画 1\第2話.mkv` で動画を、`:Vcat C:\動画 1` でフォルダを開く。空白を含むパスも引用符は不要。
 - `:Vcat` だけなら同名の窓を呼び出す。起動していない場合は空の窓が開く。
-- Windows の Neovim 0.10.3 の [`vim.system()`](https://neovim.io/doc/user/lua/#vim.system()) で新規に起動すると、この環境では動画を読み込んでも窓が隠れていた。すでに起動済みなら `:Vcat` または `vcat.exe ctl activate` で表示できる。
+- Windows の Neovim 0.10.3 の [`vim.system()`](https://neovim.io/doc/user/lua/#vim.system()) で新規に起動すると、この環境では動画を読み込んでも窓が隠れていた。すでに起動済みなら `:Vcat` または `vcat ctl activate` で表示できる。
 
 ### Emacs
 

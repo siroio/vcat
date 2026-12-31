@@ -141,6 +141,15 @@ fn attach_terminal() {
     let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 
+fn print_reply(value: impl std::fmt::Display) -> Result<(), String> {
+    use std::io::Write;
+    match writeln!(std::io::stdout().lock(), "{value}") {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 fn run() -> Result<(), String> {
     let args = std::env::args_os().skip(1);
     let initial = if args.len() == 0 {
@@ -152,23 +161,18 @@ fn run() -> Result<(), String> {
             attach_terminal();
         }
         match cli {
-            Cli::Version => {
-                println!("vcat {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            Cli::Help => {
-                println!("{HELP}");
-                return Ok(());
-            }
+            Cli::Version => return print_reply(concat!("vcat ", env!("CARGO_PKG_VERSION"))),
+            Cli::Help => return print_reply(HELP),
             Cli::Ctl(cmd) => {
                 let answer = control(&cmd)?;
-                if !answer.is_empty() {
-                    println!("{answer}");
-                }
-                return Ok(());
+                return if answer.is_empty() {
+                    Ok(())
+                } else {
+                    print_reply(answer)
+                };
             }
             Cli::Open(path) => Some(path),
-            Cli::Update { download } => return update::cli(download),
+            Cli::Update { download } => return print_reply(update::cli(download)?),
         }
     };
 

@@ -27,18 +27,13 @@ pub struct Release {
     digest: [u8; 32],
 }
 
-pub fn cli(download: bool) -> Result<(), String> {
+pub fn cli(download: bool) -> Result<String, String> {
     let beta = vcat_controls::Config::load()?.options.include_prereleases;
-    if let Some(release) = check(beta)? {
-        if download {
-            println!("{}", release.download()?.display());
-        } else {
-            println!("v{} {}", release.version, release.url());
-        }
-    } else {
-        println!("v{} up to date", env!("CARGO_PKG_VERSION"));
+    match check(beta)? {
+        Some(release) if download => Ok(release.download()?.display().to_string()),
+        Some(release) => Ok(format!("v{} {}", release.version, release.url())),
+        None => Ok(concat!("v", env!("CARGO_PKG_VERSION"), " up to date").into()),
     }
-    Ok(())
 }
 
 pub fn check(beta: bool) -> Result<Option<Release>, String> {
