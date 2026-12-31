@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   macos:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 55
     env:
       VCAT_REQUIRE_METAL: "1"
@@ -98,7 +98,15 @@ jobs:
       - name: Verify the app through Launch Services and Metal presentation counts
         if: ${{ !cancelled() && steps.player.outcome == 'success' }}
         timeout-minutes: 3
-        run: bash packaging/macos/test-app.sh target/release/vcat.app
+        run: |
+          archive=target/release/vcat-macos-arm64.zip
+          shasum -a 256 "$archive"
+          restored="$RUNNER_TEMP/配布用 アプリ"
+          ditto -x -k "$archive" "$restored"
+          app="$restored/vcat.app"
+          codesign --verify --strict --verbose=2 "$app"
+          cmp "$app/Contents/MacOS/vcat" target/release/vcat.app/Contents/MacOS/vcat
+          bash packaging/macos/test-app.sh "$app"
       - name: Check 150 ordered reverse steps on 4K H.264 across keyframes
         if: ${{ !cancelled() && steps.player.outcome == 'success' }}
         timeout-minutes: 6
@@ -108,6 +116,24 @@ jobs:
             -c:v libx264 -preset ultrafast -threads 3 -g 90 -bf 3 -sc_threshold 0 -pix_fmt yuv420p "$VCAT_REVERSE_PROBE"
           VCAT_REVERSE_FPS=30 cargo test --release --locked --bin vcat video::tests::measure_rewind -- --exact --ignored --nocapture
           VCAT_REVERSE_FPS=24 VCAT_REVERSE_UHD=1 cargo test --release --locked --bin vcat video::tests::measure_rewind -- --exact --ignored --nocapture
+      - name: Check held rewind and release on the playback thread
+        if: ${{ !cancelled() && steps.player.outcome == 'success' }}
+        timeout-minutes: 6
+        run: |
+          export VCAT_REVERSE_PROBE="$RUNNER_TEMP/vcat-uhd.mp4"
+          export VCAT_REVERSE_FPS=30 VCAT_REVERSE_FROM=step
+          held() {
+            cargo test --release --locked --bin vcat player::tests::measure_rewind_hold -- --exact --ignored --nocapture
+          }
+          echo "4K GOP 90"
+          held
+          VCAT_REVERSE_RELEASE_MS=950 held
+          export VCAT_REVERSE_PROBE="$RUNNER_TEMP/vcat-uhd-short.mp4"
+          ffmpeg -v error -nostdin -f lavfi -i 'testsrc2=s=3840x2160:r=30:d=6' -an \
+            -c:v libx264 -preset ultrafast -threads 3 -g 30 -bf 3 -sc_threshold 0 -pix_fmt yuv420p "$VCAT_REVERSE_PROBE"
+          echo "4K GOP 30"
+          held
+          VCAT_REVERSE_FPS=24 held
       - name: Verify reverse pixel identity after playback and time seeks
         if: ${{ !cancelled() && steps.player.outcome == 'success' }}
         timeout-minutes: 4

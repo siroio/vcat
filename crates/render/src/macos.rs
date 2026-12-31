@@ -151,6 +151,12 @@ impl PreparedPresenter {
         Ok(self.bind(host, (0, 0, 0, 0)))
     }
 
+    /// Use this same device for decoding and for a noninteractive Metal target.
+    pub fn offscreen(self, width: u32, height: u32) -> Result<Presenter, String> {
+        validate(width, height)?;
+        Ok(self.bind(0, (0, 0, width, height)))
+    }
+
     fn bind(self, host: isize, rect: Rect) -> Presenter {
         Presenter {
             gpu: self.0,
@@ -216,8 +222,7 @@ impl Presenter {
     /// A real GPU render target for tests or noninteractive inspection.
     /// No NSApplication, visible window or display is required.
     pub fn offscreen(width: u32, height: u32) -> Result<Self, String> {
-        validate(width, height)?;
-        Ok(Self::prepare()?.bind(0, (0, 0, width, height)))
+        Self::prepare()?.offscreen(width, height)
     }
 
     pub fn device(&self) -> *mut c_void {

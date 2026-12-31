@@ -1,8 +1,9 @@
 //! Exercise real dispatch, worker polling and presentation in a private process.
 use super::{Action, Answer, Handle, Snapshot};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::{
     env, fs,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{self, Command},
     sync::mpsc,
@@ -10,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use vcat_controls::{Config, Marker, Track, parse_command};
+#[cfg(windows)]
 use windows::{
     Win32::{Foundation::HWND, UI::WindowsAndMessaging::*},
     core::w,
@@ -17,6 +19,17 @@ use windows::{
 
 const LIMIT: Duration = Duration::from_secs(10);
 const CHILD: &str = "VCAT_REVIEW_TEST_DIR";
+
+fn hidden_command(program: PathBuf) -> Command {
+    #[cfg(windows)]
+    {
+        let mut command = Command::new(program);
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        command
+    }
+    #[cfg(target_os = "macos")]
+    Command::new(program)
+}
 
 #[test]
 fn hidden_review_controls() {
@@ -35,13 +48,12 @@ fn hidden_review_controls() {
     let id = format!("review-test-{}", process::id());
     let dir = env::temp_dir().join(format!("vcat {id}"));
     fs::create_dir(&dir).unwrap();
-    let result = Command::new(env::current_exe().unwrap())
+    let result = hidden_command(env::current_exe().unwrap())
         .args([
             "--exact",
             "player::tests::hidden_review_controls",
             "--nocapture",
         ])
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
         .env(CHILD, &dir)
         .env("VCAT_CONFIG", dir.join("config.toml"))
         .env("VCAT_INSTANCE", id)
@@ -60,6 +72,7 @@ fn hidden_review_controls() {
 }
 
 fn clip(path: &Path, duplicates: bool) {
+    #[cfg(windows)]
     let ffmpeg = env::var_os("FFMPEG_DIR")
         .map(PathBuf::from)
         .or_else(|| {
@@ -70,8 +83,12 @@ fn clip(path: &Path, duplicates: bool) {
         })
         .map(|dir| dir.join("bin/ffmpeg.exe"))
         .unwrap_or_else(|| "ffmpeg.exe".into());
-    let mut generate = Command::new(ffmpeg);
-    generate.creation_flags(0x08000000).args([
+    #[cfg(target_os = "macos")]
+    let ffmpeg = env::var_os("FFMPEG_DIR")
+        .map(|dir| PathBuf::from(dir).join("bin/ffmpeg"))
+        .unwrap_or_else(|| "ffmpeg".into());
+    let mut generate = hidden_command(ffmpeg);
+    generate.args([
         "-v",
         "error",
         "-nostdin",
@@ -98,8 +115,12 @@ fn clip(path: &Path, duplicates: bool) {
             "aac",
         ]);
     }
+    #[cfg(windows)]
+    generate.args(["-c:v", "libopenh264"]);
+    #[cfg(target_os = "macos")]
+    generate.args(["-c:v", "libx264", "-bf", "0", "-sc_threshold", "0"]);
     let output = generate
-        .args(["-c:v", "libopenh264", "-b:v", "2M", "-g", "25"])
+        .args(["-b:v", "2M", "-g", "25"])
         .arg(path)
         .output()
         .unwrap();
@@ -111,6 +132,7 @@ fn clip(path: &Path, duplicates: bool) {
 }
 
 struct Session {
+    #[cfg(windows)]
     parent: HWND,
     handle: Handle,
 }
@@ -133,30 +155,41 @@ impl Session {
             .unwrap();
         let pending = Handle::start(cfg, initial, listener).unwrap();
         pending.graphics_ready();
-        // No WS_VISIBLE or activation. Keep pumping until the worker has
-        // destroyed the child window, including during synchronous requests.
-        let parent = unsafe {
-            CreateWindowExW(
-                WS_EX_NOACTIVATE,
-                w!("STATIC"),
-                w!(""),
-                WS_POPUP,
-                0,
-                0,
-                width as i32,
-                height as i32,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap()
-        };
-        let handle = pending.attach(parent.0 as isize, Some((0, width, height)));
-        Self { parent, handle }
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                handle: pending.attach(0, Some((0, width, height))),
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            // No WS_VISIBLE or activation. Keep pumping until the worker has
+            // destroyed the child window, including during synchronous requests.
+            let parent = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let handle = pending.attach(parent.0 as isize, Some((0, width, height)));
+            Self { parent, handle }
+        }
     }
 
     fn pump(&self) {
+        #[cfg(windows)]
         unsafe {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -213,9 +246,14 @@ impl Drop for Session {
         let deadline = Instant::now() + LIMIT;
         while Instant::now() < deadline {
             self.pump();
-            if self.handle.snapshot().quit && unsafe { GetWindow(self.parent, GW_CHILD) }.is_err() {
-                let _ = unsafe { DestroyWindow(self.parent) };
+            if self.handle.snapshot().quit {
+                #[cfg(target_os = "macos")]
                 break;
+                #[cfg(windows)]
+                if unsafe { GetWindow(self.parent, GW_CHILD) }.is_err() {
+                    let _ = unsafe { DestroyWindow(self.parent) };
+                    break;
+                }
             }
             thread::sleep(Duration::from_millis(1));
         }
@@ -273,7 +311,7 @@ fn measure_rewind_hold() {
     if env::var_os(CHILD).is_none() {
         let dir = env::temp_dir().join(&id);
         fs::create_dir(&dir).unwrap();
-        let output = Command::new(env::current_exe().unwrap())
+        let output = hidden_command(env::current_exe().unwrap())
             .args([
                 "--ignored",
                 "--exact",
@@ -283,7 +321,6 @@ fn measure_rewind_hold() {
             .env(CHILD, &dir)
             .env("VCAT_INSTANCE", &id)
             .env("VCAT_CONFIG", dir.join("config.toml"))
-            .creation_flags(0x08000000)
             .output()
             .unwrap();
         fs::remove_dir_all(&dir).unwrap();
@@ -332,7 +369,8 @@ fn measure_rewind_hold() {
     cfg.resume = false;
     cfg.backstep_rate = rate;
     let limit = cfg.frame_limit_mib * 1024 * 1024;
-    // Exercise the shader and swap chain at full UHD resolution too.
+    // Exercise the shader at full UHD resolution using a hidden D3D11
+    // window or a Metal render target. Neither measures monitor scanout.
     let p = Session::with_size(cfg, None, 3840, 2160);
     p.run(&format!("open {}", clip.display()));
     p.frame(1, 0);
@@ -454,7 +492,11 @@ fn measure_rewind_hold() {
                 _ => panic!("waiting for {n}: {}", p.handle.snapshot().status()),
             }
         };
-        assert_eq!(sample.count.wrapping_sub(count), 1, "DXGI before frame {n}");
+        assert_eq!(
+            sample.count.wrapping_sub(count),
+            1,
+            "presentation before frame {n}"
+        );
         count = sample.count;
         if from != "time" || sample.frame.is_some() {
             assert_eq!(sample.frame, Some(n));
@@ -501,8 +543,12 @@ fn measure_rewind_hold() {
     let pct = |p| gaps[(gaps.len() - 1) * p / 100];
     let minimum = Duration::from_secs_f64(1.0 / f64::from(rate)) * 3 / 4;
     assert!(gaps[0] >= minimum, "back-to-back catch-up frames");
+    #[cfg(windows)]
+    let backend = "d3d11va";
+    #[cfg(target_os = "macos")]
+    let backend = "videotoolbox";
     eprintln!(
-        "held={rate}-{from} start={start} accepted={}/{} fps={actual:.3} elapsed={duration:.3?} tap={first:.2?} delay={initial:.2?} intervals={:.2?}/{:.2?}/{:.2?} min={:.2?} history={} local={} d3d11va={}",
+        "held={rate}-{from} start={start} accepted={}/{} fps={actual:.3} elapsed={duration:.3?} tap={first:.2?} delay={initial:.2?} intervals={:.2?}/{:.2?}/{:.2?} min={:.2?} history={} local={} {backend}={}",
         points.len(),
         steps,
         pct(50),
@@ -524,6 +570,9 @@ fn measure_rewind_hold() {
             .count(),
         gaps.len()
     );
+    // Keep the Windows performance gate. The virtualized Metal runner
+    // reports its cadence and enforces every frame, PTS and byte limit.
+    #[cfg(windows)]
     assert!(actual >= 0.985 * f64::from(rate), "held cadence too slow");
 }
 
@@ -541,6 +590,7 @@ fn exercise(dir: &Path) {
     assert_eq!(p.run("get file"), first.to_string_lossy());
     assert_eq!(p.run("get cache-bytes"), "0");
     assert_eq!(p.run("get state"), "paused");
+    #[cfg(windows)]
     assert!(!unsafe { IsWindowVisible(p.parent) }.as_bool());
     assert_eq!(p.run("get indexed-frames"), "0");
     assert_eq!(p.run("get audio"), "false");
@@ -787,6 +837,7 @@ fn exercise(dir: &Path) {
     assert!(first.is_file());
     exercise_profiles(&p);
     exercise_recovery(&p, dir, &first);
+    #[cfg(windows)]
     assert!(!unsafe { IsWindowVisible(p.parent) }.as_bool());
 }
 

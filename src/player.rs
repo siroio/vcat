@@ -5,7 +5,7 @@ mod review;
 mod rewind;
 #[cfg(test)]
 mod startup_tests;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests;
 use crate::{
     audio::ComApartment, history::available_history, plugins::Plugins, subtitles::Subtitles,
@@ -362,12 +362,12 @@ fn seconds(us: i64) -> String {
 }
 type Answer = Result<String, String>;
 enum Action {
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     RecreateVideo,
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     InvalidateAudio,
     Command(Command, Option<Sender<Answer>>),
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     ObserveRewind(Sender<tests::Presentation>),
     FrameNumbers(bool),
     Preview(Option<(i64, f32)>),
@@ -465,7 +465,7 @@ impl Handle {
             let mut player = Player {
                 movie: None,
                 rewind: None,
-                #[cfg(all(test, windows))]
+                #[cfg(test)]
                 observer: None,
                 recovery: Recovery::default(),
                 skipped: 0,
@@ -587,7 +587,7 @@ impl Drop for Handle {
 
 struct Player {
     rewind: Option<Rewind>,
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     observer: Option<Sender<tests::Presentation>>,
     dock: Dock,
     frame_numbers: bool,
@@ -836,8 +836,15 @@ impl Player {
             }
             let host = self.parent.wait(&mut self.video_rect)?;
             let size = self.video_rect.map(|(_, w, h)| (w, h));
-            // SAFETY: Handle is owned by the live GPUI window for this worker.
-            self.display = Some(unsafe { prepared.attach(host, size)? });
+            self.display = Some(match host {
+                #[cfg(all(test, target_os = "macos"))]
+                0 => {
+                    let (w, h) = size.ok_or("Missing offscreen size")?;
+                    prepared.offscreen(w, h)?
+                }
+                // SAFETY: Handle is owned by the live GPUI window for this worker.
+                _ => unsafe { prepared.attach(host, size)? },
+            });
         }
         let display = self.display.as_mut().unwrap();
         if was_zoomed {
@@ -1384,9 +1391,9 @@ impl Player {
                 delay = delay.min(Duration::from_millis(2));
             }
             match rx.recv_timeout(delay) {
-                #[cfg(all(test, windows))]
+                #[cfg(test)]
                 Ok(Action::RecreateVideo) => self.recover_display(),
-                #[cfg(all(test, windows))]
+                #[cfg(test)]
                 Ok(Action::InvalidateAudio) => {
                     if let Some(movie) = &mut self.movie {
                         movie.audio = None;
@@ -1421,7 +1428,7 @@ impl Player {
                         self.update();
                     }
                 }
-                #[cfg(all(test, windows))]
+                #[cfg(test)]
                 Ok(Action::ObserveRewind(tx)) => self.observer = Some(tx),
                 Ok(Action::Command(cmd, reply)) => {
                     if !matches!(

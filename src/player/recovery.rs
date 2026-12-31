@@ -91,8 +91,15 @@ impl Player {
         let stamp = old.current().map(|s| (s.us, s.occurrence(), s.number));
         let info = &self.review.info;
         let host = self.parent.wait(&mut self.video_rect)?;
-        // SAFETY: same live parent and playback thread as load_current.
-        let mut output = unsafe { Presenter::new(host)? };
+        let mut output = match host {
+            #[cfg(all(test, target_os = "macos"))]
+            0 => {
+                let (_, w, h) = self.video_rect.ok_or("Missing offscreen size")?;
+                Presenter::offscreen(w, h)?
+            }
+            // SAFETY: same live parent and playback thread as load_current.
+            _ => unsafe { Presenter::new(host)? },
+        };
         output.set_tone_mapping(self.config.tone_mapping)?;
         output.set_native_hdr(self.config.native_hdr)?;
         output.set_view(

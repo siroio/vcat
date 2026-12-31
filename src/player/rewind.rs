@@ -279,7 +279,7 @@ impl Player {
         // Sample on the player thread immediately before the first step.
         // A pending seek can still present between arming the observer
         // and processing the press. That flip belongs to the setup.
-        #[cfg(all(test, windows))]
+        #[cfg(test)]
         if let Some(tx) = &self.observer {
             tx.send(super::tests::Presentation::read(self)).unwrap();
         }
@@ -335,7 +335,7 @@ impl Player {
         };
         let before = current(self);
         let result = self.execute(Command::Step(-1));
-        #[cfg(all(test, windows))]
+        #[cfg(test)]
         if result.is_ok()
             && let Some(tx) = &self.observer
         {
