@@ -311,8 +311,16 @@ impl Presenter {
         if flags & native::FAILED != 0 {
             return Err(self.gpu.error());
         }
-        // A paused window can return from occlusion or move to an SDR display.
-        if self.pending || (flags ^ self.display_flags) & (native::VISIBLE | native::EDR) != 0 {
+        // Remember occlusion without drawing a hidden frame. Only transitions
+        // back to visible and relevant HDR display changes need a fresh draw.
+        let changed = flags ^ self.display_flags;
+        self.display_flags = flags;
+        let restored = changed & flags & native::VISIBLE != 0;
+        let hdr_changed = changed & native::EDR != 0
+            && self.native_hdr
+            && !self.edr_failed
+            && self.last.upgrade().is_some_and(|f| f.video.get().hdr10());
+        if self.pending || restored || hdr_changed {
             self.redraw()?;
         }
         Ok(())
@@ -606,6 +614,12 @@ impl Presenter {
             };
             match self.gpu.draw(images, &scene, (w, h), target, ordered)? {
                 Submission::Accepted => {
+                    // The layer can become visible while an ordered step
+                    // awaits main-thread layout. This frame already covers
+                    // that transition. Avoid submitting it again in pump().
+                    if self.host != 0 {
+                        self.display_flags |= native::VISIBLE;
+                    }
                     self.accepted = self.accepted.wrapping_add(1);
                 }
                 Submission::Hidden => {
