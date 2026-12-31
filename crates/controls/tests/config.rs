@@ -154,12 +154,17 @@ fn config_location_and_override() {
 
     let dir = env::temp_dir().join(format!("vcat-config-{}", process::id()));
     fs::create_dir(&dir).unwrap();
-    fs::create_dir(dir.join("vcat")).unwrap();
+    #[cfg(target_os = "macos")]
+    let expected = dir.join("Library/Application Support/vcat/config.toml");
+    #[cfg(not(target_os = "macos"))]
+    let expected = dir.join("vcat/config.toml");
+    fs::create_dir_all(expected.parent().unwrap()).unwrap();
     let mut child = process::Command::new(env::current_exe().unwrap());
     child
         .arg("config_location_and_override")
         .env("APPDATA", &dir)
-        .env("VCAT_TEST_EXPECT_PATH", dir.join("vcat/config.toml"))
+        .env("HOME", &dir)
+        .env("VCAT_TEST_EXPECT_PATH", &expected)
         .env_remove("VCAT_CONFIG");
     assert!(
         child
@@ -169,7 +174,7 @@ fn config_location_and_override() {
             .status
             .success()
     );
-    fs::write(dir.join("vcat/config.toml"), "frame.step_rate=42").unwrap();
+    fs::write(&expected, "frame.step_rate=42").unwrap();
     assert!(
         child
             .env("VCAT_TEST_EXPECT_RATE", "42")

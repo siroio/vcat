@@ -79,10 +79,17 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Return VCAT_CONFIG or %APPDATA%\vcat\config.toml, even if the file is absent.
+    /// Use VCAT_CONFIG or the per-user application directory, even for the first launch.
     pub fn path() -> Option<PathBuf> {
         env::var_os("VCAT_CONFIG").map(PathBuf::from).or_else(|| {
-            env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("vcat").join("config.toml"))
+            #[cfg(target_os = "macos")]
+            let base = env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join("Library/Application Support"));
+            #[cfg(not(target_os = "macos"))]
+            let base = env::var_os("APPDATA").map(PathBuf::from);
+            base.map(|dir| dir.join("vcat").join("config.toml"))
         })
     }
 
@@ -188,7 +195,7 @@ impl Config {
                 let id = v
                     .as_str()
                     .filter(|id| !id.trim().is_empty() && !id.chars().any(char::is_control))
-                    .ok_or("audio.device must be default or a Windows output endpoint ID")?;
+                    .ok_or("audio.device must be default or an output device ID")?;
                 cfg.audio_device = (id != "default").then(|| id.to_owned());
             }
             if let Some(v) = t.get("track") {
