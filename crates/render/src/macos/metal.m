@@ -1,5 +1,5 @@
 // GPUI owns the parent NSView. AppKit work is confined to the main queue.
-// The playback thread owns the device, texture cache, render state and queue.
+// The playback thread owns the device, render state and queue.
 #import <AppKit/AppKit.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
@@ -30,14 +30,11 @@ enum { DrawError = -1, DrawBusy = 0, DrawAccepted = 1, DrawHidden = 2 };
     id<MTLTexture> y, uv;
     CVPixelBufferRef pixel;
     VCLayout layout;
-    CVMetalTextureRef yRef, uvRef;
 }
 @end
 
 @implementation VCatTexture
 - (void)dealloc {
-    if (yRef) CFRelease(yRef);
-    if (uvRef) CFRelease(uvRef);
     if (pixel) CVPixelBufferRelease(pixel);
 }
 @end
@@ -49,8 +46,6 @@ enum { DrawError = -1, DrawBusy = 0, DrawAccepted = 1, DrawHidden = 2 };
     id<MTLLibrary> library;
     id<MTLTexture> offscreen;
     id<MTLRenderPipelineState> sdr, edr;
-    CVMetalTextureCacheRef cache;
-    size_t mappedSinceFlush;
     CAMetalLayer *layer;
     dispatch_semaphore_t slots;
     // A resize becomes visible to the worker only after its main-thread
@@ -73,9 +68,6 @@ enum { DrawError = -1, DrawBusy = 0, DrawAccepted = 1, DrawHidden = 2 };
         atomic_init(&inFlight, 0);
     }
     return self;
-}
-- (void)dealloc {
-    if (cache) CFRelease(cache);
 }
 @end
 
@@ -200,11 +192,6 @@ void *vcat_metal_create(const uint8_t *shader, size_t length, char *error, size_
             message(issue.localizedDescription ?: gpu.failure, error, size);
             return NULL;
         }
-        // Non-IOSurface buffers, or a missing texture cache, use the plane
-        // upload below. They need no intermediate full-resolution RGB image.
-        CVMetalTextureCacheCreate(kCFAllocatorDefault,
-            (__bridge CFDictionaryRef)@{(__bridge NSString *)kCVMetalTextureCacheMaximumTextureAgeKey:@0.1},
-            gpu->device, NULL, &gpu->cache);
         gpu->slots = dispatch_semaphore_create(2);
         return (__bridge_retained void *)gpu;
     }
@@ -331,11 +318,13 @@ void *vcat_metal_rgb(void *context, const void *pixels, unsigned width, unsigned
     }
 }
 
-static id<MTLTexture> plane(VCatMetal *gpu, CVPixelBufferRef source, size_t index,
-                            MTLPixelFormat format, const uint32_t size[2], CVMetalTextureRef *ref) {
-    if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, gpu->cache, source, NULL,
-            format, size[0], size[1], index, ref) != kCVReturnSuccess || !*ref) return nil;
-    return CVMetalTextureGetTexture(*ref);
+static id<MTLTexture> plane(VCatMetal *gpu, IOSurfaceRef source, size_t index,
+                            MTLPixelFormat format, const uint32_t size[2]) {
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+        width:size[0] height:size[1] mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead;
+    return [gpu->device newTextureWithDescriptor:desc iosurface:source plane:index];
 }
 
 static VCatTexture *video_planes(VCatMetal *gpu, CVPixelBufferRef source, VCLayout *layout) {
@@ -347,21 +336,16 @@ static VCatTexture *video_planes(VCatMetal *gpu, CVPixelBufferRef source, VCLayo
     MTLPixelFormat uvFormat = deep ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
     VCatTexture *image = [VCatTexture new];
     if (layout->shared) {
-        // Evict unused bindings even during a rapid series of UHD draws.
-        // In-flight commands retain the wrappers until the GPU finishes.
-        const size_t batch = 32 * 1024 * 1024;
-        if (gpu->mappedSinceFlush && cost > batch - gpu->mappedSinceFlush) {
-            CVMetalTextureCacheFlush(gpu->cache, 0);
-            gpu->mappedSinceFlush = 0;
-        }
-        gpu->mappedSinceFlush += MIN(cost, batch);
-        image->y = plane(gpu,source,0,yFormat,layout->y,&image->yRef);
-        if (planar) image->uv = plane(gpu,source,1,uvFormat,layout->uv,&image->uvRef);
+        // Bind only the planes sampled by this draw. Holding a view cache
+        // can keep stale decoder surfaces resident across an entire seek.
+        IOSurfaceRef surface = CVPixelBufferGetIOSurface(source);
+        image->y = plane(gpu,surface,0,yFormat,layout->y);
+        if (planar) image->uv = plane(gpu,surface,1,uvFormat,layout->uv);
         if (image->y && (!planar || image->uv)) {
             image->pixel = CVPixelBufferRetain(source);
             return image;
         }
-        image = [VCatTexture new]; // Release partial texture wrappers.
+        image = [VCatTexture new]; // Fall back to copying both planes.
     }
     if (CVPixelBufferLockBaseAddress(source,kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
         gpu.failure = @"VideoToolbox frame cannot be shared or mapped";
@@ -432,7 +416,7 @@ void *vcat_metal_video(void *context, CVPixelBufferRef source, unsigned width, u
         size_t cost = MAX(CVPixelBufferGetDataSize(source), yStride * h + uvStride * ch);
         *layout = (VCLayout){ {(uint32_t)w,(uint32_t)h}, {(uint32_t)cw,(uint32_t)ch},
                              deep ? 10u : 8u, full, cost, 0 };
-        if (gpu->cache && CVPixelBufferGetIOSurface(source)) {
+        if (CVPixelBufferGetIOSurface(source)) {
             VCatTexture *image = [VCatTexture new];
             layout->shared = 1;
             image->pixel = CVPixelBufferRetain(source);
@@ -455,9 +439,8 @@ static id<MTLTexture> renderTarget(VCatMetal *gpu, uint32_t width, uint32_t heig
     return result;
 }
 
-// All source pointers are borrowed for this call. Metal retains the textures
-// but *not* the CVMetalTexture wrappers that pin each decoder image. Hold the
-// two wrappers (if any) through completion, even after a seek clears history.
+// Metal retains the textures. Also keep the CVPixelBuffers alive to prevent
+// the decoder from reusing their IOSurfaces before the GPU is finished.
 int vcat_metal_draw(void *context, void *picture, void *reference, void *subtitle, void *preview,
                     const void *scene, uint32_t width, uint32_t height, int target,
                     int hdr, int ordered, void *readback) {

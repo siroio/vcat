@@ -814,6 +814,8 @@ fn videotoolbox_seeks_to_the_indexed_key_with_negative_dts() -> Result<(), Strin
     assert!(movie.preroll_pending());
     movie.preroll(display);
     assert_eq!(movie.reverse.scan_start(), Some(1_920_000));
+    // Account for the remaining work even with no D3D-style loan slots.
+    assert!(movie.overdue_scan().is_some());
     let mut scans = 0;
     for n in (44..57).rev() {
         while movie.preroll_pending() {
@@ -2331,19 +2333,14 @@ fn measure_rewind() -> Result<(), String> {
     let initial_history = movie.history.extra_bytes();
     let forward_local = display.memory_budget().map(|m| m.usage_bytes);
     let mut peak_local = forward_local;
+    // The Metal counter includes resources outside History, including the
+    // decoder. The render tests measure staging separately on an already
+    // allocated pool. Account for exactly the pictures retained here.
     #[cfg(target_os = "macos")]
     if from == "step" && movie.decoder.hardware() {
-        // A large jump retains the skipped pictures as CVPixelBuffers.
-        // Only the selected picture should acquire new Metal plane views.
-        let frame = movie.current().unwrap().image.bytes();
-        if initial_history / frame >= 8
-            && let (Some(open), Some(forward)) = (open_local, forward_local)
-        {
-            assert!(
-                forward.saturating_sub(open) <= initial_history as u64,
-                "jump mapped the entire history into Metal: {open} -> {forward} for {initial_history} bytes"
-            );
-        }
+        let bytes = movie.current().unwrap().image.bytes();
+        assert_eq!(initial_history, movie.history.before() * bytes);
+        assert_eq!(movie.reverse.retained(), 0);
     }
     let mut hits = Vec::new();
     let mut misses = Vec::new();

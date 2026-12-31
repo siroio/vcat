@@ -260,6 +260,48 @@ fn metal_retains_nv12_and_p010_until_completion() -> Result<(), String> {
     Ok(())
 }
 
+// The allocation counter belongs to the Metal device, not the presenter.
+// Run in a separate process after Core Video has allocated the source pool.
+#[test]
+#[ignore = "requires an isolated Metal device allocation counter"]
+fn staging_uhd_history_does_not_allocate_metal_plane_views() -> Result<(), String> {
+    let mut display = Presenter::offscreen(640, 360)?;
+    let usage = |display: &Presenter| {
+        display
+            .memory_budget()
+            .expect("Metal memory budget")
+            .usage_bytes
+    };
+    let sources: Vec<_> = (0..10).map(|_| test_surface(3840, 2160, false)).collect();
+    let before = usage(&display);
+    let mut history = Vec::new();
+    for source in sources {
+        // SAFETY: Each +1 test buffer remains live through the import. The
+        // renderer must hold its own reference while the picture is staged.
+        let frame = unsafe {
+            let frame = display.upload_videotoolbox(source, 3840, 2160);
+            CFRelease(source);
+            frame?
+        };
+        assert!(frame.recyclable());
+        history.push(frame);
+    }
+    let staged = usage(&display);
+    let total = history.iter().map(Picture::bytes).sum::<usize>();
+    assert!(total <= 128 * 1024 * 1024);
+    assert!(
+        staged.saturating_sub(before) < history[0].bytes() as u64,
+        "staging ten existing IOSurfaces allocated another frame: {before} -> {staged}"
+    );
+    display.show_with(&history[4], Delivery::Ordered { not_before: None })?;
+    let drawn = usage(&display);
+    let pixels = display.capture()?.pixels;
+    assert_eq!(pixels[0], [0, 0, 0, 255]);
+    assert_eq!(pixels[3839], [255, 255, 255, 255]);
+    eprintln!("UHD history bytes={total} Metal before={before} staged={staged} after draw={drawn}");
+    Ok(())
+}
+
 #[test]
 fn metal_releases_uhd_surfaces_after_clearing_history() -> Result<(), String> {
     if !has_metal() {
@@ -273,7 +315,7 @@ fn metal_releases_uhd_surfaces_after_clearing_history() -> Result<(), String> {
         let _ = tx.send(());
     }
     let mut display = Presenter::offscreen(640, 360)?;
-    // Keep the first image pinned across cache flushes. Later pictures
+    // Keep the first image pinned across submissions. Later pictures
     // can leave history on the next iteration.
     let mut releases = Vec::new();
     for deep in [false, true, true, true] {

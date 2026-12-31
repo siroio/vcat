@@ -68,7 +68,7 @@ vcat ctl snapshot
 ## 映像と音声
 
 - `vcat ctl get decoder` は `videotoolbox` または `cpu`。VideoToolbox が返す NV12・P010 を Core Video 経由で Metal に渡す。入力やコーデックが非対応なら CPU デコードを試す。`videotoolbox` は使用経路を示し、チップ内の専用回路が常に使われるという保証はない。
-- 既定の履歴上限は表示中のコマを除いて 128 MiB。共有できる画素面は表示時にだけ Metal に割り当て、表示しないコマのテクスチャを作らない。`get cache-bytes` は履歴の使用量。`get gpu-bytes` は Metal の割り当て量で、履歴以外の領域も含む。Apple Silicon は統合メモリを使うため、プロセスの常駐量と合算しない。
+- 既定の履歴上限は表示中のコマを除いて 128 MiB。共有できる画素面は表示時にだけ Metal に割り当て、表示しないコマのテクスチャを作らない。`get cache-bytes` は履歴の使用量。`get gpu-bytes` は [Metal デバイス全体の割り当て量](https://developer.apple.com/documentation/metal/mtldevice/currentallocatedsize) で、履歴以外の領域も含む。Apple Silicon は統合メモリを使うため、プロセスの常駐量と合算しない。
 - PQ・HLG は既定で SDR に変換する。対応画面で `vcat ctl native-hdr on` を指定し、10 ビット PQ・BT.2020 の入力で `vcat ctl get output` が `edr` なら EDR 出力中。比較、縮小プレビューは SDR で使用する。
 - 音声は Core Audio を使う。`vcat ctl get audio-devices` で出力先を列挙できる。既定はステレオ、48 kHz。5.1、7.1、機器に合わせる設定も選べる。出力先を固定した場合、取り外しても別の出力先に自動で切り替えない。
 
@@ -81,6 +81,7 @@ export LIBASS_DIR="$(brew --prefix libass)"
 export PATH="$FFMPEG_DIR/bin:$PATH"
 ./build-macos.sh
 cargo test --locked --release --workspace -- --test-threads=1
+cargo test --locked --release -p vcat-render --lib macos::tests::staging_uhd_history_does_not_allocate_metal_plane_views -- --exact --ignored --nocapture
 cargo test --locked --release -p vcat-decode --test decode --test hdr -- --ignored --test-threads=1
 cargo test --locked --release --test macos --test playback --test captions -- --ignored --test-threads=1
 bash packaging/macos/test-app.sh target/release/vcat.app

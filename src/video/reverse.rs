@@ -838,7 +838,10 @@ impl Movie {
     /// approximate depth in source pictures. Used for scheduling only.
     pub fn overdue_scan(&self) -> Option<(usize, u32)> {
         let scan = self.reverse.scan.as_ref()?;
-        (!self.reverse.rejoin && !scan.at_anchor && scan.slots > 0 && scan.behind(self.runway()))
+        // VideoToolbox has no loan slots. Spread a late dependency scan
+        // over the cached steps instead of blocking on the last one.
+        let paced = scan.slots > 0 || (cfg!(target_os = "macos") && self.decoder.hardware());
+        (!self.reverse.rejoin && !scan.at_anchor && paced && scan.behind(self.runway()))
             .then(|| (scan.horizon, scan.depth(self.decoder.fps())))
     }
 
@@ -868,8 +871,12 @@ impl Movie {
         let Some(last) = scan.last else {
             return Duration::ZERO;
         };
+        // VideoToolbox returns a completed picture on each receive.
+        // There is no pending driver upload queue to throttle between
+        // pictures. The worker still polls input after every decode.
         if self.reverse.rejoin
             || scan.at_anchor
+            || (cfg!(target_os = "macos") && scan.slots == 0)
             || !self.decoder.hardware()
             || (!self.reverse.lead.is_empty() && self.history.can_stage())
         {

@@ -70,6 +70,8 @@ jobs:
             fi
             exit 1
           fi
+      - name: Measure Metal staging separately from the decoder pool
+        run: cargo test --release --locked -p vcat-render --lib macos::tests::staging_uhd_history_does_not_allocate_metal_plane_views -- --ignored --exact --nocapture
       - name: Verify hardware decoding and Main 10 pixel buffers
         if: ${{ !cancelled() }}
         run: cargo test --release --locked -p vcat-decode --test decode --test hdr --no-fail-fast -- --ignored --test-threads=1
