@@ -14,9 +14,9 @@ pub use storage::{Marker, Positions};
 
 pub use bindings::{Binding, Device, InputAction};
 pub use command::{
-    AudioLayout, Cli, Command, Repeat, Track, VOLUME_STEP, parse_cli, parse_command,
+    AudioLayout, Cli, Command, Repeat, Track, VOLUME_STEP, parse_cli, parse_command, plugin_name,
 };
-pub use config::{Config, DEFAULT_PROFILE};
+pub use config::{Config, DEFAULT_PROFILE, PluginValue};
 #[cfg(windows)]
 pub use pipe::{Listener, send, serve, try_send};
 pub use playlist::Playlist;

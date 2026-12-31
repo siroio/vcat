@@ -1,6 +1,7 @@
 //! The inspector is a separate GPUI window. It issues the same player commands
 //! as the transport and CLI. Opening it never resizes the video surface.
 mod inputs;
+mod plugins;
 
 use super::{Source, View, icons::Icon, pick, theme::*, title_options};
 use gpui::{
@@ -18,9 +19,18 @@ const SYSTEM_OUTPUT: &str = "システムの既定のデバイス";
 
 const KEYS: usize = 4;
 const PROFILES: usize = 5;
+const PLUGINS: usize = 6;
 // Leave the entire playback page visible, including the resume privacy note.
 const MIN_HEIGHT: f32 = 282.;
-const PAGES: [&str; 6] = ["再生", "映像", "音声", "字幕", "操作", "プロファイル"];
+const PAGES: [&str; 7] = [
+    "再生",
+    "映像",
+    "音声",
+    "字幕",
+    "操作",
+    "プロファイル",
+    "プラグイン",
+];
 
 pub(super) struct Settings {
     owner: Entity<View>,
@@ -29,6 +39,7 @@ pub(super) struct Settings {
     devices: Outputs,
     expanded: Option<Choice>,
     editor: Editor,
+    plugins: plugins::Manager,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,6 +108,7 @@ impl View {
                     devices: Outputs::default(),
                     expanded: None,
                     editor: Editor::new(cx),
+                    plugins: plugins::Manager::default(),
                 }
             })
         });
@@ -195,6 +207,12 @@ impl Settings {
         let page = self.owner.read(cx).page.unwrap_or(0);
         let count = PAGES.len();
         if self.editor_key(event, cx) {
+            return;
+        }
+        if page == PLUGINS
+            && matches!(event.keystroke.key.as_str(), "esc" | "escape")
+            && self.plugin_back(cx)
+        {
             return;
         }
         let chord = super::input::chord(&event.keystroke.key, event.keystroke.modifiers);
@@ -950,6 +968,7 @@ impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.owner.read(cx).page.unwrap_or(0).min(PAGES.len() - 1);
         self.sync_editor(page, window, cx);
+        self.sync_plugins(page, cx);
         if page == 2
             && self.owner.read(cx).cfg().audio_device.is_some()
             && matches!(self.devices, Outputs::Unrequested)
@@ -958,10 +977,10 @@ impl Render for Settings {
         }
         let owner = self.owner.read(cx);
         let cfg = owner.cfg();
-        let dirty = owner.state.dirty;
+        let dirty = owner.state.dirty || self.plugins.editing();
         let editing = self.editor.editing();
         let toolbar = self.editor_toolbar(page, cx);
-        let saved = owner.state.saved;
+        let saved = owner.state.saved && !self.plugins.editing();
         let err = self
             .editor
             .error
@@ -974,6 +993,7 @@ impl Render for Settings {
             1 => video(owner, self.expanded == Some(Choice::VideoInfo), cx),
             2 | 3 => tracks(owner, page == 3, self, cx),
             KEYS => self.shortcuts(cfg, cx),
+            PLUGINS => self.plugins_page(cfg, cx),
             _ => self.profiles(cfg, cx),
         };
         let conflict = self.conflict(cfg);
@@ -1104,7 +1124,7 @@ impl Render for Settings {
                                     s.cancel_edit(cx);
                                 } else if editing {
                                     s.apply_binding(false, cx);
-                                } else {
+                                } else if s.apply_plugin_edit(cx) {
                                     s.command(Command::SaveSettings, cx);
                                 }
                             })),

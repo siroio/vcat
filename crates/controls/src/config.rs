@@ -3,10 +3,55 @@ use crate::{
     bindings::Bindings,
     command::{delay, plugin_name, speed, volume},
 };
-use std::{env, fs, io, path::PathBuf, str::FromStr, sync::Arc};
+use std::{collections::BTreeMap, env, fs, io, path::PathBuf, str::FromStr, sync::Arc};
 use toml_edit::{DocumentMut, TableLike};
 
 pub const DEFAULT_PROFILE: &str = "default";
+
+/// The same three scalar types are understood by Lua, TOML and the controls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginValue {
+    Boolean(bool),
+    Integer(i64),
+    Text(String),
+}
+
+impl PluginValue {
+    pub fn text(text: &str) -> Result<&str, &'static str> {
+        if text.chars().count() > 256
+            || text
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            return Err("プラグインの文字列は1行256文字までです");
+        }
+        Ok(text)
+    }
+
+    pub fn parse_input(&self, text: &str) -> Result<Self, &'static str> {
+        match self {
+            Self::Boolean(_) => text
+                .parse()
+                .map(Self::Boolean)
+                .map_err(|_| "true または false を指定してください"),
+            Self::Integer(_) => text
+                .parse()
+                .map(Self::Integer)
+                .map_err(|_| "整数を指定してください"),
+            Self::Text(_) => Ok(Self::Text(Self::text(text)?.into())),
+        }
+    }
+}
+
+impl std::fmt::Display for PluginValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Boolean(v) => v.fmt(f),
+            Self::Integer(v) => v.fmt(f),
+            Self::Text(v) => f.write_str(v),
+        }
+    }
+}
 
 pub(crate) fn profile_name(name: &str) -> Result<&str, &'static str> {
     if name.trim() != name
@@ -42,6 +87,7 @@ pub struct Config {
     pub hwdec: bool,
     /// Ordered names of scripts in `plugins/<name>.lua` next to the config file.
     pub plugins: Vec<String>,
+    pub plugin_options: BTreeMap<String, BTreeMap<String, PluginValue>>,
     pub profile: String,
     pub profiles: Arc<[String]>,
     pub(crate) bindings: Bindings,
@@ -71,6 +117,7 @@ impl Default for Config {
             backstep_rate: 30,
             hwdec: true,
             plugins: Vec::new(),
+            plugin_options: BTreeMap::new(),
             profile: DEFAULT_PROFILE.into(),
             profiles: Arc::new([DEFAULT_PROFILE.into()]),
             bindings: Bindings::default(),
@@ -276,6 +323,38 @@ impl Config {
                     return Err(format!("plugins.enabled: duplicate plugin '{name}'"));
                 }
                 cfg.plugins.push(name.into());
+            }
+        }
+        if cfg.profile == DEFAULT_PROFILE
+            && let Some(options) = section("plugins")?.and_then(|t| t.get("options"))
+        {
+            for (name, fields) in options
+                .as_table_like()
+                .ok_or("plugins.options must be a table")?
+                .iter()
+            {
+                plugin_name(name)?;
+                let fields = fields
+                    .as_table_like()
+                    .ok_or_else(|| format!("plugins.options.{name} must be a table"))?;
+                for (key, v) in fields.iter() {
+                    plugin_name(key)?;
+                    let parsed = if let Some(v) = v.as_bool() {
+                        PluginValue::Boolean(v)
+                    } else if let Some(v) = v.as_integer() {
+                        PluginValue::Integer(v)
+                    } else if let Some(v) = v.as_str() {
+                        PluginValue::Text(PluginValue::text(v)?.into())
+                    } else {
+                        return Err(format!(
+                            "plugins.options.{name}.{key}: expected a boolean, integer or string"
+                        ));
+                    };
+                    cfg.plugin_options
+                        .entry(name.into())
+                        .or_default()
+                        .insert(key.into(), parsed);
+                }
             }
         }
         for device in [Device::Keyboard, Device::Mouse] {

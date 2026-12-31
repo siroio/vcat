@@ -180,6 +180,8 @@ pub enum Command {
     Status,
     Get(String),
     Plugin(String),
+    EnablePlugin(String, bool),
+    PluginOption(String, String, Option<String>),
     ReloadPlugins,
     Quit,
 }
@@ -203,8 +205,10 @@ pub fn parse_cli(mut args: impl Iterator<Item = OsString>) -> Result<Cli, String
         Some("ctl") => {
             let name = args.next().ok_or("expected a command after ctl")?;
             let mut arg = args.next();
-            if matches!(name.to_str(), Some("bind" | "mouse-bind" | "plugin"))
-                && let Some(first) = arg.as_mut()
+            if matches!(
+                name.to_str(),
+                Some("bind" | "mouse-bind" | "plugin" | "plugins")
+            ) && let Some(first) = arg.as_mut()
             {
                 for part in args.by_ref() {
                     first.push(" ");
@@ -260,7 +264,7 @@ pub fn parse_command(text: &str) -> Result<Command, String> {
     command(name, arg)
 }
 
-pub(crate) fn plugin_name(name: &str) -> Result<&str, &'static str> {
+pub fn plugin_name(name: &str) -> Result<&str, &'static str> {
     if name.is_empty()
         || !name
             .bytes()
@@ -335,6 +339,7 @@ fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
         ("settings", Some("subtitle")) => Settings(Some(3)),
         ("settings", Some("keys")) => Settings(Some(4)),
         ("settings", Some("profiles")) => Settings(Some(5)),
+        ("settings", Some("plugins")) => Settings(Some(6)),
         ("settings", Some("off")) => Settings(None),
         ("profile", Some(name)) => Profile(profile_name(name)?.into()),
         ("profile-save", Some(name)) => SaveProfile(profile_name(name)?.into()),
@@ -372,6 +377,24 @@ fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
         ("quit", None) => Quit,
         ("plugin", Some(text)) => Plugin(plugin_invocation(text)?.into()),
         ("plugins", Some("reload")) => ReloadPlugins,
+        ("plugins", Some(args)) => {
+            let mut parts = args.splitn(4, ' ');
+            let verb = parts.next().unwrap();
+            let name = plugin_name(parts.next().unwrap_or_default())?.to_owned();
+            match (verb, parts.next(), parts.next()) {
+                ("enable" | "disable", None, None) => EnablePlugin(name, verb == "enable"),
+                ("set", Some(key), Some(text)) => PluginOption(
+                    name,
+                    plugin_name(key)?.into(),
+                    Some(crate::PluginValue::text(text)?.into()),
+                ),
+                ("reset", Some(key), None) => PluginOption(name, plugin_name(key)?.into(), None),
+                _ => return Err(
+                    "expected plugins enable|disable NAME, set NAME KEY VALUE or reset NAME KEY"
+                        .into(),
+                ),
+            }
+        }
         ("get", Some(key)) if !key.is_empty() && !key.contains(char::is_whitespace) => {
             Get(key.into())
         }
@@ -436,9 +459,11 @@ impl Command {
             Settings(None) => "settings off".into(),
             Settings(Some(i)) => format!(
                 "settings {}",
-                ["playback", "video", "audio", "subtitle", "keys", "profiles"]
-                    .get(*i)
-                    .ok_or("unknown settings tab")?
+                [
+                    "playback", "video", "audio", "subtitle", "keys", "profiles", "plugins"
+                ]
+                .get(*i)
+                .ok_or("unknown settings tab")?
             ),
             Profile(name) => format!("profile {}", profile_name(name)?),
             SaveProfile(name) => format!("profile-save {}", profile_name(name)?),
@@ -475,6 +500,21 @@ impl Command {
             Seek(_) => return Err("negative seek".into()),
             Get(key) => format!("get {key}"),
             Plugin(name) => format!("plugin {}", plugin_invocation(name)?),
+            EnablePlugin(name, enable) => format!(
+                "plugins {} {}",
+                if *enable { "enable" } else { "disable" },
+                plugin_name(name)?
+            ),
+            PluginOption(name, key, value) => {
+                let (name, key) = (plugin_name(name)?, plugin_name(key)?);
+                match value {
+                    Some(text) => format!(
+                        "plugins set {name} {key} {}",
+                        crate::PluginValue::text(text)?
+                    ),
+                    None => format!("plugins reset {name} {key}"),
+                }
+            }
             ReloadPlugins => "plugins reload".into(),
             Open(path) | SubtitleAdd(path) => {
                 // The caller and the player need not have the same working directory.

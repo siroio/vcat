@@ -35,7 +35,7 @@ vcat ctl tone-mapping auto|off | native-hdr on|off | hwdec auto|no | cache-limit
 vcat ctl rewind on|off       start or stop continuous reverse stepping
 vcat ctl backstep-rate FPS   reverse stepping rate (1..1000)
 vcat ctl autoplay on|off | auto-next on|off | resume on|off | save-settings
-vcat ctl settings [playback|video|audio|subtitle|keys|profiles|off]
+vcat ctl settings [playback|video|audio|subtitle|keys|profiles|plugins|off]
 vcat ctl bind KEY COMMAND | unbind KEY
 vcat ctl mouse-bind BUTTON COMMAND | mouse-unbind BUTTON
 vcat ctl profile NAME | profile-save NAME | profile-delete NAME
@@ -54,7 +54,9 @@ vcat ctl playlist-select N | playlist-move FROM TO | playlist-remove N
 vcat ctl playlist-sort | playlist-reverse | panel list|review|off
 vcat ctl seek SECONDS        absolute position
 vcat ctl status | activate
-vcat ctl plugin NAME [TEXT] | plugins reload | get plugin-commands
+vcat ctl plugin NAME [TEXT] | plugins reload | get plugins | get plugin-commands
+vcat ctl plugins enable NAME | plugins disable NAME
+vcat ctl plugins set NAME KEY VALUE | plugins reset NAME KEY
 vcat ctl get NAME            file state position duration frame resolution
                              decoder audio cache-bytes cache-hits refills index count
                              volume muted repeat gpu-bytes gpu-budget presented skipped error
