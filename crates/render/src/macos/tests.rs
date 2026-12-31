@@ -81,6 +81,10 @@ unsafe extern "C" {
     ) -> *const c_void;
     fn CFRelease(object: *const c_void);
     static kCFBooleanTrue: *const c_void;
+    // These are callback tables exported by value. Only their addresses
+    // are passed through to CoreFoundation.
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
     static kCVPixelBufferMetalCompatibilityKey: *const c_void;
     static kCVPixelBufferIOSurfacePropertiesKey: *const c_void;
     fn CVPixelBufferCreateWithBytes(
@@ -114,13 +118,15 @@ fn decoder_frame(display: &mut Presenter, deep: bool) -> Result<Picture, String>
     // SAFETY: front half black, back half white, neutral interleaved chroma.
     // These buffers have the same IOSurface backing used by VideoToolbox.
     unsafe {
+        let key_callbacks = &raw const kCFTypeDictionaryKeyCallBacks;
+        let value_callbacks = &raw const kCFTypeDictionaryValueCallBacks;
         let empty = CFDictionaryCreate(
             ptr::null(),
             ptr::null(),
             ptr::null(),
             0,
-            ptr::null(),
-            ptr::null(),
+            key_callbacks,
+            value_callbacks,
         );
         assert!(!empty.is_null());
         let keys = [
@@ -128,21 +134,27 @@ fn decoder_frame(display: &mut Presenter, deep: bool) -> Result<Picture, String>
             kCVPixelBufferMetalCompatibilityKey,
         ];
         let values = [empty, kCFBooleanTrue];
+        // CoreVideo may retain the attributes and consult them when it
+        // creates the Metal view. Keep the nested IOSurface dictionary
+        // alive for the entire lifetime of the attributes.
         let attrs = CFDictionaryCreate(
             ptr::null(),
             keys.as_ptr(),
             values.as_ptr(),
             2,
-            ptr::null(),
-            ptr::null(),
+            key_callbacks,
+            value_callbacks,
         );
         assert!(!attrs.is_null());
         let mut buffer = ptr::null_mut();
         let format = u32::from_be_bytes(if deep { *b"x420" } else { *b"420v" });
+        eprintln!("CVPixelBufferCreate({format:#x})");
         let result = CVPixelBufferCreate(ptr::null(), 64, 32, format, attrs, &mut buffer);
         CFRelease(attrs);
         CFRelease(empty);
         assert_eq!(result, 0);
+        assert!(!buffer.is_null());
+        eprintln!("Writing IOSurface planes");
         assert!(!CVPixelBufferGetIOSurface(buffer).is_null());
         assert_eq!(CVPixelBufferLockBaseAddress(buffer, 0), 0);
         for (plane, h) in [(0, 32), (1, 16)] {
@@ -171,6 +183,7 @@ fn decoder_frame(display: &mut Presenter, deep: bool) -> Result<Picture, String>
             }
         }
         assert_eq!(CVPixelBufferUnlockBaseAddress(buffer, 0), 0);
+        eprintln!("Creating Metal views");
         let uploaded = display.upload_videotoolbox(buffer, 64, 32);
         // Exercise the renderer's retain before any command is encoded.
         CFRelease(buffer);
@@ -189,10 +202,12 @@ fn metal_retains_nv12_and_p010_until_completion() -> Result<(), String> {
         frame.set_video_info(1, 1, 1, 1);
         assert!(frame.bytes() >= 64 * 32 * 3 / if deep { 1 } else { 2 });
         assert!(frame.recyclable(), "An IOSurface should be shared in place");
+        eprintln!("Submitting and reading back the retained surface");
         display.show_with(&frame, Delivery::Ordered { not_before: None })?;
         let pixels = display.capture()?.pixels;
         assert_eq!(pixels[0], [0, 0, 0, 255]);
         assert_eq!(pixels[63], [255, 255, 255, 255]);
+        eprintln!("Releasing the last picture during submission");
         display.show(&frame)?;
         drop(frame);
     }
