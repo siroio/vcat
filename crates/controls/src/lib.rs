@@ -15,7 +15,8 @@ pub use storage::{Marker, Positions};
 
 pub use bindings::{Binding, Device, InputAction};
 pub use command::{
-    AudioLayout, Cli, Command, Repeat, Track, VOLUME_STEP, parse_cli, parse_command, plugin_name,
+    AudioLayout, Cli, Command, Repeat, Track, VOLUME_STEP, decoder_key, parse_cli, parse_command,
+    plugin_name,
 };
 pub use config::{Config, DEFAULT_PROFILE, PluginValue};
 pub use options::{CaptionColor, Options, Preference, StereoMode};

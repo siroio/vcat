@@ -353,6 +353,21 @@ impl Config {
         );
 
         self.options.save(root, &before.options, full)?;
+        // Merge edits per codec. A reset must mask the default profile's
+        // decoder even when a caller cleared its local map altogether.
+        for (section, current, previous) in [
+            ("video", &self.video_decoders, &before.video_decoders),
+            ("audio", &self.audio_decoders, &before.audio_decoders),
+        ] {
+            let codecs: BTreeSet<_> = current.keys().chain(previous.keys()).collect();
+            for codec in codecs {
+                if full || current.get(codec) != previous.get(codec) {
+                    let decoder = current.get(codec).map_or("auto", String::as_str);
+                    put(table(root, section)?, "decoders", codec, decoder.into())?;
+                }
+            }
+        }
+
         // Only write inputs edited in this session. Preserve comments, original
         // key aliases, and unrelated shortcuts edited on disk since startup.
         for device in [Device::Keyboard, Device::Mouse] {

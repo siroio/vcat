@@ -38,6 +38,20 @@ impl FromStr for AudioLayout {
 /// Change in percentage points for volume-up and volume-down.
 pub const VOLUME_STEP: u8 = 5;
 
+const SETTINGS_PAGES: &[&str] = &[
+    "playback",
+    "video",
+    "audio",
+    "subtitle",
+    "keys",
+    "profiles",
+    "plugins",
+    "updates",
+    "interface",
+    "decoders",
+    "mixer",
+];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Track {
     #[default]
@@ -137,6 +151,11 @@ pub enum Command {
     SpeedUp,
     SpeedDown,
     Set(crate::Preference),
+    Decoder {
+        audio: bool,
+        codec: String,
+        decoder: String,
+    },
     StepRate(u32),
     AudioTrack(Track),
     AudioDevice(Option<String>),
@@ -275,6 +294,40 @@ pub fn parse_command(text: &str) -> Result<Command, String> {
     command(name, arg)
 }
 
+// FFmpeg names include leading digits (4xm) and hyphens (libvpx-vp9).
+// Availability and codec compatibility depend on the loaded FFmpeg build.
+fn decoder_token(name: &str) -> bool {
+    matches!(name.as_bytes().first(), Some(b'a'..=b'z' | b'0'..=b'9'))
+        && name
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+/// Split a decoder preference key into its audio flag and codec name.
+pub fn decoder_key(key: &str) -> Option<(bool, &str)> {
+    let (section, codec) = key.split_once(".decoders.")?;
+    let audio = match section {
+        "video" => false,
+        "audio" => true,
+        _ => return None,
+    };
+    decoder_token(codec).then_some((audio, codec))
+}
+
+pub(crate) fn validate_decoder(
+    audio: bool,
+    codec: &str,
+    decoder: &str,
+) -> Result<(), &'static str> {
+    if !decoder_token(codec) || !decoder_token(decoder) {
+        return Err("expected lowercase FFmpeg codec and decoder names");
+    }
+    if audio && matches!(decoder, "cpu" | "gpu") {
+        return Err("cpu and gpu are video decoder choices only");
+    }
+    Ok(())
+}
+
 pub fn plugin_name(name: &str) -> Result<&str, &'static str> {
     if name.is_empty()
         || !name
@@ -306,7 +359,16 @@ fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
             let (key, value) = pair
                 .split_once(' ')
                 .ok_or("expected set section.key value")?;
-            Set(crate::Preference::parse(key, value)?)
+            if let Some((audio, codec)) = decoder_key(key) {
+                validate_decoder(audio, codec, value)?;
+                Decoder {
+                    audio,
+                    codec: codec.into(),
+                    decoder: value.into(),
+                }
+            } else {
+                Set(crate::Preference::parse(key, value)?)
+            }
         }
         ("step-rate", Some(n)) => StepRate(
             n.parse()
@@ -356,16 +418,14 @@ fn command(name: &str, arg: Option<&str>) -> Result<Command, String> {
                 .ok_or("backstep-rate must be 1..1000")?,
         ),
         ("save-settings", None) => SaveSettings,
-        ("settings", None | Some("playback")) => Settings(Some(0)),
-        ("settings", Some("video")) => Settings(Some(1)),
-        ("settings", Some("audio")) => Settings(Some(2)),
-        ("settings", Some("subtitle")) => Settings(Some(3)),
-        ("settings", Some("keys")) => Settings(Some(4)),
-        ("settings", Some("profiles")) => Settings(Some(5)),
-        ("settings", Some("plugins")) => Settings(Some(6)),
-        ("settings", Some("updates")) => Settings(Some(7)),
-        ("settings", Some("interface")) => Settings(Some(8)),
+        ("settings", None) => Settings(Some(0)),
         ("settings", Some("off")) => Settings(None),
+        ("settings", Some(page)) => Settings(Some(
+            SETTINGS_PAGES
+                .iter()
+                .position(|&s| s == page)
+                .ok_or("unknown settings tab")?,
+        )),
         ("profile", Some(name)) => Profile(profile_name(name)?.into()),
         ("profile-save", Some(name)) => SaveProfile(profile_name(name)?.into()),
         ("profile-delete", Some(name)) => DeleteProfile(profile_name(name)?.into()),
@@ -465,6 +525,15 @@ impl Command {
             SpeedUp => "speed-up".into(),
             SpeedDown => "speed-down".into(),
             Set(pref) => pref.request(),
+            Decoder {
+                audio,
+                codec,
+                decoder,
+            } => {
+                validate_decoder(*audio, codec, decoder)?;
+                let section = if *audio { "audio" } else { "video" };
+                format!("set {section}.decoders.{codec} {decoder}")
+            }
             StepRate(n) => format!("step-rate {n}"),
             AudioTrack(t) => format!("audio-track {t}"),
             AudioLayout(layout) => format!("audio-layout {}", layout.name()),
@@ -488,19 +557,7 @@ impl Command {
             Settings(None) => "settings off".into(),
             Settings(Some(i)) => format!(
                 "settings {}",
-                [
-                    "playback",
-                    "video",
-                    "audio",
-                    "subtitle",
-                    "keys",
-                    "profiles",
-                    "plugins",
-                    "updates",
-                    "interface"
-                ]
-                .get(*i)
-                .ok_or("unknown settings tab")?
+                SETTINGS_PAGES.get(*i).ok_or("unknown settings tab")?
             ),
             Profile(name) => format!("profile {}", profile_name(name)?),
             SaveProfile(name) => format!("profile-save {}", profile_name(name)?),
