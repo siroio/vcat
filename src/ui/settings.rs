@@ -1,5 +1,5 @@
 //! The inspector is a separate GPUI window. It issues the same player commands
-//! as the transport and CLI; opening it never resizes the D3D video surface.
+//! as the transport and CLI. Opening it never resizes the video surface.
 mod inputs;
 
 use super::{Source, View, icons::Icon, pick, theme::*, title_options};
@@ -1090,7 +1090,14 @@ impl Render for Settings {
                             .w(px(if confirm.is_some() { 105. } else { 82. }))
                             .when(modal || dirty && !saved, |s| s.border_color(rgb(ACCENT)))
                             .child(primary)
-                            .when(!modal, |s| s.tooltip(tooltip("設定を保存  Ctrl+S")))
+                            .when(!modal, |s| {
+                                let hint = if cfg!(target_os = "macos") {
+                                    "設定を保存  ⌘S"
+                                } else {
+                                    "設定を保存  Ctrl+S"
+                                };
+                                s.tooltip(tooltip(hint))
+                            })
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if let Some(command) = &confirm {
                                     s.command(command.clone(), cx);

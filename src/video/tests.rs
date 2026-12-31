@@ -2282,10 +2282,26 @@ fn measure_rewind() -> Result<(), String> {
     let initial_history = movie.history.extra_bytes();
     let forward_local = display.memory_budget().map(|m| m.usage_bytes);
     let mut peak_local = forward_local;
+    #[cfg(target_os = "macos")]
+    if from == "step" && movie.decoder.hardware() {
+        // A large jump retains the skipped pictures as CVPixelBuffers.
+        // Only the selected picture should acquire new Metal plane views.
+        let frame = movie.current().unwrap().image.bytes();
+        if initial_history / frame >= 8
+            && let (Some(open), Some(forward)) = (open_local, forward_local)
+        {
+            assert!(
+                forward.saturating_sub(open) <= initial_history as u64,
+                "jump mapped the entire history into Metal: {open} -> {forward} for {initial_history} bytes"
+            );
+        }
+    }
     let mut hits = Vec::new();
     let mut misses = Vec::new();
     let mut latency = Vec::new();
     let mut worst_command = Duration::ZERO;
+    let mut intervals = Vec::new();
+    let mut last_step = None;
     let mut worst_idle = Duration::ZERO;
     let trace = env::var_os("VCAT_REVERSE_TRACE").is_some();
     let initial_count = display.present_count()?;
@@ -2327,6 +2343,10 @@ fn measure_rewind() -> Result<(), String> {
         let before = Instant::now();
         movie.step(-1, display)?;
         let elapsed = before.elapsed();
+        let completed = Instant::now();
+        if let Some(previous) = last_step.replace(completed) {
+            intervals.push(completed.duration_since(previous));
+        }
         worst_command = worst_command.max(elapsed);
         let ms = if rate == 0 { elapsed } else { due.elapsed() }.as_secs_f64() * 1e3;
         latency.push(ms);
@@ -2384,6 +2404,17 @@ fn measure_rewind() -> Result<(), String> {
     );
     eprintln!(
         "GPU allocated bytes open={open_local:?} forward={forward_local:?} peak={peak_local:?}"
+    );
+    intervals.sort();
+    eprintln!(
+        "step intervals p50={:.2?} p95={:.2?} max={:.2?} gaps>100ms={}",
+        intervals[(intervals.len() - 1) / 2],
+        intervals[(intervals.len() - 1) * 95 / 100],
+        intervals.last().unwrap(),
+        intervals
+            .iter()
+            .filter(|d| **d > Duration::from_millis(100))
+            .count()
     );
     assert!(peak <= config.frame_limit_mib * 1024 * 1024);
     assert!(retained <= movie.decoder.rewind_slots());

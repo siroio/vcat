@@ -37,6 +37,8 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}
     die "install the native shared libraries with 'brew install ffmpeg@8 libass'"
 
 if [[ $build == yes ]]; then
+    xcrun -sdk macosx metal --version >/dev/null 2>&1 ||
+        die "install the Metal compiler from Xcode Settings > Components"
     if [[ $profile == release ]]; then
         cargo build --release --locked --bin vcat
     else

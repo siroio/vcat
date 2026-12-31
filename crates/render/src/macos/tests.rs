@@ -273,8 +273,8 @@ fn metal_releases_uhd_surfaces_after_clearing_history() -> Result<(), String> {
         let _ = tx.send(());
     }
     let mut display = Presenter::offscreen(640, 360)?;
-    // Keep the first image pinned across a cache flush (over 64 MiB of
-    // imports). Later pictures can leave history on the next iteration.
+    // Keep the first image pinned across cache flushes. Later pictures
+    // can leave history on the next iteration.
     let mut releases = Vec::new();
     for deep in [false, true, true, true] {
         let (tx, rx) = mpsc::channel::<()>();

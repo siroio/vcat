@@ -94,7 +94,7 @@ jobs:
           fi
       - name: Check Apple Silicon app bundle
         if: ${{ !cancelled() && steps.player.outcome == 'success' }}
-        run: ./build-macos.sh --no-build
+        run: ./build-macos.sh
       - name: Verify the app through Launch Services and Metal presentation counts
         if: ${{ !cancelled() && steps.player.outcome == 'success' }}
         timeout-minutes: 3

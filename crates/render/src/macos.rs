@@ -280,8 +280,8 @@ impl Presenter {
         Ok(self.wrap((width, height), self.gpu.rgb(bytes, width, height, true)?))
     }
 
-    // VideoToolbox hands out complete images. Uploading a CVPixelBuffer
-    // creates plane views immediately, with no deferred blit batch to flush.
+    // History keeps the decoder buffers. Metal plane views are created at
+    // draw time, so there is no pending batch of texture copies to flush.
     pub fn finish_preroll(&mut self) {}
     pub fn preroll_ready(&self, _submit: bool) -> bool {
         self.gpu.status() & native::BUSY == 0

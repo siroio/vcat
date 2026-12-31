@@ -29,6 +29,7 @@ enum { DrawError = -1, DrawBusy = 0, DrawAccepted = 1, DrawHidden = 2 };
 @public
     id<MTLTexture> y, uv;
     CVPixelBufferRef pixel;
+    VCLayout layout;
     CVMetalTextureRef yRef, uvRef;
 }
 @end
@@ -337,6 +338,63 @@ static id<MTLTexture> plane(VCatMetal *gpu, CVPixelBufferRef source, size_t inde
     return CVMetalTextureGetTexture(*ref);
 }
 
+static VCatTexture *video_planes(VCatMetal *gpu, CVPixelBufferRef source, VCLayout *layout) {
+    size_t w = layout->y[0], h = layout->y[1], cw = layout->uv[0], ch = layout->uv[1];
+    size_t cost = layout->bytes;
+    bool planar = cw != 0, deep = layout->depth == 10;
+    MTLPixelFormat yFormat = !planar ? MTLPixelFormatBGRA8Unorm :
+        (deep ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm);
+    MTLPixelFormat uvFormat = deep ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
+    VCatTexture *image = [VCatTexture new];
+    if (layout->shared) {
+        // Evict unused bindings even during a rapid series of UHD draws.
+        // In-flight commands retain the wrappers until the GPU finishes.
+        const size_t batch = 32 * 1024 * 1024;
+        if (gpu->mappedSinceFlush && cost > batch - gpu->mappedSinceFlush) {
+            CVMetalTextureCacheFlush(gpu->cache, 0);
+            gpu->mappedSinceFlush = 0;
+        }
+        gpu->mappedSinceFlush += MIN(cost, batch);
+        image->y = plane(gpu,source,0,yFormat,layout->y,&image->yRef);
+        if (planar) image->uv = plane(gpu,source,1,uvFormat,layout->uv,&image->uvRef);
+        if (image->y && (!planar || image->uv)) {
+            image->pixel = CVPixelBufferRetain(source);
+            return image;
+        }
+        image = [VCatTexture new]; // Release partial texture wrappers.
+    }
+    if (CVPixelBufferLockBaseAddress(source,kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        gpu.failure = @"VideoToolbox frame cannot be shared or mapped";
+        return nil;
+    }
+    size_t yStride = planar ? CVPixelBufferGetBytesPerRowOfPlane(source,0)
+                            : CVPixelBufferGetBytesPerRow(source);
+    size_t uvStride = planar ? CVPixelBufferGetBytesPerRowOfPlane(source,1) : 0;
+    const void *base = planar ? CVPixelBufferGetBaseAddressOfPlane(source,0)
+                             : CVPixelBufferGetBaseAddress(source);
+    image->y = upload(gpu->device,yFormat,(uint32_t)w,(uint32_t)h,base,yStride);
+    if (planar) {
+        image->uv = upload(gpu->device,uvFormat,(uint32_t)cw,(uint32_t)ch,
+                           CVPixelBufferGetBaseAddressOfPlane(source,1),uvStride);
+    }
+    CVPixelBufferUnlockBaseAddress(source,kCVPixelBufferLock_ReadOnly);
+    if (!image->y || (planar && !image->uv)) {
+        gpu.failure = @"Metal decoder plane upload failed";
+        return nil;
+    }
+    layout->bytes = MAX(cost, image->y.allocatedSize + image->uv.allocatedSize);
+    return image;
+}
+
+// Keep decoder pictures in their original storage. A seek or a direction
+// change may discard the whole window before any of it is drawn.
+static VCatTexture *bind_picture(VCatMetal *gpu, void *picture) {
+    VCatTexture *image = (__bridge VCatTexture *)picture;
+    if (image->y) return image;
+    VCLayout layout = image->layout;
+    return video_planes(gpu, image->pixel, &layout);
+}
+
 void *vcat_metal_video(void *context, CVPixelBufferRef source, unsigned width, unsigned height,
                        VCLayout *layout) {
     @autoreleasepool {
@@ -374,47 +432,15 @@ void *vcat_metal_video(void *context, CVPixelBufferRef source, unsigned width, u
         size_t cost = MAX(CVPixelBufferGetDataSize(source), yStride * h + uvStride * ch);
         *layout = (VCLayout){ {(uint32_t)w,(uint32_t)h}, {(uint32_t)cw,(uint32_t)ch},
                              deep ? 10u : 8u, full, cost, 0 };
-        MTLPixelFormat yFormat = !planar ? MTLPixelFormatBGRA8Unorm :
-            (deep ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm);
-        MTLPixelFormat uvFormat = deep ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
-        VCatTexture *image = [VCatTexture new];
         if (gpu->cache && CVPixelBufferGetIOSurface(source)) {
-            // Fast scans can bind many UHD IOSurfaces within a single age
-            // interval. Also evict unused bindings every 64 MiB of imports.
-            // History and in-flight commands own their CVMetalTexture refs.
-            const size_t batch = 64 * 1024 * 1024;
-            if (gpu->mappedSinceFlush && cost > batch - gpu->mappedSinceFlush) {
-                CVMetalTextureCacheFlush(gpu->cache, 0);
-                gpu->mappedSinceFlush = 0;
-            }
-            gpu->mappedSinceFlush += MIN(cost, batch);
-            image->y = plane(gpu,source,0,yFormat,layout->y,&image->yRef);
-            if (planar) image->uv = plane(gpu,source,1,uvFormat,layout->uv,&image->uvRef);
-            if (image->y && (!planar || image->uv)) {
-                image->pixel = CVPixelBufferRetain(source);
-                layout->shared = 1;
-                return (__bridge_retained void *)image;
-            }
-            image = [VCatTexture new]; // Release partial texture wrappers.
+            VCatTexture *image = [VCatTexture new];
+            layout->shared = 1;
+            image->pixel = CVPixelBufferRetain(source);
+            image->layout = *layout;
+            return (__bridge_retained void *)image;
         }
-        if (CVPixelBufferLockBaseAddress(source,kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
-            gpu.failure = @"VideoToolbox frame cannot be shared or mapped";
-            return NULL;
-        }
-        const void *base = planar ? CVPixelBufferGetBaseAddressOfPlane(source,0)
-                                 : CVPixelBufferGetBaseAddress(source);
-        image->y = upload(gpu->device,yFormat,(uint32_t)w,(uint32_t)h,base,yStride);
-        if (planar) {
-            image->uv = upload(gpu->device,uvFormat,(uint32_t)cw,(uint32_t)ch,
-                               CVPixelBufferGetBaseAddressOfPlane(source,1),uvStride);
-        }
-        CVPixelBufferUnlockBaseAddress(source,kCVPixelBufferLock_ReadOnly);
-        if (!image->y || (planar && !image->uv)) {
-            gpu.failure = @"Metal decoder plane upload failed";
-            return NULL;
-        }
-        layout->bytes = MAX(cost, image->y.allocatedSize + image->uv.allocatedSize);
-        return (__bridge_retained void *)image;
+        // A caller can supply a buffer over borrowed CPU bytes. Copy now.
+        return (__bridge_retained void *)video_planes(gpu, source, layout);
     }
 }
 
@@ -462,6 +488,12 @@ int vcat_metal_draw(void *context, void *picture, void *reference, void *subtitl
         } else {
             output = renderTarget(gpu,width,height,target==TargetReadback);
         }
+        VCatTexture *a = bind_picture(gpu, picture);
+        VCatTexture *b = (reference && reference != picture) ? bind_picture(gpu, reference) : a;
+        if (!a || !b) {
+            dispatch_semaphore_signal(gpu->slots);
+            return DrawError;
+        }
         id<MTLCommandBuffer> cmd = [gpu->queue commandBuffer];
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = output;
@@ -473,8 +505,6 @@ int vcat_metal_draw(void *context, void *picture, void *reference, void *subtitl
             dispatch_semaphore_signal(gpu->slots);
             return DrawError;
         }
-        VCatTexture *a = (__bridge VCatTexture *)picture;
-        VCatTexture *b = reference ? (__bridge VCatTexture *)reference : a;
         VCatTexture *sub = subtitle ? (__bridge VCatTexture *)subtitle : a;
         VCatTexture *thumb = preview ? (__bridge VCatTexture *)preview : a;
         [encoder setRenderPipelineState:(hdr ? gpu->edr : gpu->sdr)];
@@ -490,8 +520,8 @@ int vcat_metal_draw(void *context, void *picture, void *reference, void *subtitl
         [encoder endEncoding];
 
         if (drawable) [cmd presentDrawable:drawable];
-        const void *keepA = a->pixel ? CFRetain(picture) : NULL;
-        const void *keepB = reference && b->pixel ? CFRetain(reference) : NULL;
+        const void *keepA = a->pixel ? CFRetain((__bridge CFTypeRef)a) : NULL;
+        const void *keepB = b != a && b->pixel ? CFRetain((__bridge CFTypeRef)b) : NULL;
         atomic_fetch_add(&gpu->inFlight,1);
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
             @autoreleasepool {
