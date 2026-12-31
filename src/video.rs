@@ -127,7 +127,7 @@ impl Movie {
         };
         if hwdec {
             open(source, device.as_raw()).or_else(|err| {
-                eprintln!("Hardware decode unavailable ({err}), retrying on CPU");
+                diagnostic!("Hardware decode unavailable ({err}), retrying on CPU");
                 open(Source::probe(path)?, std::ptr::null_mut())
             })
         } else {
@@ -171,7 +171,7 @@ impl Movie {
         // submit the picture selected by a valid resume position.
         if let Some(pos) = saved.filter(|&us| movie.decoder.duration_us().is_none_or(|d| us < d)) {
             if let Err(e) = movie.restore_position(pos, display) {
-                eprintln!("Resume: {e}");
+                diagnostic!("Resume: {e}");
                 movie.seek(0, display)?;
             }
         } else {
@@ -213,7 +213,7 @@ impl Movie {
                     Err(e) if explicit_track || self.audio.is_some() => return Err(e.to_string()),
                     Err(e) => {
                         retry_output = matches!(e, AudioError::Device(_));
-                        eprintln!("Audio unavailable: {e}");
+                        diagnostic!("Audio unavailable: {e}");
                         None
                     }
                 }
@@ -405,7 +405,7 @@ impl Movie {
         if let Some(a) = &mut self.audio
             && let Err(err) = a.start(pos.saturating_sub(self.audio_offset))
         {
-            eprintln!("Audio unavailable: {err}");
+            diagnostic!("Audio unavailable: {err}");
             self.retry_output = matches!(err, AudioError::Device(_));
             self.audio = None;
         }
@@ -423,7 +423,7 @@ impl Movie {
                 }
                 Ok(None) => (),
                 Err(err) => {
-                    eprintln!("Audio device error: {err}");
+                    diagnostic!("Audio device error: {err}");
                     self.retry_output = matches!(err, AudioError::Device(_));
                     self.audio = None;
                 }

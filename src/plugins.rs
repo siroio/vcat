@@ -175,7 +175,7 @@ impl Plugins {
             for name in &config.plugins {
                 let file = dir.join(format!("{name}.lua"));
                 if let Err(err) = plugins.add(&file) {
-                    eprintln!("{}: {err}", file.display());
+                    diagnostic!("{}: {err}", file.display());
                 }
             }
         }
@@ -353,7 +353,7 @@ impl Plugins {
             if key == name
                 && let Err(err) = callback.call(state, None)
             {
-                eprintln!("Disabled {key} handler: {err}");
+                diagnostic!("Disabled {key} handler: {err}");
                 return false;
             }
             true

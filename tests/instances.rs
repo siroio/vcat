@@ -250,6 +250,36 @@ fn simultaneous_opens_forward_to_one_player() {
 }
 
 #[test]
+#[ignore = "opens a Windows player and requires ffmpeg.exe"]
+fn player_survives_errors_after_the_launcher_closes_its_pipe() {
+    let f = Fixture::new("pipe");
+    let name = "editor";
+    let movie = f.dir.join("動画 1.mkv");
+    let mut owner = Process::start(
+        f.vcat(name)
+            .arg(&movie)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped()),
+    );
+    until("opened from editor", || {
+        assert!(!owner.exited());
+        (f.request(name, &["get", "state"]).as_deref() == Some("paused")).then_some(())
+    });
+
+    // A detached editor job can outlive the reader of its diagnostics.
+    drop(owner.0.stderr.take().unwrap());
+    let missing = f.dir.join("missing.mkv");
+    let open = f.request(name, &["open", missing.to_str().unwrap()]);
+    assert!(open.is_none());
+    assert!(f.ctl(name, &["get", "error"]).contains("missing.mkv"));
+    f.ctl(name, &["frame-step", "1"]);
+    assert_eq!(f.ctl(name, &["get", "frame"]), "2");
+    assert_eq!(f.ctl(name, &["get", "error"]), "");
+    f.ctl(name, &["quit"]);
+    owner.finish();
+}
+
+#[test]
 #[ignore = "opens two Windows players and requires ffmpeg.exe"]
 fn distinct_instances_keep_independent_playheads_and_lifetimes() {
     let f = Fixture::new("case");

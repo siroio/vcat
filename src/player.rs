@@ -710,7 +710,7 @@ impl Player {
         {
             let pos = if movie.ended { 0 } else { frame.us };
             if let Err(e) = self.positions.save(list.current(), pos) {
-                eprintln!("Resume: {e}");
+                diagnostic!("Resume: {e}");
             }
         }
     }
@@ -832,7 +832,7 @@ impl Player {
                     if !skip_failed || display.device_lost() {
                         return Err(reason);
                     }
-                    eprintln!("Skipping {reason}");
+                    diagnostic!("Skipping {reason}");
                     self.skipped += 1;
                     if self.skipped >= list.len() || (!wrap && list.index() + 1 == list.len()) {
                         return Err(format!(
@@ -864,14 +864,14 @@ impl Player {
         // Open the audio stream before subtitle discovery starts reading the
         // same file. Movie::play starts both clocks at the selected frame.
         if let Err(e) = movie.configure_audio(path, &self.config, self.has_com, false) {
-            eprintln!("Audio unavailable: {e}");
+            diagnostic!("Audio unavailable: {e}");
         }
         self.subtitles = Subtitles::open(path);
         if let Err(e) = self
             .subtitles
             .select(&self.config.subtitle_track.to_string())
         {
-            eprintln!("Subtitles: {e}");
+            diagnostic!("Subtitles: {e}");
         }
         if auto || self.config.autoplay {
             movie.play();
@@ -880,12 +880,12 @@ impl Player {
         if self.dock == Dock::Review
             && let Err(e) = self.review_details()
         {
-            eprintln!("Review: {e}");
+            diagnostic!("Review: {e}");
         }
         if (self.frame_numbers || self.dock == Dock::Review)
             && let Err(e) = self.identify_after_seek()
         {
-            eprintln!("Frame number: {e}");
+            diagnostic!("Frame number: {e}");
         }
         if self.skipped > 0 {
             self.note(format!(
@@ -940,7 +940,7 @@ impl Player {
                 self.playlist = Some(list);
                 self.update();
             }
-            Some(Err(err)) => eprintln!("Playlist: {err}"),
+            Some(Err(err)) => diagnostic!("Playlist: {err}"),
             None => (),
         }
     }
@@ -1127,7 +1127,7 @@ impl Player {
                 if self.movie.is_some()
                     && let Err(e) = self.review_details()
                 {
-                    eprintln!("Plugin review metadata: {e}");
+                    diagnostic!("Plugin review metadata: {e}");
                 }
                 let mut answer = String::new();
                 for cmd in self.plugins.run(&name, &self.snapshot())? {
@@ -1268,7 +1268,7 @@ impl Player {
     fn publish_result(&mut self, result: &Answer) {
         self.last_error = result.as_ref().err().cloned().unwrap_or_default();
         if let Err(err) = result {
-            eprintln!("{err}");
+            diagnostic!("{err}");
         }
         self.poll_subtitles();
         self.update();

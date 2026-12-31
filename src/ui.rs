@@ -619,7 +619,7 @@ pub fn run(
             cx.spawn(async move |cx| {
                 cx.update(move |cx| cx.activate(true));
                 if let Err(e) = result.await {
-                    eprintln!("vcat: {e:#}");
+                    diagnostic!("vcat: {e:#}");
                     cx.update(|cx| cx.quit());
                 }
             })

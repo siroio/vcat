@@ -1,3 +1,12 @@
+// A detached player can outlive the editor that reads its stderr.
+// A broken diagnostic stream must not terminate the playback worker.
+macro_rules! diagnostic {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 mod audio;
 mod frame_index;
 mod history;
@@ -150,7 +159,7 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("vcat: {message}");
+            diagnostic!("vcat: {message}");
             std::process::ExitCode::FAILURE
         }
     }

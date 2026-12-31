@@ -106,7 +106,7 @@ impl View {
                     }
                     Err(err) => {
                         v.page = None;
-                        eprintln!("Settings: {err}");
+                        diagnostic!("Settings: {err}");
                     }
                 }
                 cx.notify();
