@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   macos:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 55
     env:
       VCAT_REQUIRE_METAL: "1"
@@ -107,6 +107,7 @@ jobs:
           ffmpeg -v error -nostdin -f lavfi -i 'testsrc2=s=3840x2160:r=30:d=6' -an \
             -c:v libx264 -preset ultrafast -threads 3 -g 90 -bf 3 -sc_threshold 0 -pix_fmt yuv420p "$VCAT_REVERSE_PROBE"
           VCAT_REVERSE_FPS=30 cargo test --release --locked --bin vcat video::tests::measure_rewind -- --exact --ignored --nocapture
+          VCAT_REVERSE_FPS=24 VCAT_REVERSE_UHD=1 cargo test --release --locked --bin vcat video::tests::measure_rewind -- --exact --ignored --nocapture
       - name: Verify reverse pixel identity after playback and time seeks
         if: ${{ !cancelled() && steps.player.outcome == 'success' }}
         timeout-minutes: 4

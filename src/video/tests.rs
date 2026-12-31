@@ -137,7 +137,7 @@ impl Clip {
             ])
             .args(options);
         #[cfg(target_os = "macos")]
-        if options.contains(&H264) {
+        if options.contains(&H264) && !options.contains(&"-bf") {
             // Keep the same IP-only frame type and random-access pattern as OpenH264.
             command.args(["-bf", "0", "-sc_threshold", "0"]);
         }
@@ -776,6 +776,60 @@ fn small_history_keeps_exact_neighbors_across_idle_scans_and_direction_changes()
         movie.step(8, display)?;
         at(movie, 32, 1_240_000, 0);
     }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn videotoolbox_prunes_only_the_unused_prefix_without_borrowing_surfaces() -> Result<(), String> {
+    let clip = Clip::generate(
+        "vt-pruning",
+        &[
+            "-c:v",
+            H264,
+            "-g",
+            "48",
+            "-bf",
+            "3",
+            "-sc_threshold",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+    );
+    let display = &mut Presenter::offscreen(320, 192)?;
+    let mut movie = Movie::open(&clip.0, &Config::default(), display)?;
+    assert!(movie.decoder.hardware() && movie.decoder.can_prune());
+    assert_eq!(movie.decoder.rewind_slots(), 0);
+    let budget = 4 * movie.current().unwrap().image.bytes();
+    movie.set_history_budget(budget);
+    let mut frames = Vec::new();
+    for _ in 1..90 {
+        frames.push(readback(display)?);
+        movie.step(1, display)?;
+    }
+    let mut pruned = false;
+    let mut count = 0;
+    movie.prepare_rewind();
+    for (i, frame) in frames.iter().enumerate().rev() {
+        while movie.preroll_pending() {
+            movie.preroll(display);
+            pruned |= movie.reverse.pruned_scan();
+            assert_eq!(movie.reverse.retained(), 0);
+            assert!(movie.history.extra_bytes() <= budget);
+            count += 1;
+            assert!(count < 3_000, "preroll did not terminate");
+        }
+        movie.step(-1, display)?;
+        at(&movie, i as u64 + 1, i as i64 * 40_000, 0);
+        assert!(movie.history.extra_bytes() <= budget);
+        assert!(
+            readback(display)? == *frame,
+            "wrong pixels at frame {}",
+            i + 1
+        );
+    }
+    assert!(pruned, "expected a non-reference prefix to be skipped");
     Ok(())
 }
 

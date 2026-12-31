@@ -186,6 +186,13 @@ impl Reverse {
         self.lead.iter().any(|item| item.frame.pruned_prefix())
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn pruned_scan(&self) -> bool {
+        self.scan
+            .as_ref()
+            .is_some_and(|scan| scan.pruned_until.is_some())
+    }
+
     #[cfg(test)]
     pub(super) fn retained(&self) -> usize {
         self.played.len() + self.lead.len() + self.scan.as_ref().map_or(0, |scan| scan.lead.len())
@@ -1013,6 +1020,16 @@ impl Movie {
         }
     }
 
+    // VideoToolbox has no spare D3D-style output pool, but can still discard
+    // non-reference pictures before the retained suffix. The suffix must
+    // pass the same presentation-order checks, including duplicate PTS.
+    fn can_scan_prefix(&self, slots: usize) -> bool {
+        slots > 0
+            || (cfg!(target_os = "macos")
+                && self.history.capacity() >= 2
+                && self.decoder.can_prune())
+    }
+
     fn scan_one(&mut self, display: &mut Presenter) -> Result<bool, String> {
         // A new scan normally realigns the decoder after we retire
         // a future picture. At frame one there is no next scan.
@@ -1050,7 +1067,7 @@ impl Movie {
             scan
         } else {
             let slots = self.rewind_slots(display);
-            let accelerate = self.reverse.input.use_rewind_window() && slots > 0;
+            let accelerate = self.reverse.input.use_rewind_window() && self.can_scan_prefix(slots);
             while self.reverse.lead.len() > slots {
                 self.reverse.lead.pop_front();
             }
@@ -1075,7 +1092,21 @@ impl Movie {
             } else {
                 keep_from
             };
-            self.decoder.seek(start.us.saturating_sub(1))?;
+            let mut seek = start.us.saturating_sub(1);
+            if cfg!(target_os = "macos")
+                && accelerate
+                && start.repeat == 0
+                && self
+                    .known_number(start)
+                    .and_then(|n| self.known_time(n + 1))
+                    .is_some_and(|t| t > start.us)
+                && self.decoder.keyframe_hint(start.us) == Some(start.us)
+            {
+                // For an indexed and unique first frame, seeking one tick
+                // earlier would redundantly decode the entire preceding GOP.
+                seek = start.us;
+            }
+            self.decoder.seek(seek)?;
             let mut scan = Scan::new(anchor, keep_from, slots);
             scan.borrow_from = start;
             if accelerate {
@@ -1219,7 +1250,7 @@ impl Movie {
                     || !self.reverse.lead.is_empty()
                     || (count == 1
                         && self.reverse.input.use_rewind_window()
-                        && self.rewind_slots(display) > 0))
+                        && self.can_scan_prefix(self.rewind_slots(display))))
             {
                 while let Ok(done) = self.scan_one(display) {
                     if done || self.history.before() > 0 {
