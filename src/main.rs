@@ -19,6 +19,7 @@ mod video;
 use vcat_controls::{Cli, Command, Config, Listener, Review, parse_cli, send};
 
 const HELP: &str = "vcat [FILE | DIRECTORY]
+vcat --version
 vcat ctl open PATH
 vcat ctl play | pause | toggle | prev | next | quit
 vcat ctl volume 0..100 | volume-up | volume-down | mute
@@ -130,6 +131,10 @@ fn run() -> Result<(), String> {
         None
     } else {
         match parse_cli(args)? {
+            Cli::Version => {
+                println!("vcat {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             Cli::Help => {
                 println!("{HELP}");
                 return Ok(());

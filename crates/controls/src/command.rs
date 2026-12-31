@@ -189,6 +189,7 @@ pub enum Cli {
     Open(PathBuf),
     Ctl(Command),
     Help,
+    Version,
 }
 
 /// Parse arguments after the program name. Use -- to open a file named "ctl".
@@ -198,6 +199,7 @@ pub fn parse_cli(mut args: impl Iterator<Item = OsString>) -> Result<Cli, String
     };
     let cli = match first.to_str() {
         Some("--help" | "-h") => Cli::Help,
+        Some("--version" | "-V") => Cli::Version,
         Some("ctl") => {
             let name = args.next().ok_or("expected a command after ctl")?;
             let mut arg = args.next();

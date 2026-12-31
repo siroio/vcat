@@ -33,7 +33,7 @@ FFMPEG_DIR=${FFMPEG_DIR:-$(brew --prefix ffmpeg@8)}
 LIBASS_DIR=${LIBASS_DIR:-$(brew --prefix libass)}
 export MACOSX_DEPLOYMENT_TARGET FFMPEG_DIR LIBASS_DIR
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}
-[[ -f "$FFMPEG_DIR/lib/libavcodec.62.dylib" && -f "$LIBASS_DIR/lib/libass.dylib" ]] ||
+[[ -f "$FFMPEG_DIR/lib/libavcodec.dylib" && -f "$LIBASS_DIR/lib/libass.dylib" ]] ||
     die "install the native shared libraries with 'brew install ffmpeg@8 libass'"
 
 if [[ $build == yes ]]; then
@@ -78,6 +78,9 @@ archive=vcat-macos-arm64.zip
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 755 "$cli" "$app/Contents/MacOS/vcat"
 version=$(awk -F '"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)
+[[ $("$cli" --version) == "vcat $version" ]] || die "rebuild the CLI for vcat $version"
+# CFBundleShortVersionString requires three numeric components even in a beta.
+version=${version%%-*}
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "expected a numeric package version in Cargo.toml"
 sed "s/@VERSION@/$version/g" "$template" > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"

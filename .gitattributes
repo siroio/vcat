@@ -1,3 +1,6 @@
 /build-macos.sh text eol=lf
 /packaging/macos/*.sh text eol=lf
 /packaging/macos/Info.plist text eol=lf
+/packaging/runtime/** text eol=lf
+/packaging/*.sh text eol=lf
+/.github/workflows/*.yml text eol=lf

@@ -1,0 +1,15 @@
+vcat uses shared libraries from FFmpeg (https://ffmpeg.org), licensed under
+the GNU Lesser General Public License version 2.1 or later. FriBidi is also
+provided under the LGPL. The matching unmodified sources and build scripts
+are available in the media-sources archive on the same release page:
+https://github.com/siroio/vcat/releases
+
+You may replace these libraries with compatible builds and reverse engineer
+the application to debug such modifications. On macOS, re-sign the local app
+after modifying its libraries.
+
+Portions of this software are copyright © 2026 The FreeType Project
+(www.freetype.org). All rights reserved.
+
+The list below identifies each source by SHA-256, name, GitHub repository,
+version and commit. The corresponding license texts follow.
