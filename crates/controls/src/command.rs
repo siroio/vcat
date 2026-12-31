@@ -1,7 +1,7 @@
 use crate::{Binding, Device, config::profile_name};
 use std::{ffi::OsString, fmt, path::PathBuf, str::FromStr};
 
-/// Output supplied to the shared WASAPI mixer.
+/// Output supplied to the system audio mixer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AudioLayout {
     #[default]
@@ -404,7 +404,6 @@ pub(crate) fn micros(value: &str) -> Option<i64> {
     whole.checked_add(format!("{fraction:0<6}").parse().ok()?)
 }
 
-#[cfg(windows)]
 impl Command {
     /// Format a command for the local control pipe or a shortcut reference.
     pub fn request(&self) -> Result<String, String> {
@@ -541,9 +540,8 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
-    fn media_commands_round_trip_over_the_pipe() {
+    fn media_commands_round_trip_over_the_wire() {
         for input in [
             "activate",
             "speed 0.25",
@@ -569,7 +567,10 @@ mod tests {
             "subtitle 3",
             "subtitle-size 40",
             "subtitle-delay 200",
+            #[cfg(windows)]
             "subtitle-add C:\\字幕 1\\日本語.ass",
+            #[cfg(unix)]
+            "subtitle-add /tmp/字幕 1/日本語.ass",
             "resume off",
             "autoplay off",
             "auto-next on",

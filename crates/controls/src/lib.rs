@@ -5,7 +5,10 @@ mod config;
 mod pipe;
 mod playlist;
 mod review;
+#[cfg(unix)]
+mod socket;
 mod storage;
+mod wire;
 pub use review::{Dock, LoopAction, Review};
 pub use storage::{Marker, Positions};
 
@@ -18,17 +21,5 @@ pub use config::{Config, DEFAULT_PROFILE};
 pub use pipe::{Listener, send, serve, try_send};
 pub use playlist::Playlist;
 
-#[cfg(not(windows))]
-pub fn send(_: &Command) -> Result<String, String> {
-    Err("vcat ctl requires Windows".into())
-}
-
-#[cfg(not(windows))]
-pub fn try_send(_: &Command) -> Result<Option<String>, String> {
-    Err("vcat ctl requires Windows".into())
-}
-
-#[cfg(not(windows))]
-pub fn serve(_: impl Fn(Command) -> Result<String, String> + Send + 'static) -> Result<(), String> {
-    Err("vcat ctl requires Windows".into())
-}
+#[cfg(unix)]
+pub use socket::{Listener, send, serve, try_send};

@@ -163,7 +163,6 @@ impl Review {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn request(&self) -> Result<String, String> {
         use Review::*;
         Ok(match self {
@@ -229,7 +228,7 @@ impl Review {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use crate::{Cli, parse_cli, parse_command};
     #[test]
@@ -253,7 +252,10 @@ mod tests {
             "chapter-next",
             "chapter-prev",
             "snapshot",
+            #[cfg(windows)]
             r"snapshot C:\出力 1\試写.png",
+            #[cfg(unix)]
+            "snapshot /tmp/出力 1/試写.png",
             "copy-frame",
             "zoom in",
             "compare pin",
@@ -262,7 +264,10 @@ mod tests {
             "compare diff 16",
             "compare wipe",
             "compare offset -12",
+            #[cfg(windows)]
             r"compare open C:\比較\別の テイク.mkv",
+            #[cfg(unix)]
+            "compare open /tmp/比較/別の テイク.mkv",
             "compare off",
             "compare toggle",
             "compare clear",

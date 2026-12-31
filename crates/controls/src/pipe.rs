@@ -1,9 +1,12 @@
 //! One length-prefixed UTF-8 request and response per local connection.
-use crate::{Command, command::parse_command};
+use crate::{
+    Command,
+    wire::{append_instance, dispatch, read_message, write_message},
+};
 use std::{
     ffi::{CStr, CString, OsStr},
     fs::{File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read},
     os::windows::{
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -41,8 +44,6 @@ use windows_sys::Win32::{
     },
     UI::WindowsAndMessaging::AllowSetForegroundWindow,
 };
-
-const MAX_BYTES: usize = 128 * 1024;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -101,27 +102,8 @@ fn name(sid: &str, instance: Option<&OsStr>) -> io::Result<String> {
     let Some(value) = instance else {
         return Ok(name);
     };
-    let instance = value
-        .to_str()
-        .filter(|s| (1..=40).contains(&s.len()))
-        .filter(|s| {
-            s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        })
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "VCAT_INSTANCE must be 1-40 ASCII letters, digits, '_' or '-'",
-            )
-        })?;
-    // Windows pipe names ignore case. Escape uppercase letters with a reserved character.
     let mut path = format!("{name}-instance-");
-    for c in instance.chars() {
-        if c.is_ascii_uppercase() {
-            path.push('.');
-        }
-        path.push(c);
-    }
+    append_instance(&mut path, value)?;
     Ok(path)
 }
 
@@ -225,26 +207,6 @@ fn connect() -> io::Result<Option<File>> {
     Ok(Some(pipe))
 }
 
-fn write_message(pipe: &mut File, text: &str) -> io::Result<()> {
-    if text.len() > MAX_BYTES {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    pipe.write_all(&(text.len() as u32).to_le_bytes())?;
-    pipe.write_all(text.as_bytes())
-}
-
-fn read_message(pipe: &mut File) -> io::Result<String> {
-    let mut size = [0; 4];
-    pipe.read_exact(&mut size)?;
-    let len = u32::from_le_bytes(size) as usize;
-    if len > MAX_BYTES {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let mut bytes = vec![0; len];
-    pipe.read_exact(&mut bytes)?;
-    String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into())
-}
-
 /// Send a command to the player's per-user pipe. Return only the handler's payload.
 pub fn send(cmd: &Command) -> Result<String, String> {
     try_send(cmd)?.ok_or_else(|| "cannot connect to vcat: player is not running".into())
@@ -322,14 +284,7 @@ impl Listener {
                         return;
                     }
                     if connected && let Ok(request) = read_message(&mut pipe) {
-                        let cmd = parse_command(&request);
-                        let quitting = matches!(cmd, Ok(Command::Quit));
-                        let result = cmd.and_then(&handler);
-                        let close = quitting && result.is_ok();
-                        let response = match result {
-                            Ok(value) => format!("+{value}"),
-                            Err(msg) => format!("-{msg}"),
-                        };
+                        let (response, close) = dispatch(&request, &handler);
                         if write_message(&mut pipe, &response).is_ok() {
                             // Disconnect discards any bytes that the client has yet to consume.
                             unsafe {
