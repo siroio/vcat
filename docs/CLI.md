@@ -2,6 +2,8 @@
 
 [配布版のインストール先と PATH の設定](INSTALL.md) を確認し、`vcat --version` でバージョンを表示できる。設定ファイルの読み込みやプレイヤーの起動は行わない。
 
+Windows でコマンドの完了を待つ場合や終了コードを取得する場合は `vcat.com` を使う。通常は `vcat` で同じコマンドが選ばれる。動画の関連付けには `vcat.exe` を使う。
+
 Windows は `vcat.exe`、[Apple Silicon Mac](MACOS.md) は `vcat` が PATH にあることを前提とする。コマンドと引数は共通。PowerShell の例を Mac で使う場合は実行ファイル名とパスを置き換える。
 
 ```sh
@@ -19,6 +21,10 @@ vcat ctl get decoder
 vcat.exe -- 'C:\動画 1\第2話.mkv'
 ```
 
+## アップデート
+
+`vcat update --check` は GitHub 上の新しいバージョンと配布 URL を表示する。`vcat update --download` は新しい版がある場合だけ取得し、サイズと SHA-256 を検証して保存先を表示する。どちらも起動中のプレイヤーは不要。インストーラーは実行しない。安定版だけを確認するには `updates.include_prereleases = false` を保存する。詳しくは[更新手順](INSTALL.md)を参照。
+
 ## 起動中のプレイヤーを操作する
 
 同じユーザーの別のターミナルで `vcat ctl` に次の引数を続ける。起動していなければエラーになる。
@@ -28,20 +34,25 @@ vcat.exe -- 'C:\動画 1\第2話.mkv'
 | `open 'C:\動画 1'` | ファイルかフォルダを開く。フォルダは直下の動画を自然順で再生 |
 | `activate` | 起動中のウィンドウを前に出す。最小化・非表示なら復元する。起動していなければエラー |
 | `play` / `pause` / `toggle` | 再生、一時停止、切り替え |
-| `speed 1.25` / `speed-up` / `speed-down` | 0.25～4.00倍を小数点以下2桁まで指定。増減は0.25倍ずつ。`speed 1` で等速 |
-| `volume 50` | vcat の音量を 0～100 の整数で指定。既定値は 100 |
-| `volume-up` / `volume-down` | 音量を5ずつ増減。既定キーは ↑ / ↓ |
+| `speed 1.25` / `speed-up` / `speed-down` | 0.25～4.00倍を小数点以下2桁まで指定。変更幅の初期値は0.25倍。 `speed 1` で等速 |
+| `volume 50` | 音量を 0～100 の整数で指定。初期値は 30。終了時に音量とミュートを記憶 |
+| `volume-up` / `volume-down` | 既定で5ずつ増減。既定キーは ↑ / ↓ |
 | `mute` | ミュートのオン・オフを切り替え。既定キーは M |
 | `repeat off` / `repeat one` / `repeat all` | 繰り返しなし、現在の動画を繰り返す、再生リスト全体を繰り返す |
 | `frame-step -1` / `frame-step 1` | 1コマ戻す、進める。符号付きで1～1000コマを指定できる。複数コマの指定では到着したコマだけを表示する |
 | `rewind on` / `rewind off` | 連続逆送りを開始・停止。即座に1コマ戻り、通常は約0.5秒後から指定速度を目標に戻る。履歴が少なく先読みが遅れている場合、開始目安は最長1秒。直前のコマの復元が間に合わない場合はさらに待つ。停止位置で一時停止 |
+| `step-rate 24` | キー長押しのコマ送りを毎秒24コマまでに制限。1～1000の整数、既定30 |
 | `backstep-rate 24` | 連続逆送りを毎秒24コマに設定する。1～1000の整数、既定30。`save-settings` で保存 |
 | `frame-seek 150` | 先頭を1とした150コマ目へ移動し一時停止。表示順の照合と移動を待って終了 |
 | `seek 12.5` | 先頭から12.5秒に移動。小数点以下は6桁まで |
+| `seek-forward` / `seek-backward` | 指定秒数を進む・戻る。既定は5秒、Shift+→ / Shift+← |
+| `set playback.seek_seconds 10` / `get playback.seek_seconds` | 移動幅を10秒に変更・現在値を取得 |
 | `prev` / `next` | 前後のファイルに移動 |
 | `status` / `get frame` | `名前=値` の一覧、または指定した値だけを取得 |
 | `plugin NAME [TEXT]` | 有効な Lua コマンドを実行する。名前以降は1つの文字列として渡す |
 | `plugins reload` | 現在有効なスクリプトを再読み込みし、登録コマンド名を返す。失敗時は直前の状態を維持 |
+| `get plugins` / `plugins enable step` / `plugins disable step` | 有効な Lua の一覧・有効化・無効化 |
+| `plugins set step frames 6` / `plugins reset step frames` | [プラグインの個別設定](LUA.md)を変更・初期化。保存は `save-settings` |
 | `quit` | プレイヤーを終了 |
 
 連続逆送りには `vcat ctl rewind on` を1回送る。繰り返しても追加のコマは進まない。停止には `vcat ctl rewind off` を使う。先頭に着くか、再生・シーク・設定変更などの操作を受け付けると連続逆送りを終了する。`get` と `status` では停止しない。コマの間引きを避けるため、処理が間に合わなければ実際の速度は下がる。
@@ -51,12 +62,12 @@ vcat.exe -- 'C:\動画 1\第2話.mkv'
 次の例では150コマ目を左に固定し、右に151コマ目を表示する。最後のコマを超える指定などで失敗した場合は、古い画像を保存しないよう終了コードを確認する。
 
 ```powershell
-vcat.exe ctl frame-seek 150
+vcat ctl frame-seek 150
 if ($LASTEXITCODE -ne 0) { throw '指定コマへ移動できません' }
-vcat.exe ctl compare pin
-vcat.exe ctl frame-step 1
-vcat.exe ctl zoom 200
-vcat.exe ctl snapshot
+vcat ctl compare pin
+vcat ctl frame-step 1
+vcat ctl zoom 200
+vcat ctl snapshot
 ```
 
 | 引数 | 動作 |
@@ -75,12 +86,12 @@ vcat.exe ctl snapshot
 保存・コピーするのは現在のコマの SDR 画像。字幕、比較用の基準コマ、拡大やパンの効果は含まない。比較には1コマ分以上の履歴予算が必要。HDR10・EDR 出力中は比較を使えない。
 
 ```powershell
-vcat.exe ctl compare open 'C:\素材\第2版 1080p.mkv'
+vcat ctl compare open 'C:\素材\第2版 1080p.mkv'
 if ($LASTEXITCODE -ne 0) { throw '参照動画を開けません' }
-vcat.exe ctl compare offset -2
-vcat.exe ctl compare diff
-vcat.exe ctl get reference
-vcat.exe ctl compare clear
+vcat ctl compare offset -2
+vcat ctl compare diff
+vcat ctl get reference
+vcat ctl compare clear
 ```
 
 同期の基準はメインの表示時刻。参照側でその時刻に表示されるコマを選び、時刻が同じコマが並ぶ場合は同時刻内の順序も照合する。そこから補正分だけ進めるか戻す。範囲外では先頭または末尾のコマを保持する。
@@ -129,12 +140,12 @@ vcat.exe ctl compare clear
 動画と同じフォルダにある同名・言語付きの字幕を自動検出する。SRT・WebVTT は下欄、ASS・SSA と画像字幕は映像上に表示する。PGS は `.sup`、VobSub は同名の `.idx` と `.sub` を揃え、`.idx` を指定する。
 
 ```powershell
-vcat.exe ctl speed 1.25
-vcat.exe ctl get audio-tracks
-vcat.exe ctl audio-track 2    # 一覧に2番がある場合
-vcat.exe ctl subtitle-add 'C:\字幕 1\日本語.srt'
-vcat.exe ctl subtitle-delay 200
-vcat.exe ctl get subtitle-text
+vcat ctl speed 1.25
+vcat ctl get audio-tracks
+vcat ctl audio-track 2    # 一覧に2番がある場合
+vcat ctl subtitle-add 'C:\字幕 1\日本語.srt'
+vcat ctl subtitle-delay 200
+vcat ctl get subtitle-text
 ```
 
 ### 再生履歴と設定を保存する
@@ -144,15 +155,25 @@ vcat.exe ctl get subtitle-text
 | `autoplay on` / `autoplay off` | 手動で動画を開いたときに再生を始めるかを指定 |
 | `auto-next on` / `auto-next off` | 自動送りのオン・オフ。オンならフォルダの先頭や自動送りで読み込めないファイルを最大1周まで飛ばす |
 | `resume on` / `resume off` | 再生位置を記録し、手動で開き直したときに続きから再生するかを指定 |
-| `save-settings` | 選択中のプロファイルに再生、音声、字幕、映像、キャッシュ、キーとマウスの設定を保存 |
+| `save-settings` | 選択中のプロファイルに各種設定を保存。プラグイン設定はプロファイル共通 |
 | `bind Ctrl+J frame-step -12` / `unbind Ctrl+J` | キーの割り当て・解除。既定の割り当ても変更できる |
 | `mouse-bind middle fullscreen` / `mouse-unbind middle` | マウスの割り当て・解除。ホイール、前後ボタンや修飾キーも使用可 |
 | `profile-save 編集` | 現在の設定を「編集」として保存して選択。使用中の名前は上書き、ほかの既存名は拒否 |
 | `profile 編集` / `profile default` | 保存済みの設定へ切り替え、選択を記録する。未保存の変更は破棄 |
 | `profile-delete 編集` | 選択中の設定と標準設定を除く、指定したプロファイルを削除 |
-| `settings playback` / `settings video` / `settings audio` / `settings subtitle` / `settings keys` / `settings profiles` | 設定ウィンドウで再生・映像・音声・字幕・操作・プロファイルの各ページを開く。引数を省略すると再生設定を開き、`settings off` で閉じる |
+| `settings PAGE` | `playback`、`video`、`audio`、`subtitle`、`interface`、`keys`、`plugins`、`profiles`、`updates` のいずれかを開く。省略時は再生設定。`settings off` で閉じる |
 
-`resume` は既定でオン。一時停止、ファイル切り替え、終了時などに再生位置を自動で記録し、最後まで再生した動画の位置は消去する。設定の変更を次回の起動にも反映するには `save-settings` を実行する。コマ番号の照合結果は必要な範囲だけ `config.frame-index` に保存し、開き直す際に再利用する。`resume off` で索引の読み書きも停止する。
+`set SECTION.KEY VALUE` は次の項目をその場で変更し、`get SECTION.KEY` で値を取得できる。真偽値は `on` / `off`、TOML には `true` / `false` を使う。保存は `save-settings`。初期値と単位は[設定例](../examples/config.toml)を参照。
+
+| 節 | 設定名 |
+| --- | --- |
+| `audio` | `remember_volume`、`unmute_on_adjust`、`volume_step` |
+| `playback` | `seek_seconds`、`speed_step` |
+| `subtitle` | `lines`、`color` |
+| `interface` | `preview`、`preview_delay_ms`、`hide_after_ms`、`full_path`、`window_width`（次回起動時） |
+| `updates` | `include_prereleases` |
+
+`resume` は既定でオフ。有効なときは一時停止、ファイル切り替え、終了時などに再生位置を自動で記録し、最後まで再生した動画の位置は消去する。設定の変更を次回の起動にも反映するには `save-settings` を実行する。コマ番号の照合結果は必要な範囲だけ `config.frame-index` に保存し、開き直す際に再利用する。`resume off` で索引の読み書きも停止する。
 
 割り当ては即時に反映される。次回も使う場合は `save-settings` を実行する。単独の組み込み操作に加え、`open-file`、`open-folder`、`fullscreen`、`toggle-settings`、`toggle-list`、`toggle-review`、`search`、`go-to-frame` を割り当てられる。左ボタンには `drag-pan` と `drag-split` も指定できる。
 
@@ -161,9 +182,9 @@ vcat.exe ctl get subtitle-text
 たとえば、動画を開き直したときに前回の位置で一時停止しておくには次のようにする。
 
 ```powershell
-vcat.exe ctl resume on
-vcat.exe ctl autoplay off
-vcat.exe ctl save-settings
+vcat ctl resume on
+vcat ctl autoplay off
+vcat ctl save-settings
 ```
 
 ### ハードウェアデコードとメモリ使用量を調整する
@@ -176,13 +197,13 @@ vcat.exe ctl save-settings
 | `cache-limit 64` | 現在のコマを除くフレームキャッシュの上限を MiB 単位で変更。既定は128、0で追加キャッシュを無効化。GPU メモリの余裕に応じて実際の上限は下がる |
 
 ```powershell
-vcat.exe ctl hwdec auto
-vcat.exe ctl tone-mapping auto
-vcat.exe ctl cache-limit 64
-vcat.exe ctl open 'C:\動画 1\第2話.mkv'
-vcat.exe ctl get decoder
-vcat.exe ctl get hdr
-vcat.exe ctl get gpu-bytes
+vcat ctl hwdec auto
+vcat ctl tone-mapping auto
+vcat ctl cache-limit 64
+vcat ctl open 'C:\動画 1\第2話.mkv'
+vcat ctl get decoder
+vcat ctl get hdr
+vcat ctl get gpu-bytes
 ```
 
 ### 状態を取得する
@@ -256,7 +277,7 @@ $env:VCAT_INSTANCE = 'right'
 Start-Process vcat.exe -ArgumentList '"C:\動画 1\B.mkv"'
 
 # 各ウィンドウが開いたら、right を一時停止し、left を前に出す
-vcat.exe ctl pause
+vcat ctl pause
 $env:VCAT_INSTANCE = 'left'
 vcat.exe
 ```

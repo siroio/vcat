@@ -7,7 +7,17 @@
 | Windows x64 | `-windows-x64-setup.exe` |
 | Apple Silicon、macOS 15 以降 | `-macos-arm64.dmg` |
 
-同じ Release の `SHA256SUMS.txt` でダウンロードしたファイルのハッシュを照合できる。以下のコマンドは 0.1.0-beta.1 の例。Windows 版は発行元のコード署名なし。Mac 版はアドホック署名で、Developer ID 署名と Apple の公証は受けていない。OS の警告が出る場合は、配布元とハッシュを確認する。
+同じ Release の `SHA256SUMS.txt` でダウンロードしたファイルのハッシュを照合できる。以下のコマンドは 0.1.0-beta.2 の例。Windows 版は発行元のコード署名なし。Mac 版はアドホック署名で、Developer ID 署名と Apple の公証は受けていない。OS の警告が出る場合は、配布元とハッシュを確認する。
+
+## 更新する
+
+beta.1 からは一度だけ、このページの手順で新しい版を上書きインストールする。設定ファイルは残る。beta.1 で再開や音量がすでに保存されていれば、その値を使う。
+
+1. F2 →「アップデート」を開く。安定版だけを使う場合は「先行版も確認する」をオフにして保存する。
+2. 「更新を確認」を押す。新しい版があれば「ダウンロード」を押す。通常起動時には更新情報を取得しない。
+3. サイズと SHA-256 の照合が終わったら、残したい設定を保存する。Windows は他の vcat を閉じ、「セットアップを開いて終了」を押して画面の案内に従う。Mac は「ディスクイメージを開いて終了」を押し、アプリを置き換える。
+
+OS 付属の curl で GitHub の公開リリースを確認する。ダウンロード先は Windows が `%LOCALAPPDATA%\vcat\updates`、Mac が `~/Library/Caches/vcat/updates`。更新後に古いインストーラーを削除しても設定には影響しない。照合に失敗した場合は、そのファイルを実行せず、削除してから再取得する。
 
 ## Windows
 
@@ -17,7 +27,7 @@
 4. 更新するときはセットアップでインストールを開始する前に vcat を終了する。削除するときは Windows の「インストールされているアプリ」から vcat を選ぶ。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\vcat-0.1.0-beta.1-windows-x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\vcat-0.1.0-beta.2-windows-x64-setup.exe
 ```
 
 動画の関連付け先は `%LOCALAPPDATA%\Programs\vcat\vcat.exe`。beta.1 でこのファイルを直接指定した場合も、更新後はコンソールを開かずに再生できる。
@@ -39,7 +49,7 @@ vcat -- "$HOME\Videos"
 3. ディスクイメージを取り出し、「アプリケーション」から vcat を起動する。起動が制限された場合は [Apple の案内](https://support.apple.com/ja-jp/guide/mac-help/mh40616/mac) を確認する。
 
 ```sh
-shasum -a 256 vcat-0.1.0-beta.1-macos-arm64.dmg
+shasum -a 256 vcat-0.1.0-beta.2-macos-arm64.dmg
 ```
 
 Homebrew、Xcode、Rust は不要。ターミナルでも同じアプリを操作できる。
