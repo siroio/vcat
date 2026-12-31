@@ -127,7 +127,12 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        for file in ["動画 1.mkv", "動画 2.mkv", "config.toml"] {
+        for file in [
+            "動画 1.mkv",
+            "動画 2.mkv",
+            "config.toml",
+            "config.markers.toml",
+        ] {
             let _ = fs::remove_file(self.dir.join(file));
         }
         let _ = fs::remove_dir(&self.dir);
@@ -177,6 +182,29 @@ fn distinct_instances_keep_independent_playheads_and_lifetimes() {
     f.ctl("Review", &["frame-step", "3"]);
     assert_eq!(f.ctl("review", &["get", "frame"]), "9");
     assert_eq!(f.ctl("Review", &["get", "frame"]), "4");
+
+    // Both windows have loaded the old list. B's earlier marker shifts
+    // the index of A's selection on disk while A is still looking at it.
+    assert!(f.ctl("Review", &["get", "markers"]).is_empty());
+    f.ctl("review", &["mark", "later"]);
+    f.ctl("Review", &["mark", "earlier"]);
+    let both = f.ctl("Review", &["get", "markers"]);
+    assert_eq!(both.lines().count(), 2);
+    assert!(both.lines().next().unwrap().ends_with("\tearlier"));
+    f.ctl("review", &["mark-remove", "1"]);
+    let remaining = f.ctl("review", &["get", "markers"]);
+    assert_eq!(remaining.lines().count(), 1);
+    assert!(remaining.ends_with("\tearlier"));
+
+    f.ctl("review", &["backstep-rate", "24"]);
+    f.ctl("Review", &["subtitle-delay", "125"]);
+    f.ctl("review", &["save-settings"]);
+    f.ctl("Review", &["save-settings"]);
+    assert_eq!(f.ctl("Review", &["get", "backstep-rate"]), "30");
+    let saved = fs::read_to_string(f.dir.join("config.toml")).unwrap();
+    let config = saved.parse::<vcat_controls::Config>().unwrap();
+    assert_eq!((config.backstep_rate, config.subtitle_delay), (24, 125));
+
     f.ctl("review", &["quit"]);
     a.finish();
     assert!(f.request("review", &["get", "state"]).is_none());
