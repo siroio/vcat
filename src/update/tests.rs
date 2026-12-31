@@ -99,6 +99,13 @@ fn only_exact_published_assets_with_bounded_sizes_and_digests_are_accepted() {
 }
 
 #[test]
+fn a_bad_response_is_not_reported_as_the_latest_version() {
+    for payload in [json!([{}]), json!([{"tag_name":"v0.2.0"}])] {
+        assert!(candidate(payload, true).is_err());
+    }
+}
+
+#[test]
 fn a_download_must_match_both_length_and_sha256() {
     let r = candidate(json!([release("0.2.0")]), true).unwrap().unwrap();
     let mut bytes = Vec::new();
@@ -116,7 +123,13 @@ fn failed_downloads_leave_no_installer_and_rechecks_detect_replacement() {
     fs::create_dir(&dir).unwrap();
     assert!(r.store(&dir, &b"wrong"[..]).is_err());
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-    let file = r.store(&dir, &b"vcat"[..]).unwrap();
+    // An interrupted request must not block the next download.
+    let interrupted = dir.join(r.filename()).with_added_extension("part");
+    fs::write(&interrupted, b"unfinished").unwrap();
+    let result = r.store(&dir, &b"vcat"[..]);
+    assert_eq!(fs::read(&interrupted).unwrap(), b"unfinished");
+    fs::remove_file(interrupted).unwrap();
+    let file = result.unwrap();
     assert!(r.store(&dir, &b"vcat"[..]).is_err());
     r.verify(&file).unwrap();
     fs::write(&file, b"vcaT").unwrap();

@@ -59,6 +59,13 @@ fn check_from(installed: &Version, beta: bool) -> Result<Option<Release>, String
 fn select(bytes: &[u8], installed: &Version, beta: bool) -> Result<Option<Release>, String> {
     let releases: Vec<Value> =
         serde_json::from_slice(bytes).map_err(|_| "GitHub の更新情報を読み取れません")?;
+    if releases.iter().any(|item| {
+        !item["tag_name"].is_string()
+            || !item["draft"].is_boolean()
+            || !item["prerelease"].is_boolean()
+    }) {
+        return Err("GitHub の更新情報が不完全です。もう一度確認してください".into());
+    }
     let candidate = releases
         .iter()
         .filter_map(|item| {
@@ -150,7 +157,13 @@ impl Release {
 
     fn store(&self, dir: &Path, input: impl Read) -> Result<PathBuf, String> {
         let dest = dir.join(self.filename());
-        let temp = dest.with_added_extension("part");
+        // A crash or another download must never block the next attempt.
+        // Only remove the exact file successfully created by this process.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        let temp = dest.with_added_extension(format!("{}-{stamp}.part", std::process::id()));
         let mut file = fs::File::create_new(&temp).map_err(io_error)?;
         let result = (|| {
             self.copy_checked(input, &mut file)?;
@@ -242,14 +255,9 @@ fn get<T>(
         let _ = child.kill();
     }
     let exit = child.wait().map_err(io_error)?;
-    if !exit.success()
-        && exit
-            .code()
-            .is_some_and(|n| matches!(n, 6 | 7 | 22 | 28 | 35 | 60))
-    {
+    if let Some(code @ (6 | 7 | 22 | 28 | 35 | 60)) = exit.code() {
         return Err(format!(
-            "GitHub に接続できません。時間をおいて再試行してください (curl {})",
-            exit.code().unwrap()
+            "GitHub に接続できません。時間をおいて再試行してください (curl {code})"
         ));
     }
     let value = result?;
