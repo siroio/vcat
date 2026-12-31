@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   macos:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
@@ -18,8 +18,11 @@ jobs:
     steps:
       - name: Check out the exact public revision
         run: |
-          git clone --quiet --single-branch --depth=1 --branch "$GITHUB_REF_NAME" \
-            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" .
+          format=sha1
+          if [[ ${#GITHUB_SHA} == 64 ]]; then format=sha256; fi
+          git init --quiet --object-format="$format"
+          git fetch --quiet --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout --quiet --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Check native toolchain and available acceleration
         run: |
@@ -29,6 +32,16 @@ jobs:
           rustc -Vv
           cargo -V
           swift -e 'import Metal; print("Metal:", MTLCreateSystemDefaultDevice() != nil)'
-          swift -e 'import VideoToolbox; print("H.264:", VTIsHardwareDecodeSupported(kCMVideoCodecType_H264))'
+          swift -e 'import CoreMedia; import VideoToolbox; print("H.264:", VTIsHardwareDecodeSupported(kCMVideoCodecType_H264))'
       - name: Check configuration and controls
         run: cargo test --locked -p vcat-controls -- --test-threads=1
+      - name: Install native media dependencies
+        run: |
+          brew install ffmpeg@8 libass
+          echo "FFMPEG_DIR=$(brew --prefix ffmpeg@8)" >> "$GITHUB_ENV"
+          echo "LIBASS_DIR=$(brew --prefix libass)" >> "$GITHUB_ENV"
+          echo "$(brew --prefix ffmpeg@8)/bin" >> "$GITHUB_PATH"
+      - name: Test FFmpeg and automatic VideoToolbox fallback
+        run: |
+          ffmpeg -hide_banner -version
+          cargo test --locked -p vcat-decode -- --test-threads=1
