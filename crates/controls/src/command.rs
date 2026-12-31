@@ -297,6 +297,11 @@ pub fn parse_command(text: &str) -> Result<Command, String> {
 // FFmpeg names include leading digits (4xm) and hyphens (libvpx-vp9).
 // Availability and codec compatibility depend on the loaded FFmpeg build.
 fn decoder_token(name: &str) -> bool {
+    // FFmpeg registers ACELP.KELVIN with a literal dot in both names.
+    // Keep all other dots reserved for section separators.
+    if name == "acelp.kelvin" {
+        return true;
+    }
     matches!(name.as_bytes().first(), Some(b'a'..=b'z' | b'0'..=b'9'))
         && name
             .bytes()

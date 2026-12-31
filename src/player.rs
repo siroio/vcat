@@ -5,6 +5,7 @@ mod review;
 mod rewind;
 #[cfg(test)]
 mod startup_tests;
+mod streams;
 #[cfg(test)]
 mod tests;
 use crate::{
@@ -53,6 +54,11 @@ pub struct Snapshot {
     pub prerolls: usize,
     pub preroll_hits: usize,
     pub hardware: bool,
+    pub video_codec: &'static str,
+    pub video_decoder: &'static str,
+    pub video_threads: u16,
+    pub audio_codec: &'static str,
+    pub audio_decoder: &'static str,
     pub audio: bool,
     pub audio_format: (usize, u32),
     pub peaks: [f32; 2],
@@ -108,6 +114,18 @@ impl Snapshot {
                     .join("\n")
             }
             "speed" => format!("{:.2}", f64::from(cfg.speed) / 100.),
+            "decoders" => crate::decoders::listing(),
+            "video-codec" => self.video_codec.into(),
+            "video-decoder" => self.video_decoder.into(),
+            "video-threads" => self.video_threads.to_string(),
+            "audio-codec" => self.audio_codec.into(),
+            "audio-decoder" => self.audio_decoder.into(),
+            "audio-backend" => if self.audio {
+                crate::decoders::AUDIO_BACKEND
+            } else {
+                "off"
+            }
+            .into(),
             "audio-track" => self.audio_track.to_string(),
             "audio-tracks" => labels(&self.audio_labels),
             "skipped" => self.skipped.to_string(),
@@ -290,6 +308,10 @@ impl Snapshot {
             _ => cfg
                 .options
                 .get(key)
+                .or_else(|| {
+                    vcat_controls::decoder_key(key)
+                        .map(|(audio, codec)| cfg.decoder(audio, codec).to_owned())
+                })
                 .ok_or_else(|| format!("no such property: {key}"))?,
         })
     }
@@ -321,7 +343,13 @@ impl Snapshot {
             "pan",
             "resolution",
             "decoder",
+            "video-codec",
+            "video-decoder",
+            "video-threads",
             "audio",
+            "audio-codec",
+            "audio-decoder",
+            "audio-backend",
             "speed",
             "audio-track",
             "audio-device",
@@ -672,11 +700,16 @@ impl Player {
             snapshot.playing = movie.playing();
             snapshot.duration = movie.decoder.duration_us().unwrap_or(0);
             snapshot.hardware = movie.decoder.hardware();
+            snapshot.video_codec = movie.decoder.codec_name();
+            snapshot.video_decoder = movie.decoder.decoder_name();
+            snapshot.video_threads = movie.decoder.threads();
             snapshot.size = movie.size;
             snapshot.audio = movie.audio.is_some();
             if let Some(output) = &movie.audio {
                 snapshot.peaks = output.peaks();
                 snapshot.audio_format = output.output_format();
+                snapshot.audio_codec = output.codec_name();
+                snapshot.audio_decoder = output.decoder_name();
             }
             snapshot.audio_track = movie.audio.as_ref().map_or(0, |a| a.track());
             snapshot.audio_labels = movie.audio_tracks.clone();
@@ -844,7 +877,7 @@ impl Player {
             // Preserve the normal playlist skip policy for probe and decode errors.
             if let Some(source) = probe {
                 initial = Some(source.and_then(|(source, saved)| {
-                    Movie::decode_first(source, self.config.hwdec, prepared.decoder_device())
+                    Movie::decode_first(source, &self.config, prepared.decoder_device())
                         .map(|(decoder, first)| (decoder, first, saved))
                 }));
             }
@@ -871,7 +904,7 @@ impl Player {
         let (decoder, first, saved) = loop {
             let path = list.current();
             match initial.take().unwrap_or_else(|| {
-                Movie::read_first(path, self.config.hwdec, display.decoder_device())
+                Movie::read_first(path, &self.config, display.decoder_device())
                     .map(|(decoder, first)| (decoder, first, resume(path)))
             }) {
                 Ok(source) => break source,
@@ -1070,7 +1103,12 @@ impl Player {
                         .max(25),
                 ));
             }
-            Set(pref) => Arc::make_mut(&mut self.config).options.apply(pref),
+            Set(pref) => self.set_preference(pref)?,
+            Decoder {
+                audio,
+                codec,
+                decoder,
+            } => self.select_decoder(audio, &codec, &decoder)?,
             StepRate(rate) => Arc::make_mut(&mut self.config).step_rate = rate,
             SeekForward | SeekBackward => {
                 let pos = self
@@ -1157,7 +1195,12 @@ impl Player {
             }
             AutoNext(value) => Arc::make_mut(&mut self.config).auto_next = value,
             Autoplay(value) => Arc::make_mut(&mut self.config).autoplay = value,
-            Hwdec(value) => Arc::make_mut(&mut self.config).hwdec = value,
+            Hwdec(value) => {
+                let mut next = (*self.config).clone();
+                next.hwdec = value;
+                self.switch_video(&next)?;
+                self.config = Arc::new(next);
+            }
             BackstepRate(rate) => Arc::make_mut(&mut self.config).backstep_rate = rate,
             Rewind(true) => return self.start_rewind(),
             Rewind(false) => self.stop_rewind(),

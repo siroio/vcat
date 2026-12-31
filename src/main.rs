@@ -10,6 +10,7 @@ macro_rules! diagnostic {
 }
 
 mod audio;
+mod decoders;
 mod frame_index;
 mod history;
 mod player;
@@ -33,13 +34,19 @@ vcat ctl speed-up | speed-down
 vcat ctl audio-track auto|off|N | audio-next | audio-delay MS
 vcat ctl audio-device default|ID | get audio-devices
 vcat ctl audio-layout stereo|5.1|7.1|native
+vcat ctl get decoders        list per-codec settings and available choices
+vcat ctl set video.decoders.CODEC auto|cpu|gpu|NAME
+vcat ctl set audio.decoders.CODEC auto|NAME
+vcat ctl set video.threads N | set audio.sample_rate HZ | set audio.buffer_ms MS
+vcat ctl set audio.stereo normal|swap|mono|left|right | set audio.balance -100..100
+vcat ctl set audio.preamp_db -12..12   also bass_db, mid_db, treble_db
 vcat ctl subtitle auto|off|N | subtitle-next | subtitle-add PATH
 vcat ctl subtitle-delay MS | subtitle-size PX
 vcat ctl tone-mapping auto|off | native-hdr on|off | hwdec auto|no | cache-limit MIB
 vcat ctl rewind on|off       start or stop continuous reverse stepping
 vcat ctl backstep-rate FPS   reverse stepping rate (1..1000)
 vcat ctl autoplay on|off | auto-next on|off | resume on|off | save-settings
-vcat ctl settings [playback|video|audio|subtitle|keys|profiles|plugins|updates|interface|off]
+vcat ctl settings [playback|video|decoders|audio|mixer|subtitle|keys|profiles|plugins|updates|interface|off]
 vcat ctl set SECTION.KEY VALUE | get SECTION.KEY
 vcat ctl step-rate FPS | seek-forward | seek-backward
 vcat ctl bind KEY COMMAND | unbind KEY
@@ -66,7 +73,8 @@ vcat ctl plugins set NAME KEY VALUE | plugins reset NAME KEY
 vcat ctl get NAME            file state position duration frame resolution
                              decoder audio cache-bytes cache-hits refills index count
                              volume muted repeat gpu-bytes gpu-budget presented skipped error
-                             audio-layout audio-channels audio-rate
+                             video-codec video-decoder video-threads audio-codec audio-decoder
+                             audio-backend audio-layout audio-channels audio-rate
                              speed audio-track audio-tracks audio-delay audio-device hdr tone-mapping native-hdr output
                              subtitle subtitle-tracks subtitle-text subtitle-delay subtitle-size
                              auto-next autoplay resume hwdec cache-limit step-rate backstep-rate rewinding

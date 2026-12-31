@@ -110,7 +110,7 @@ jobs:
           $env:Path = "$env:FFMPEG_DIR/bin;$env:Path"
           cargo test --release --locked -p vcat-controls -- --test-threads=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --release --locked --bin vcat -- update:: ui:: plugins:: example_configuration_matches_defaults --test-threads=1
+          cargo test --release --locked --bin vcat -- update:: ui:: plugins:: decoders:: audio::effects:: audio::mix:: example_configuration_matches_defaults --test-threads=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --release --locked --test version
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -162,7 +162,7 @@ jobs:
           ./build-macos.sh
           python3 packaging/notices.py
           cargo test --release --locked -p vcat-controls -- --test-threads=1
-          cargo test --release --locked --bin vcat -- update:: ui:: plugins:: example_configuration_matches_defaults --test-threads=1
+          cargo test --release --locked --bin vcat -- update:: ui:: plugins:: decoders:: audio::effects:: audio::mix:: example_configuration_matches_defaults --test-threads=1
           cargo test --release --locked --test version
           bash packaging/macos/build-dmg.sh "$VERSION"
           brew install ffmpeg@8
@@ -172,6 +172,7 @@ jobs:
           mkdir -p "$FFMPEG_DIR/bin"
           ln -s "$(brew --prefix ffmpeg@8)/bin/ffmpeg" "$FFMPEG_DIR/bin/ffmpeg"
           trap 'unlink "$FFMPEG_DIR/bin/ffmpeg"' EXIT
+          cargo test --release --locked --bin vcat -- audio:: --test-threads=1
           cargo test --release --locked -p vcat-decode -- --test-threads=1
           cargo test --release --locked -p vcat-decode --test decode -- --ignored --exact release_mp4_index_supports_long_gop_rewind_with_b_frames
           cargo test --release --locked --test macos --test playback --test captions -- --ignored --test-threads=1

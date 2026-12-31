@@ -111,6 +111,7 @@ impl Player {
         // Fall back to CPU decoding on a second failure, for this file only.
         if self.recovery.attempts > 1 {
             cfg.hwdec = false;
+            cfg.video_decoders.clear();
         }
         let mut movie = Movie::open(path, &cfg, &mut output)?;
         let mut retained = false;

@@ -7,7 +7,7 @@
 | Windows x64 | `-windows-x64-setup.exe` |
 | Apple Silicon、macOS 15 以降 | `-macos-arm64.dmg` |
 
-同じ Release の `SHA256SUMS.txt` でダウンロードしたファイルのハッシュを照合できる。以下のコマンドは 0.1.0-beta.2 の例。Windows 版は発行元のコード署名なし。Mac 版はアドホック署名で、Developer ID 署名と Apple の公証は受けていない。OS の警告が出る場合は、配布元とハッシュを確認する。
+同じ Release の `SHA256SUMS.txt` でダウンロードしたファイルのハッシュを照合できる。以下のコマンドは 0.1.0-beta.3 の例。Windows 版は発行元のコード署名なし。Mac 版はアドホック署名で、Developer ID 署名と Apple の公証は受けていない。OS の警告が出る場合は、配布元とハッシュを確認する。
 
 ## 更新する
 
@@ -27,7 +27,7 @@ OS 付属の curl で GitHub の公開リリースを確認する。ダウンロ
 4. 更新するときはセットアップでインストールを開始する前に vcat を終了する。削除するときは Windows の「インストールされているアプリ」から vcat を選ぶ。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\vcat-0.1.0-beta.2-windows-x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\vcat-0.1.0-beta.3-windows-x64-setup.exe
 ```
 
 動画の関連付け先は `%LOCALAPPDATA%\Programs\vcat\vcat.exe`。beta.1 でこのファイルを直接指定した場合も、更新後はコンソールを開かずに再生できる。
@@ -49,7 +49,7 @@ vcat -- "$HOME\Videos"
 3. ディスクイメージを取り出し、「アプリケーション」から vcat を起動する。起動が制限された場合は [Apple の案内](https://support.apple.com/ja-jp/guide/mac-help/mh40616/mac) を確認する。
 
 ```sh
-shasum -a 256 vcat-0.1.0-beta.2-macos-arm64.dmg
+shasum -a 256 vcat-0.1.0-beta.3-macos-arm64.dmg
 ```
 
 Homebrew、Xcode、Rust は不要。ターミナルでも同じアプリを操作できる。

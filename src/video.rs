@@ -96,7 +96,7 @@ pub struct Movie {
 
 impl Movie {
     pub fn open(path: &Path, config: &Config, display: &mut Presenter) -> Result<Self, String> {
-        let (decoder, first) = Self::read_first(path, config.hwdec, display.decoder_device())?;
+        let (decoder, first) = Self::read_first(path, config, display.decoder_device())?;
         Self::from_first(decoder, first, config, None, display)
     }
 
@@ -104,31 +104,42 @@ impl Movie {
     /// playlist. A failed GPU upload/present is not a broken media file.
     pub fn read_first(
         path: &Path,
-        hwdec: bool,
+        config: &Config,
         #[cfg(windows)] device: &ID3D11Device,
         #[cfg(target_os = "macos")] device: *mut std::ffi::c_void,
     ) -> Result<(Decoder, Frame), String> {
-        Self::decode_first(Source::probe(path)?, hwdec, device)
+        Self::decode_first(Source::probe(path)?, config, device)
     }
 
     pub fn decode_first(
         source: Source<'_>,
-        hwdec: bool,
+        config: &Config,
         #[cfg(windows)] device: &ID3D11Device,
         #[cfg(target_os = "macos")] device: *mut std::ffi::c_void,
     ) -> Result<(Decoder, Frame), String> {
         let path = source.path();
+        let hardware = if config.video_decoders.is_empty() {
+            config.hwdec
+        } else {
+            match config.decoder(false, source.video_codec().unwrap_or_default()) {
+                "auto" => config.hwdec,
+                "gpu" => true,
+                _ => false,
+            }
+        };
         let open = |source: Source<'_>, device| -> Result<_, String> {
             // SAFETY: The device is borrowed throughout open. FFmpeg retains
             // its own reference before returning a hardware decoder.
-            let mut decoder = unsafe { source.video(device)? };
+            let mut decoder = unsafe {
+                source.video_with_options(device, &config.video_decoders, config.options.threads)?
+            };
             let first = decoder
                 .next_frame()
                 .map_err(|e| format!("{}: {e}", path.display()))?
                 .ok_or_else(|| format!("{}: No video frames", path.display()))?;
             Ok((decoder, first))
         };
-        if hwdec {
+        if hardware {
             #[cfg(windows)]
             let device = device.as_raw();
             open(source, device).or_else(|err| {
@@ -140,11 +151,10 @@ impl Movie {
         }
     }
 
-    pub fn from_first(
+    fn prepare(
         decoder: Decoder,
         first: Frame,
         config: &Config,
-        saved: Option<i64>,
         display: &mut Presenter,
     ) -> Result<Self, String> {
         let audio_tracks = decoder.audio_tracks().into();
@@ -172,6 +182,17 @@ impl Movie {
             ended: false,
         };
         movie.append(first, display)?;
+        Ok(movie)
+    }
+
+    pub fn from_first(
+        decoder: Decoder,
+        first: Frame,
+        config: &Config,
+        saved: Option<i64>,
+        display: &mut Presenter,
+    ) -> Result<Self, String> {
+        let mut movie = Self::prepare(decoder, first, config, display)?;
         // Establish the image layout and prefix with frame one, but only
         // submit the picture selected by a valid resume position.
         if let Some(pos) = saved.filter(|&us| movie.decoder.duration_us().is_none_or(|d| us < d)) {
@@ -183,6 +204,39 @@ impl Movie {
             movie.show(display)?;
         }
         Ok(movie)
+    }
+
+    /// Stage only the current picture. Neither a missing implementation nor a
+    /// failed seek should tear down the old decoder or briefly show frame one.
+    pub fn switch_decoder(
+        &mut self,
+        path: &Path,
+        config: &Config,
+        display: &mut Presenter,
+    ) -> Result<(), String> {
+        let current = self.current().ok_or("no current picture")?;
+        let (target, number) = (current.stamp(), current.number);
+        let (decoder, first) = Self::read_first(path, config, display.decoder_device())?;
+        let mut next = Self::prepare(decoder, first, config, display)?;
+        // The old history stays alive until commit. Do not allocate another history.
+        next.set_history_budget(0);
+        if next.current().map(Sample::stamp) != Some(target) {
+            next.refill(target, Refill::Playback, number, display)?;
+            if next.current().map(Sample::stamp) != Some(target) {
+                return Err("切り替え先で現在のコマを復元できませんでした".into());
+            }
+        }
+        next.show(display)?;
+        next.audio = self.audio.take();
+        next.speed = self.speed;
+        next.audio_offset = self.audio_offset;
+        next.retry_output = self.retry_output;
+        next.ended = self.ended;
+        next.review_mode = self.review_mode;
+        next.companion = self.companion.take();
+        next.comparison_error = self.comparison_error.take();
+        *self = next;
+        Ok(())
     }
 
     /// Open the replacement before stopping a working track. A saved track
@@ -203,18 +257,8 @@ impl Movie {
         let mut retry_output = false;
         let mut audio =
             if enabled && !self.audio_tracks.is_empty() && config.audio_track != Track::Off {
-                let output = Audio::open_on(
-                    path,
-                    track,
-                    speed,
-                    config.audio_device.as_deref(),
-                    config.audio_layout,
-                );
-                match output {
-                    Ok(mut a) => {
-                        a.set_volume(config.volume, config.muted);
-                        Some(a)
-                    }
+                match Audio::open_configured(path, track, speed, config) {
+                    Ok(a) => Some(a),
                     Err(e) if explicit_track || self.audio.is_some() => return Err(e.to_string()),
                     Err(e) => {
                         retry_output = matches!(e, AudioError::Device(_));

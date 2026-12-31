@@ -1,4 +1,4 @@
-//! Apply a profile to the current movie without reopening or seeking it.
+//! Apply only the profile changes that affect the current streams.
 use super::{Command, Config, Player};
 use std::sync::Arc;
 
@@ -55,8 +55,23 @@ impl Player {
         if self.config.native_hdr != next.native_hdr {
             self.execute(Command::NativeHdr(next.native_hdr))?;
         }
+        // Commit the video selection first so apply_profile can roll it back if
+        // opening an audio device or saving the active profile subsequently fails.
+        if self.config.hwdec != next.hwdec
+            || self.config.options.threads != next.options.threads
+            || self.config.video_decoders != next.video_decoders
+        {
+            self.switch_video(&next)?;
+            let current = Arc::make_mut(&mut self.config);
+            current.hwdec = next.hwdec;
+            current.options.threads = next.options.threads;
+            current.video_decoders.clone_from(&next.video_decoders);
+        }
         let output_changed = self.config.audio_device != next.audio_device
-            || self.config.audio_layout != next.audio_layout;
+            || self.config.audio_layout != next.audio_layout
+            || self.config.options.sample_rate != next.options.sample_rate
+            || self.config.options.buffer_ms != next.options.buffer_ms
+            || self.audio_decoder_changed(&next);
         let cache_changed = self.config.frame_limit_mib != next.frame_limit_mib;
         let limit = next.frame_limit_mib;
         // Replace the audio stream at most once, including when the speed
@@ -70,6 +85,11 @@ impl Player {
         } else {
             if self.config.volume != next.volume || self.config.muted != next.muted {
                 self.volume(next.volume, next.muted);
+            }
+            if self.config.options != next.options
+                && let Some(out) = self.movie.as_mut().and_then(|m| m.audio.as_mut())
+            {
+                out.set_effects(&next.options);
             }
             self.config = Arc::new(next);
         }

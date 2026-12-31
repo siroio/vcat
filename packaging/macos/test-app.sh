@@ -46,7 +46,8 @@ cp "$(dirname "$0")/../../examples/review.lua" "$work/plugins/"
 cp "$(dirname "$0")/../../examples/step.lua" "$work/plugins/"
 media="$work/試験/映像 #1.mp4"
 second="$work/試験/映像 #2.mp4"
-ffmpeg -v error -nostdin -f lavfi -i 'testsrc2=s=640x360:r=30:d=3' -an \
+ffmpeg -v error -nostdin -f lavfi -i 'testsrc2=s=640x360:r=30:d=3' \
+    -f lavfi -i 'anullsrc=r=48000:cl=stereo:d=3' -c:a aac \
     -c:v libx264 -preset veryfast -g 30 -bf 3 -pix_fmt yuv420p "$media"
 cp "$media" "$second"
 open -n -a "$app" --env "VCAT_INSTANCE=$VCAT_INSTANCE" --env "VCAT_CONFIG=$VCAT_CONFIG" "$second"
@@ -57,6 +58,34 @@ wait_for_draw 0
 
 "$cli" ctl frame-seek 65
 wait_for frame 65
+wait_for video-codec h264
+"$cli" ctl set video.threads 2
+"$cli" ctl set video.decoders.h264 cpu
+wait_for video-decoder h264
+wait_for decoder cpu
+wait_for video-threads 2
+wait_for frame 65
+"$cli" ctl set video.decoders.h264 gpu
+wait_for decoder videotoolbox
+wait_for frame 65
+echo "VideoToolbox to CPU and back preserved frame 65."
+"$cli" ctl set audio.balance -15
+wait_for audio.balance -15
+"$cli" ctl set audio.bass_db 3
+wait_for audio.bass_db 3
+if [[ $(get audio) == true ]]; then
+    wait_for audio-codec aac
+    "$cli" ctl set audio.decoders.aac aac_fixed
+    "$cli" ctl set audio.sample_rate 44100
+    "$cli" ctl set audio.buffer_ms 120
+    wait_for audio-decoder aac_fixed
+    wait_for audio-rate 44100
+    wait_for audio-backend 'Core Audio'
+    wait_for frame 65
+    echo "Core Audio switched AAC decoder, rate and buffer at frame 65."
+else
+    echo "No active Core Audio stream. Decoder and PCM tests run separately."
+fi
 before=$(get presented)
 "$cli" ctl frame-step -1
 wait_for frame 64
@@ -84,7 +113,7 @@ wait_for frame 58
 "$cli" ctl plugins reload
 "$cli" ctl plugins disable step
 wait_for plugins review
-for page in playback video audio subtitle interface keys profiles plugins updates off; do
+for page in playback video audio decoders mixer subtitle interface keys profiles plugins updates off; do
     "$cli" ctl settings "$page"
     sleep 0.2
     wait_for state paused

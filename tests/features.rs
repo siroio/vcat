@@ -35,7 +35,16 @@ impl Session {
                 "-metadata:s:a:1",
                 "title=Commentary",
             ])
-            .args(["-c:v", "ffv1", "-g", "15", "-c:a", "pcm_s16le"])
+            .args([
+                "-c:v",
+                "ffv1",
+                "-g",
+                "15",
+                "-c:a:0",
+                "aac",
+                "-c:a:1",
+                "pcm_s16le",
+            ])
             .arg(session.dir.join("silent.mkv"))
             .output()
             .unwrap();
@@ -159,6 +168,8 @@ fn audio_controls_and_resume_survive_restart() {
         "playback",
         "video",
         "audio",
+        "decoders",
+        "mixer",
         "subtitle",
         "keys",
         "interface",
@@ -181,6 +192,36 @@ fn audio_controls_and_resume_survive_restart() {
 
     app.ctl(&["seek", "1.5"]);
     app.expect("position", "1.500000");
+    app.expect("video-codec", "ffv1");
+    app.expect("audio-codec", "aac");
+    assert!(app.ctl(&["get", "decoders"]).contains("aac_fixed"));
+    app.ctl(&["set", "video.decoders.ffv1", "cpu"]);
+    app.ctl(&["set", "video.threads", "1"]);
+    app.expect("video-threads", "1");
+    app.ctl(&["set", "audio.decoders.aac", "aac_fixed"]);
+    app.expect("audio-decoder", "aac_fixed");
+    // Bad requests must not change either the live decoder or the saved choice.
+    for (name, value) in [
+        ("audio.decoders.aac", "mp3"),
+        ("video.decoders.ffv1", "h264"),
+    ] {
+        let reply = app
+            .vcat()
+            .args(["ctl", "set", name, value])
+            .output()
+            .unwrap();
+        assert!(!reply.status.success());
+    }
+    app.expect("audio-decoder", "aac_fixed");
+    app.expect("video.decoders.ffv1", "cpu");
+    app.ctl(&["set", "audio.sample_rate", "44100"]);
+    app.ctl(&["set", "audio.buffer_ms", "120"]);
+    app.ctl(&["set", "audio.balance", "-25"]);
+    app.ctl(&["set", "audio.stereo", "swap"]);
+    app.ctl(&["set", "audio.bass_db", "4"]);
+    app.expect("audio-rate", "44100");
+    app.expect("audio-decoder", "aac_fixed");
+    app.expect("position", "1.500000");
     app.expect("audio-device", "default");
     let devices = app.ctl(&["get", "audio-devices"]);
     let (device, name) = devices.lines().next().unwrap().split_once('\t').unwrap();
@@ -197,6 +238,7 @@ fn audio_controls_and_resume_survive_restart() {
         app.expect("audio-track", active);
         app.expect("position", "1.500000");
     }
+    app.expect("audio-decoder", "pcm_s16le");
     app.ctl(&["audio-delay", "200"]);
     app.expect("audio-delay", "200");
     app.ctl(&["resume", "on"]);
@@ -209,6 +251,15 @@ fn audio_controls_and_resume_survive_restart() {
     app.expect("audio-track", "2");
     app.expect("audio-delay", "200");
     app.expect("audio.volume_step", "2");
+    app.expect("audio.stereo", "swap");
+    app.expect("audio.balance", "-25");
+    app.expect("audio.bass_db", "4");
+    app.expect("audio.buffer_ms", "120");
+    app.expect("audio-rate", "44100");
+    app.expect("video-threads", "1");
+    app.ctl(&["audio-track", "1"]);
+    app.expect("audio-decoder", "aac_fixed");
+    app.expect("position", "1.500000");
     app.expect("subtitle.color", "amber");
     app.expect("step-rate", "24");
     app.ctl(&["set", "audio.remember_volume", "off"]);

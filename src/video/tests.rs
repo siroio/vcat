@@ -177,13 +177,14 @@ fn opening_with_a_saved_position_presents_only_the_selected_picture() -> Result<
     let clip = Clip::generate("saved-start", &["-c:v", "ffv1", "-g", "25"]);
     let parent = Hidden::new()?;
     let display = &mut parent.presenter()?;
-    let config = Config::default();
+    let mut config = Config::default();
+    config.hwdec = false;
     for (saved, expected) in [
         (Some(1_040_000), 1_040_000),
         (None, 0),
         (Some(9_000_000), 0),
     ] {
-        let (decoder, first) = Movie::read_first(&clip.0, false, display.decoder_device())?;
+        let (decoder, first) = Movie::read_first(&clip.0, &config, display.decoder_device())?;
         let before = display.present_count()?;
         let movie = Movie::from_first(decoder, first, &config, saved, display)?;
         assert_eq!(movie.current().unwrap().us, expected);
@@ -1228,7 +1229,8 @@ fn forward_decode_reclaims_oldest_outputs_under_surface_pressure() -> Result<(),
     );
     let parent = Hidden::new()?;
     let display = &mut parent.presenter()?;
-    let (mut decoder, first) = Movie::read_first(&clip.0, true, display.decoder_device())?;
+    let (mut decoder, first) =
+        Movie::read_first(&clip.0, &Config::default(), display.decoder_device())?;
     let slots = decoder.playback_slots();
     assert!(slots > 4);
     // Leave two unrelated slices pinned, then request a full playback
@@ -1590,7 +1592,7 @@ fn measure_rewind_after_resume() -> Result<(), String> {
     };
     let initial = display.present_count()?;
     let start = Instant::now();
-    let (decoder, first) = Movie::read_first(&path, config.hwdec, display.decoder_device())?;
+    let (decoder, first) = Movie::read_first(&path, &config, display.decoder_device())?;
     let mut movie = Movie::from_first(decoder, first, &config, Some(pts(n)), display)?;
     flush(display)?;
     let ready = Instant::now();
@@ -1730,7 +1732,7 @@ fn restoring_a_checked_keyframe_does_not_scan_the_previous_gop() -> Result<(), S
     }
 
     for n in [481, 482] {
-        let (decoder, first) = Movie::read_first(&path, config.hwdec, display.decoder_device())?;
+        let (decoder, first) = Movie::read_first(&path, &config, display.decoder_device())?;
         let movie = &mut Movie::from_first(decoder, first, &config, Some(pts(n)), display)?;
         // A duplicate at picture 480 makes it the first occurrence of the
         // requested key time. Never skip over it or renumber the group.
@@ -1819,8 +1821,7 @@ fn saved_position_checks_the_tail_before_pruning_a_long_gop() -> Result<(), Stri
         drop(reference);
         for budget in [config.frame_limit_mib, 0] {
             config.frame_limit_mib = budget;
-            let (decoder, first) =
-                Movie::read_first(&path, config.hwdec, display.decoder_device())?;
+            let (decoder, first) = Movie::read_first(&path, &config, display.decoder_device())?;
             let mut movie = Movie::from_first(decoder, first, &config, Some(pts(10)), display)?;
             assert_eq!(movie.current().unwrap().pruned, regular);
             assert_eq!(movie.reverse.retained(), 0);

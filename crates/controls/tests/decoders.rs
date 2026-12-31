@@ -17,6 +17,7 @@ fn decoder_choices_round_trip_through_cli_pipe_and_keybindings() {
         (false, "vp9", "libvpx-vp9"),
         (false, "4xm", "auto"),
         (true, "aac", "aac_fixed"),
+        (true, "acelp.kelvin", "acelp.kelvin"),
         (true, "pcm_s16le", "auto"),
     ] {
         let section = if audio { "audio" } else { "video" };

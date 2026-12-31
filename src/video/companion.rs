@@ -124,7 +124,7 @@ impl Companion {
         if !path.is_file() {
             return Err(format!("比較用の動画が見つかりません。 {}", path.display()));
         }
-        let (decoder, frame) = Movie::read_first(path, cfg.hwdec, display.decoder_device())?;
+        let (decoder, frame) = Movie::read_first(path, cfg, display.decoder_device())?;
         let stamp = Stamp::next(None, frame.pts_us);
         Ok(Self {
             path: path.into(),

@@ -1,7 +1,9 @@
 //! The inspector is a separate GPUI window. It issues the same player commands
 //! as the transport and CLI. Opening it never resizes the video surface.
 mod combo;
+mod decoders;
 mod inputs;
+mod mixer;
 mod options;
 mod plugins;
 mod updates;
@@ -25,8 +27,10 @@ const PROFILES: usize = 5;
 const PLUGINS: usize = 6;
 const UPDATES: usize = 7;
 const INTERFACE: usize = 8;
-const MIN_HEIGHT: f32 = 350.;
-const PAGES: [&str; 9] = [
+const DECODERS: usize = 9;
+const MIXER: usize = 10;
+const MIN_HEIGHT: f32 = 360.;
+const PAGES: [&str; 11] = [
     "再生",
     "映像",
     "音声",
@@ -36,9 +40,13 @@ const PAGES: [&str; 9] = [
     "プラグイン",
     "アップデート",
     "画面表示",
+    "デコーダー",
+    "ミキサー",
 ];
 // Retain the IPC page IDs while grouping related pages in the sidebar.
-const ORDER: [usize; PAGES.len()] = [0, 1, 2, 3, INTERFACE, KEYS, PLUGINS, PROFILES, UPDATES];
+const ORDER: [usize; PAGES.len()] = [
+    0, 1, 2, DECODERS, MIXER, 3, INTERFACE, KEYS, PLUGINS, PROFILES, UPDATES,
+];
 
 pub(super) struct Settings {
     owner: Entity<View>,
@@ -46,6 +54,8 @@ pub(super) struct Settings {
     scroll: [ScrollHandle; PAGES.len()],
     devices: Outputs,
     menu: Option<combo::Menu>,
+    formats_selected: [Option<String>; 2],
+    drag: Option<mixer::Drag>,
     video_info: bool,
     editor: Editor,
     plugins: plugins::Manager,
@@ -109,6 +119,8 @@ impl View {
                     scroll: Default::default(),
                     devices: Outputs::default(),
                     menu: None,
+                    formats_selected: Default::default(),
+                    drag: None,
                     video_info: false,
                     editor: Editor::new(cx),
                     plugins: plugins::Manager::default(),
@@ -251,7 +263,7 @@ impl Settings {
             .bg(rgb(BG));
         for id in ORDER {
             if matches!(id, INTERFACE | PROFILES) {
-                nav = nav.child(div().mx(px(10.)).my(px(5.)).h(px(1.)).bg(rgb(RULE)));
+                nav = nav.child(div().mx(px(10.)).my(px(3.)).h(px(1.)).bg(rgb(RULE)));
             }
             let selected = page == id;
             let title = PAGES[id];
@@ -261,7 +273,7 @@ impl Settings {
                     .aria_selected(selected)
                     .rounded_none()
                     .w_full()
-                    .h(px(27.))
+                    .h(px(24.))
                     .flex_none()
                     .justify_start()
                     .pl(px(11.))
@@ -523,7 +535,7 @@ fn video(owner: &View, settings: &Settings, cx: &Context<Settings>) -> Vec<AnyEl
     let limit = cfg.frame_limit_mib;
     let mut items = vec![
         checkbox(
-            "ハードウェアデコードを使う（次の動画から）",
+            "既定でハードウェアデコードを優先する",
             cfg.hwdec,
             Command::Hwdec(!cfg.hwdec),
             cx,
@@ -722,10 +734,12 @@ fn output_layout(owner: &View, settings: &Settings, cx: &Context<Settings>) -> A
             [Stereo, Surround51, Surround71, Native]
                 .into_iter()
                 .map(|layout| {
-                    let label = if layout == Native {
+                    let rate = view.cfg().options.sample_rate;
+                    let label = if layout == Native && rate == 0 {
                         "出力先に合わせる（ch 数・レート）".to_string()
                     } else {
-                        format!("{} / 48 kHz", name(layout))
+                        let rate = if rate == 0 { 48000 } else { rate };
+                        format!("{} / {} kHz", name(layout), rate as f64 / 1000.)
                     };
                     (
                         label,
@@ -946,6 +960,8 @@ impl Render for Settings {
             0 => playback(cfg, self, cx),
             1 => video(owner, self, cx),
             2 | 3 => tracks(owner, page == 3, self, cx),
+            DECODERS => self.decoders(owner, cx),
+            MIXER => self.mixer(owner, cx),
             KEYS => self.shortcuts(cfg, cx),
             PLUGINS => self.plugins_page(cfg, cx),
             INTERFACE => self.interface(cfg, cx),
@@ -985,6 +1001,9 @@ impl Render for Settings {
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::capture_key))
             .on_key_down(cx.listener(Self::key))
+            .on_mouse_move(cx.listener(Self::mixer_move))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::mixer_release))
+            .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::mixer_release))
             .child(
                 row()
                     .w_full()

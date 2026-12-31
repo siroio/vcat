@@ -129,7 +129,7 @@ vcat ctl compare clear
 | 引数 | 動作 |
 | --- | --- |
 | `audio-device default` / `audio-device ID` | システム既定の出力、または `get audio-devices` が返す ID に切り替える。設定の保存先は `audio.device` |
-| `audio-layout stereo` / `5.1` / `7.1` / `native` | 先頭3種類は48 kHz。native は Windows の共有ミックス、Mac の出力デバイスの形式に合わせる。TOML は `audio.layout` |
+| `audio-layout stereo` / `5.1` / `7.1` / `native` | レートが自動のとき、先頭3種類は48 kHz。native は Windows の共有ミックス、Mac の出力デバイスの形式に合わせる。TOML は `audio.layout` |
 | `audio-track auto` / `audio-track off` / `audio-track 2` | 音声トラックを選ぶ |
 | `subtitle auto` / `subtitle off` / `subtitle 1` | 内蔵または外付けの字幕を選ぶ |
 | `audio-next` / `subtitle-next` | 対象の次のトラックへ移る。末尾の次はオフ、その次は1番 |
@@ -161,17 +161,20 @@ vcat ctl get subtitle-text
 | `profile-save 編集` | 現在の設定を「編集」として保存して選択。使用中の名前は上書き、ほかの既存名は拒否 |
 | `profile 編集` / `profile default` | 保存済みの設定へ切り替え、選択を記録する。未保存の変更は破棄 |
 | `profile-delete 編集` | 選択中の設定と標準設定を除く、指定したプロファイルを削除 |
-| `settings PAGE` | `playback`、`video`、`audio`、`subtitle`、`interface`、`keys`、`plugins`、`profiles`、`updates` のいずれかを開く。省略時は再生設定。`settings off` で閉じる |
+| `settings PAGE` | `playback`、`video`、`audio`、`decoders`、`mixer`、`subtitle`、`interface`、`keys`、`plugins`、`profiles`、`updates` のいずれかを開く。省略時は再生設定。`settings off` で閉じる |
 
 `set SECTION.KEY VALUE` は次の項目をその場で変更し、`get SECTION.KEY` で値を取得できる。真偽値は `on` / `off`、TOML には `true` / `false` を使う。保存は `save-settings`。初期値と単位は[設定例](../examples/config.toml)を参照。
 
 | 節 | 設定名 |
 | --- | --- |
-| `audio` | `remember_volume`、`unmute_on_adjust`、`volume_step` |
+| `video` | `threads`（0 で自動、1～32）、`decoders.形式名`（`auto`、`gpu`、`cpu` または実装名） |
+| `audio` | `decoders.形式名`（`auto` または実装名）、`sample_rate`、`buffer_ms`、`stereo`、`balance`、`preamp_db`、`bass_db`、`mid_db`、`treble_db`、`remember_volume`、`unmute_on_adjust`、`volume_step` |
 | `playback` | `seek_seconds`、`speed_step` |
 | `subtitle` | `lines`、`color` |
 | `interface` | `preview`、`preview_delay_ms`、`hide_after_ms`、`full_path`、`window_width`（次回起動時） |
 | `updates` | `include_prereleases` |
+
+[`vcat ctl get decoders` で確認できる候補とミキサーの操作例](DECODERS.md)。たとえば `vcat ctl set video.decoders.h264 cpu` で H.264 のみ CPU 処理にし、`vcat ctl set video.decoders.h264 auto` で既定に戻す。
 
 `resume` は既定でオフ。有効なときは一時停止、ファイル切り替え、終了時などに再生位置を自動で記録し、最後まで再生した動画の位置は消去する。設定の変更を次回の起動にも反映するには `save-settings` を実行する。コマ番号の照合結果は必要な範囲だけ `config.frame-index` に保存し、開き直す際に再利用する。`resume off` で索引の読み書きも停止する。
 
@@ -191,7 +194,7 @@ vcat ctl save-settings
 
 | 引数 | 動作 |
 | --- | --- |
-| `hwdec auto` / `hwdec no` | 次に動画を開くときから反映。`auto` は D3D11VA または VideoToolbox を試して利用できなければ CPU に切り替える。`no` は最初から CPU を使う |
+| `hwdec auto` / `hwdec no` | 個別指定のない映像に即時反映。`auto` は D3D11VA または VideoToolbox を試して利用できなければ CPU に切り替える。`no` は最初から CPU を使う |
 | `tone-mapping auto` / `tone-mapping off` | PQ・HLG の HDR 映像を SDR 向けにトーンマッピングするかを指定 |
 | `native-hdr on` / `native-hdr off` | 対応ディスプレイで10ビット PQ・BT.2020 映像の HDR10（Windows）または EDR（Mac）出力を試す。既定はオフ |
 | `cache-limit 64` | 現在のコマを除くフレームキャッシュの上限を MiB 単位で変更。既定は128、0で追加キャッシュを無効化。GPU メモリの余裕に応じて実際の上限は下がる |
@@ -238,6 +241,9 @@ vcat ctl get gpu-bytes
 | `audio-delay` / `subtitle-delay` | 音声と字幕の遅延（ミリ秒） |
 | `subtitle-size` / `subtitle-text` | 下欄の文字サイズ（px）、現在の字幕本文（改行を含む）。ASS は本文のみ、画像字幕は空 |
 | `hwdec` / `decoder` | 設定（`auto` / `no`）、使用中のデコーダー（`d3d11va` / `videotoolbox` / `cpu`） |
+| `decoders` | 形式ごとの設定キーと選べる指定値の一覧。1形式1行、タブ区切り |
+| `video-codec` / `video-decoder` / `video-threads` | 再生中の映像形式、FFmpeg のデコーダー名、実際のスレッド数 |
+| `audio-codec` / `audio-decoder` / `audio-backend` | 使用中の音声形式、デコーダー名、出力（`WASAPI` / `Core Audio` / `off`） |
 | `hdr` / `tone-mapping` | 入力映像の種別（`pq` / `hlg` / `sdr`、表示前は `none`）、変換設定（`auto` / `off`） |
 | `native-hdr` / `output` | ネイティブ HDR 出力の設定値（真偽値）と実際の出力形式（`hdr10` / `edr` / `sdr`） |
 | `cache-limit` / `cache-bytes` | 履歴の設定上限（MiB）と基準コマを含む使用量（バイト）。転送用テクスチャを履歴に回した分は含む。デコーダー内で再利用する画像と表示バッファは別枠。再生アダプター上でプロセスが使うメモリ量は `gpu-bytes` で確認 |

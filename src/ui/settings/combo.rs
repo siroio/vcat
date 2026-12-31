@@ -1,7 +1,7 @@
 //! The list is attached to the inspector, outside the scrolling page. Opening
 //! a field never changes row positions or the page's content height.
 use super::*;
-use gpui::{App, Pixels, Size, Stateful, bounds, canvas};
+use gpui::{App, Pixels, ScrollStrategy, Size, Stateful, UniformListScrollHandle, bounds, canvas};
 use std::{cell::Cell, rc::Rc};
 
 const ROW_HEIGHT: f32 = 24.;
@@ -19,7 +19,10 @@ fn list_bounds(
     let above = field.top() - px(HEADER + 1.);
     let below = viewport.height - field.bottom() - px(5.);
     let rows = count.clamp(1, 9) as f32;
-    let down = below >= overhead + px(rows * ROW_HEIGHT) || below >= above;
+    // Choose the direction from the unfiltered height so typing never
+    // moves the search field to the other side of its button.
+    let desired = if search { 9. } else { rows };
+    let down = below >= overhead + px(desired * ROW_HEIGHT) || below >= above;
     let room = if down { below } else { above };
     let visible = ((room - overhead) / px(ROW_HEIGHT)).floor().clamp(1., rows);
     let height = overhead + px(visible * ROW_HEIGHT);
@@ -51,12 +54,19 @@ fn cursor_after(key: &str, current: usize, len: usize, visible_rows: usize) -> O
 pub(super) enum Pick {
     Player(Command),
     Binding(&'static str),
+    Format { audio: bool, codec: String },
     Refresh,
 }
 
 pub(super) type Row = (String, bool, Pick);
 pub(super) const ACTIONS_ID: &str = "action-menu";
 pub(super) const OUTPUT_ID: &str = "output-device";
+pub(super) const VIDEO_ID: &str = "video-format";
+pub(super) const AUDIO_ID: &str = "audio-format";
+
+fn searchable(id: &str) -> bool {
+    matches!(id, ACTIONS_ID | VIDEO_ID | AUDIO_ID)
+}
 
 pub(super) struct Menu {
     id: &'static str,
@@ -64,7 +74,7 @@ pub(super) struct Menu {
     field: Bounds<Pixels>,
     rows: Vec<Row>,
     cursor: usize,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
 }
 
 impl Menu {
@@ -78,8 +88,8 @@ impl Menu {
             .iter()
             .position(|(_, selected, _)| *selected)
             .unwrap_or(0);
-        let scroll = ScrollHandle::new();
-        scroll.scroll_to_item(cursor);
+        let scroll = UniformListScrollHandle::new();
+        scroll.scroll_to_item(cursor, ScrollStrategy::Nearest);
         Self {
             id,
             viewport,
@@ -91,10 +101,12 @@ impl Menu {
     }
 
     fn bounds(&self) -> Bounds<Pixels> {
-        // Keep the search box under the pointer as matches come and go.
-        let search = self.id == ACTIONS_ID;
-        let count = if search { 9 } else { self.rows.len() };
-        list_bounds(self.viewport, self.field, count, search)
+        list_bounds(
+            self.viewport,
+            self.field,
+            self.rows.len(),
+            searchable(self.id),
+        )
     }
 }
 
@@ -154,7 +166,7 @@ impl Settings {
                     s.dismiss_menu(cx);
                     return;
                 }
-                if id == ACTIONS_ID {
+                if searchable(id) {
                     s.editor.error = None;
                     s.editor.choices.update(cx, |entry, cx| {
                         entry.set(String::new(), cx);
@@ -234,9 +246,18 @@ impl Settings {
         }
     }
 
+    pub(super) fn refresh_search(&mut self, cx: &Context<Self>) {
+        match self.menu.as_ref().map(|m| m.id) {
+            Some(ACTIONS_ID) => self.refresh_menu(ACTIONS_ID, Self::action_items, cx),
+            Some(VIDEO_ID) => self.refresh_menu(VIDEO_ID, |s, cx| s.formats(false, cx), cx),
+            Some(AUDIO_ID) => self.refresh_menu(AUDIO_ID, |s, cx| s.formats(true, cx), cx),
+            _ => {}
+        }
+    }
+
     pub(super) fn dismiss_menu(&mut self, cx: &mut Context<Self>) {
         if let Some(menu) = self.menu.take() {
-            if menu.id == ACTIONS_ID {
+            if searchable(menu.id) {
                 self.editor.focus = true;
             }
             cx.notify();
@@ -251,6 +272,9 @@ impl Settings {
         match pick {
             Pick::Player(command) => self.command(command.clone(), cx),
             Pick::Binding(action) => self.choose_action(action, cx),
+            Pick::Format { audio, codec } => {
+                self.formats_selected[usize::from(*audio)] = Some(codec.clone());
+            }
             Pick::Refresh => {
                 self.refresh_outputs(cx);
                 self.refresh_menu(OUTPUT_ID, Self::output_items, cx);
@@ -271,7 +295,7 @@ impl Settings {
         };
         let key = event.keystroke.key.as_str();
         // The entry handles text, IME, Enter and Escape via Edit events.
-        if menu.id == ACTIONS_ID
+        if searchable(menu.id)
             && !self.focus.is_focused(window)
             && !matches!(key, "up" | "down" | "pagedown" | "pageup" | "tab" | "f4")
         {
@@ -279,12 +303,12 @@ impl Settings {
         }
         cx.stop_propagation();
         window.prevent_default();
-        let visible = (menu.scroll.bounds().size.height / px(ROW_HEIGHT))
+        let visible = (menu.scroll.0.borrow().base_handle.bounds().size.height / px(ROW_HEIGHT))
             .floor()
             .max(1.) as usize;
         if let Some(next) = cursor_after(key, menu.cursor, menu.rows.len(), visible) {
             menu.cursor = next;
-            menu.scroll.scroll_to_item(next);
+            menu.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
             cx.notify();
         } else if !event.is_held {
             match key {
@@ -306,60 +330,86 @@ impl Settings {
     pub(super) fn popup(&self, cx: &Context<Self>) -> Option<Div> {
         let menu = self.menu.as_ref()?;
         let area = menu.bounds();
-        let search = menu.id == ACTIONS_ID;
-        let mut list = div()
-            .id("combo-options")
+        let search = searchable(menu.id);
+        // Codec lists contain hundreds of entries. Only construct visible rows
+        // when a menu is open, even when the transport refreshes during playback.
+        let list = div()
+            .id("combo-list")
             .role(Role::ListBox)
-            .track_scroll(&menu.scroll)
-            .overflow_y_scroll()
             .flex_1()
             .min_h_0()
-            .flex()
-            .flex_col();
-        for (i, (name, selected, pick)) in menu.rows.iter().enumerate() {
-            let hint = match pick {
-                Pick::Binding(action) => (*action).to_owned(),
-                _ => name.clone(),
-            };
-            list = list.child(
-                button_base((menu.id, i), name.clone())
-                    .role(Role::ListBoxOption)
-                    .aria_selected(*selected)
-                    .justify_start()
-                    .rounded_none()
-                    .w_full()
-                    .h(px(ROW_HEIGHT))
-                    .pl(px(7.))
-                    .pr(px(10.))
-                    .gap(px(5.))
-                    .when(*selected, |s| s.text_color(rgb(ACCENT)))
-                    .when(menu.cursor == i, |s| s.bg(rgb(SELECTED)))
-                    .hover(|s| s.bg(rgb(HOVER)))
-                    .tooltip(tooltip(hint))
-                    .child(
-                        div()
-                            .size(px(14.))
-                            .flex_none()
-                            .when(*selected, |s| s.child(Icon::Check.draw(14., ACCENT))),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if let Some(menu) = &mut s.menu {
-                            menu.cursor = i;
-                            s.accept_menu(cx);
-                        }
-                    })),
-            );
-        }
-        if menu.rows.is_empty() {
-            list = list.child(
+            .w_full();
+        let list = if menu.rows.is_empty() {
+            list.child(
                 div()
-                    .p(px(8.))
+                    .h(px(ROW_HEIGHT))
+                    .line_height(px(ROW_HEIGHT))
+                    .px(px(8.))
                     .text_color(rgb(MUTED))
-                    .child("該当する操作はありません"),
-            );
-        }
+                    .child("候補がありません"),
+            )
+        } else {
+            list.child(
+                gpui::uniform_list(
+                    "combo-options",
+                    menu.rows.len(),
+                    cx.processor(|s, range: std::ops::Range<usize>, _, cx| {
+                        let Some(menu) = s.menu.as_ref() else {
+                            return Vec::new();
+                        };
+                        range
+                            .filter_map(|i| {
+                                let (name, selected, pick) = menu.rows.get(i)?;
+                                let hint = match pick {
+                                    Pick::Binding(action) => (*action).to_owned(),
+                                    _ => name.clone(),
+                                };
+                                Some(
+                                    button_base((menu.id, i), name.clone())
+                                        .role(Role::ListBoxOption)
+                                        .aria_selected(*selected)
+                                        .justify_start()
+                                        .rounded_none()
+                                        .w_full()
+                                        .h(px(ROW_HEIGHT))
+                                        .pl(px(7.))
+                                        .pr(px(10.))
+                                        .gap(px(5.))
+                                        .when(*selected, |s| s.text_color(rgb(ACCENT)))
+                                        .when(menu.cursor == i, |s| s.bg(rgb(SELECTED)))
+                                        .hover(|s| s.bg(rgb(HOVER)))
+                                        .tooltip(tooltip(hint))
+                                        .child(
+                                            div().size(px(14.)).flex_none().when(*selected, |s| {
+                                                s.child(Icon::Check.draw(14., ACCENT))
+                                            }),
+                                        )
+                                        .child(
+                                            div().flex_1().min_w_0().truncate().child(name.clone()),
+                                        )
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            if let Some(menu) = &mut s.menu {
+                                                menu.cursor = i;
+                                                s.accept_menu(cx);
+                                            }
+                                        })),
+                                )
+                            })
+                            .collect()
+                    }),
+                )
+                .track_scroll(&menu.scroll)
+                .size_full(),
+            )
+        };
         let field = menu.field;
+        let above = area.bottom() <= field.top();
+        let search_box = || {
+            row()
+                .h(px(SEARCH_HEIGHT))
+                .px(px(2.))
+                .child(self.editor.choices.clone())
+        };
         Some(
             div()
                 .absolute()
@@ -382,19 +432,21 @@ impl Settings {
                         cx.notify();
                     }
                 }))
-                .when(search, |s| {
-                    s.child(
-                        row()
-                            .h(px(SEARCH_HEIGHT))
-                            .px(px(2.))
-                            .child(self.editor.choices.clone()),
-                    )
-                })
+                .when(search && !above, |s| s.child(search_box()))
                 .child(list)
+                .when(search && above, |s| s.child(search_box()))
                 .child(scroll_indicator(
-                    menu.scroll.clone(),
-                    if search { SEARCH_HEIGHT + 2. } else { 2. },
-                    2.,
+                    menu.scroll.0.borrow().base_handle.clone(),
+                    if search && !above {
+                        SEARCH_HEIGHT + 2.
+                    } else {
+                        2.
+                    },
+                    if search && above {
+                        SEARCH_HEIGHT + 2.
+                    } else {
+                        2.
+                    },
                     2.,
                 )),
         )
@@ -436,8 +488,37 @@ mod tests {
         let menu = Menu::new(ACTIONS_ID, viewport, field, rows);
         assert_eq!(menu.cursor, 13);
         let filtered = Menu::new(ACTIONS_ID, viewport, field, vec![]);
-        assert_eq!(menu.bounds(), filtered.bounds());
+        assert_eq!(menu.bounds().top(), filtered.bounds().top());
         assert!(filtered.rows.get(filtered.cursor).is_none());
+    }
+
+    #[test]
+    fn short_search_results_use_only_whole_rows_and_stay_next_to_the_field() {
+        let viewport = size(px(548.), px(368.));
+        for (id, y) in [(VIDEO_ID, 108.), (AUDIO_ID, 200.)] {
+            let field = bounds(point(px(234.), px(y)), size(px(300.), px(23.)));
+            let popup = |n| {
+                let rows = (0..n)
+                    .map(|i| (i.to_string(), false, Pick::Refresh))
+                    .collect();
+                Menu::new(id, viewport, field, rows).bounds()
+            };
+            let full = popup(99);
+            for n in [0, 1, 3] {
+                let short = popup(n);
+                assert_eq!(
+                    short.size.height,
+                    px(2. + SEARCH_HEIGHT + ROW_HEIGHT * n.max(1) as f32)
+                );
+                if id == VIDEO_ID {
+                    assert_eq!(short.top(), full.top());
+                    assert_eq!(short.top(), field.bottom() + px(1.));
+                } else {
+                    assert_eq!(short.bottom(), full.bottom());
+                    assert_eq!(short.bottom(), field.top() - px(1.));
+                }
+            }
+        }
     }
 
     #[test]

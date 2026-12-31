@@ -46,6 +46,8 @@ const ACTIONS: &[(&str, &str)] = &[
     ("settings playback", "再生設定"),
     ("settings video", "映像設定"),
     ("settings audio", "音声設定"),
+    ("settings decoders", "デコーダー設定"),
+    ("settings mixer", "ミキサー設定"),
     ("settings subtitle", "字幕設定"),
     ("settings keys", "キー・マウス設定"),
     ("settings profiles", "プロファイル設定"),
@@ -129,7 +131,7 @@ impl Editor {
                 match event {
                     Edit::Changed => match kind {
                         Field::Search => s.top(KEYS),
-                        Field::Actions => s.refresh_menu(ACTIONS_ID, Settings::action_items, cx),
+                        Field::Actions => s.refresh_search(cx),
                         _ => {}
                     },
                     Edit::Cancel => {
@@ -158,7 +160,7 @@ impl Editor {
             device: Device::Keyboard,
             draft: None,
             search: field(Field::Search, "操作を検索", 100),
-            choices: field(Field::Actions, "操作名・コマンドで検索", 100),
+            choices: field(Field::Actions, "名前で検索", 100),
             command: field(Field::Command, "例  frame-step -5", 32_768),
             name: field(Field::Profile, "新しいプロファイル名", 65),
             confirm: None,
@@ -191,6 +193,8 @@ impl Settings {
             self.editor.focus = true;
             self.menu = None;
             self.video_info = false;
+            self.formats_selected = Default::default();
+            self.drag = None;
             if page == PROFILES
                 && let Some(index) = cfg.profiles.iter().position(|name| name == &cfg.profile)
             {
@@ -511,7 +515,7 @@ impl Settings {
         cx.notify();
     }
 
-    fn action_items(&self, cx: &App) -> Vec<Row> {
+    pub(super) fn action_items(&self, cx: &App) -> Vec<Row> {
         let Some(draft) = self.editor.draft.as_ref() else {
             return Vec::new();
         };

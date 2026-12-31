@@ -224,6 +224,16 @@ fn named_players_control_frames_and_relaunch() {
     assert_eq!(b.get("decoder"), "cpu");
     b.ctl(&["frame-step", "5"]);
     assert_eq!(b.get("frame"), "6");
+    let codec = b.get("video-codec");
+    assert!(matches!(codec.as_str(), "h264" | "mpeg4"));
+    let key = format!("video.decoders.{codec}");
+    b.ctl(&["set", &key, "cpu"]);
+    b.ctl(&["set", "video.threads", "1"]);
+    assert_eq!(b.get("video-threads"), "1");
+    assert_eq!(b.get("frame"), "6");
+    assert_eq!(b.get("state"), "paused");
+    assert_eq!(b.get(&key), "cpu");
+    assert_eq!(a.get(&key), "auto");
 
     // A snapshot issued immediately after frame-seek must see the new frame.
     a.ctl(&["frame-seek", "72"]);

@@ -19,6 +19,19 @@ unmute_on_adjust = true # 音量を変えるとミュートを解除
 volume_step = 5         # 音量変更幅 1..25
 track = "auto"          # auto / off / 1始まりの番号
 delay_ms = 0            # 正の値で音声を遅らせる
+sample_rate = 0         # 0（自動）/ 44100 / 48000 / 88200 / 96000 / 176400 / 192000 Hz
+buffer_ms = 80          # 20..250。音が途切れる場合は大きくする
+stereo = "normal"       # normal / swap / mono / left / right
+balance = 0             # -100（左）..100（右）
+preamp_db = 0           # プリアンプと各帯域は -12..12 dB
+bass_db = 0             # 200 Hz
+mid_db = 0              # 1 kHz
+treble_db = 0           # 4 kHz
+
+# vcat ctl get decoders でこの環境で選べる値を確認
+# [audio.decoders]
+# aac = "aac_fixed"
+# mp3 = "mp3float"
 
 [subtitle]
 track = "auto"          # auto / off / 1始まりの番号
@@ -38,9 +51,14 @@ window_width = 0        # 起動時の幅 540..7680（0 で自動）
 include_prereleases = true # 更新の確認に先行版を含める
 
 [video]
-hwdec = "auto"          # auto / no
+hwdec = "auto"          # auto / no。個別指定のない映像に適用
+threads = 0             # CPU デコードのスレッド数。0（自動）または 1..32
 tone_mapping = "auto"   # auto / off
 native_hdr = false      # HDR10（Windows）または EDR（Mac）対応の画面と入力で有効
+
+# [video.decoders]
+# h264 = "cpu"
+# hevc = "gpu"           # GPU 優先。利用できないときは CPU
 
 [cache]
 frame_limit_mib = 128   # 表示中の1枚を除く履歴の上限

@@ -202,21 +202,30 @@ if ((Get-FileHash -LiteralPath $config).Hash -ne $configHash -or
 }
 Write-Host "vcat $Version installed, ran, reinstalled and uninstalled with user files intact."
 
-# Cover direct upgrades from the first public installer, which included no
-# terminal companion or file associations. Never run an unchecked download.
-$old = Join-Path $env:RUNNER_TEMP 'vcat-0.1.0-beta.1-windows-x64-setup.exe'
-$uri = 'https://github.com/siroio/vcat/releases/download/v0.1.0-beta.1/vcat-0.1.0-beta.1-windows-x64-setup.exe'
-Invoke-WebRequest -Uri $uri -OutFile $old -MaximumRetryCount 2
-if ((Get-FileHash -LiteralPath $old).Hash -ne '818e5b042cebcb46e831960013486a68bf2fa5776e8878ec143ea5d9525fc1eb') {
-    throw 'Unexpected beta.1 installer checksum.'
+# Exercise both the original GUI-only package and the separate CLI introduced
+# in beta.2. Only install prior releases whose bytes match our test fixtures.
+$previous = [ordered]@{
+    '0.1.0-beta.1' = '818e5b042cebcb46e831960013486a68bf2fa5776e8878ec143ea5d9525fc1eb'
+    '0.1.0-beta.2' = 'dc7dc33df1dbeb3d0cc5bdb160c71083bf3fd21be71f2e6316a97916da6ca739'
 }
-Invoke-SilentSetup $old
-if ((Get-ItemProperty -LiteralPath $key).DisplayVersion -cne '0.1.0-beta.1' -or
-    (Test-Path -LiteralPath "$install\vcat.com")) { throw 'Missing beta.1 installation.' }
-Invoke-SilentSetup $setup
-Assert-VcatInstalled
-Invoke-SilentSetup $uninstall
-Assert-VideoRegistration $false
-if ((Get-FileHash -LiteralPath $config).Hash -ne $configHash -or
-    (Get-FileHash -LiteralPath $extra).Hash -ne $extraHash) { throw 'Upgrade changed user files.' }
-Write-Host "Upgraded beta.1 to $Version with settings intact."
+foreach ($from in $previous.Keys) {
+    $name = "vcat-$from-windows-x64-setup.exe"
+    $old = Join-Path $env:RUNNER_TEMP $name
+    $uri = "https://github.com/siroio/vcat/releases/download/v$from/$name"
+    Invoke-WebRequest -Uri $uri -OutFile $old -MaximumRetryCount 2
+    if ((Get-FileHash -LiteralPath $old).Hash -ne $previous[$from]) {
+        throw "Unexpected $from installer checksum."
+    }
+    Invoke-SilentSetup $old
+    if ((Get-ItemProperty -LiteralPath $key).DisplayVersion -cne $from -or
+        (Test-Path -LiteralPath "$install\vcat.com") -ne ($from -ne '0.1.0-beta.1')) {
+        throw "Incomplete $from installation."
+    }
+    Invoke-SilentSetup $setup
+    Assert-VcatInstalled
+    Invoke-SilentSetup $uninstall
+    Assert-VideoRegistration $false
+    if ((Get-FileHash -LiteralPath $config).Hash -ne $configHash -or
+        (Get-FileHash -LiteralPath $extra).Hash -ne $extraHash) { throw 'Upgrade changed user files.' }
+    Write-Host "Upgraded $from to $Version with settings intact."
+}
