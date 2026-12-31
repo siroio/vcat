@@ -187,6 +187,11 @@ impl Reverse {
     }
 
     #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn scan_start(&self) -> Option<i64> {
+        self.scan.as_ref()?.first
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
     pub(super) fn pruned_scan(&self) -> bool {
         self.scan
             .as_ref()
@@ -1092,21 +1097,23 @@ impl Movie {
             } else {
                 keep_from
             };
-            let mut seek = start.us.saturating_sub(1);
-            if cfg!(target_os = "macos")
+            // A reordered MP4 can start with negative DTS, so a container
+            // keyframe hint may be unavailable. A unique starting PTS in a
+            // verified presentation index is enough to seek inclusively.
+            // Otherwise keep the earlier seek to count duplicate timestamps.
+            let indexed_start = cfg!(target_os = "macos")
                 && accelerate
                 && start.repeat == 0
+                && self.known_number(anchor).is_some()
                 && self
                     .known_number(start)
                     .and_then(|n| self.known_time(n + 1))
-                    .is_some_and(|t| t > start.us)
-                && self.decoder.keyframe_hint(start.us) == Some(start.us)
-            {
-                // For an indexed and unique first frame, seeking one tick
-                // earlier would redundantly decode the entire preceding GOP.
-                seek = start.us;
-            }
-            self.decoder.seek(seek)?;
+                    .is_some_and(|t| t > start.us);
+            self.decoder.seek(if indexed_start {
+                start.us
+            } else {
+                start.us.saturating_sub(1)
+            })?;
             let mut scan = Scan::new(anchor, keep_from, slots);
             scan.borrow_from = start;
             if accelerate {
@@ -1116,7 +1123,14 @@ impl Movie {
                         && let Some(cutoff) = self.known_time(first.saturating_sub(4))
                         && cutoff > 0
                     {
-                        scan.discard_before = cutoff;
+                        // With no borrowed surfaces the index covers every
+                        // retained picture. One microsecond handles rounding
+                        // the original packet ticks to the display clock.
+                        scan.discard_before = if indexed_start {
+                            start.us.saturating_sub(1)
+                        } else {
+                            cutoff
+                        };
                         scan.expected = Some(first);
                     }
                 } else {

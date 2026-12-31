@@ -781,6 +781,55 @@ fn small_history_keeps_exact_neighbors_across_idle_scans_and_direction_changes()
 
 #[cfg(target_os = "macos")]
 #[test]
+fn videotoolbox_seeks_to_the_indexed_key_with_negative_dts() -> Result<(), String> {
+    // MP4 with B frames can have a negative first DTS. The presentation
+    // index still identifies the unique keyframe at 1.92 s (picture 49).
+    let clip = Clip::generate(
+        "vt-indexed-key",
+        &[
+            "-c:v",
+            H264,
+            "-g",
+            "48",
+            "-bf",
+            "3",
+            "-b_strategy",
+            "0",
+            "-sc_threshold",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "mp4",
+        ],
+    );
+    let display = &mut Presenter::offscreen(320, 192)?;
+    let mut movie = Movie::open(&clip.0, &Config::default(), display)?;
+    assert!(movie.decoder.hardware() && movie.decoder.can_prune());
+    let budget = 4 * movie.current().unwrap().image.bytes();
+    movie.set_history_budget(budget);
+    movie.step(56, display)?;
+    assert_eq!(movie.history.before(), 4);
+    movie.prepare_rewind();
+    assert!(movie.preroll_pending());
+    movie.preroll(display);
+    assert_eq!(movie.reverse.scan_start(), Some(1_920_000));
+    let mut scans = 0;
+    for n in (44..57).rev() {
+        while movie.preroll_pending() {
+            movie.preroll(display);
+            scans += 1;
+            assert!(scans < 200, "unexpected rescan while crossing the keyframe");
+        }
+        movie.step(-1, display)?;
+        at(&movie, n, (n as i64 - 1) * 40_000, 0);
+        assert!(movie.history.extra_bytes() <= budget);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn videotoolbox_prunes_only_the_unused_prefix_without_borrowing_surfaces() -> Result<(), String> {
     let clip = Clip::generate(
         "vt-pruning",
