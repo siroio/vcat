@@ -83,6 +83,18 @@ unsafe extern "C" {
     static kCFBooleanTrue: *const c_void;
     static kCVPixelBufferMetalCompatibilityKey: *const c_void;
     static kCVPixelBufferIOSurfacePropertiesKey: *const c_void;
+    fn CVPixelBufferCreateWithBytes(
+        allocator: *const c_void,
+        width: usize,
+        height: usize,
+        format: u32,
+        base: *mut c_void,
+        bytes_per_row: usize,
+        release: Option<unsafe extern "C" fn(*mut c_void, *const c_void)>,
+        user: *mut c_void,
+        attrs: *const c_void,
+        buffer: *mut *mut c_void,
+    ) -> i32;
     fn CVPixelBufferCreate(
         allocator: *const c_void,
         width: usize,
@@ -184,5 +196,69 @@ fn metal_retains_nv12_and_p010_until_completion() -> Result<(), String> {
         display.show(&frame)?;
         drop(frame);
     }
+    Ok(())
+}
+
+#[test]
+fn metal_padded_fallback_survives_hide_and_checks_presenter_ownership() -> Result<(), String> {
+    if !has_metal() {
+        return Ok(());
+    }
+    let mut display = Presenter::offscreen(3, 2)?;
+    let mut storage = [[0_u8; 4]; 32];
+    let top = [20, 40, 80, 255];
+    let bottom = [80, 40, 20, 255];
+    storage[0..3].fill(top);
+    storage[16..19].fill(bottom);
+    let mut buffer = ptr::null_mut();
+    // SAFETY: The software-backed image borrows two padded rows. Their memory
+    // outlives both the pixel buffer and the complete upload.
+    let frame = unsafe {
+        assert_eq!(
+            CVPixelBufferCreateWithBytes(
+                ptr::null(),
+                3,
+                2,
+                u32::from_be_bytes(*b"BGRA"),
+                storage.as_mut_ptr().cast(),
+                64,
+                None,
+                ptr::null_mut(),
+                ptr::null(),
+                &mut buffer
+            ),
+            0
+        );
+        assert!(CVPixelBufferGetIOSurface(buffer).is_null());
+        assert!(display.upload_videotoolbox(buffer, 4, 2).is_err());
+        let picture = display.upload_videotoolbox(buffer, 3, 2);
+        CFRelease(buffer);
+        picture?
+    };
+    assert!(!frame.recyclable());
+    storage.fill([255; 4]);
+    display.resize(0, 0, 0, 0)?;
+    display.show(&frame)?;
+    assert_eq!(display.present_count()?, 0);
+    assert!(!display.present_pending());
+    display.resize(0, 0, 3, 2)?;
+    assert_eq!(display.present_count()?, 1);
+    assert_eq!(
+        display.capture()?.pixels,
+        [top, top, top, bottom, bottom, bottom]
+    );
+    assert!(display.resize(0, 0, 16385, 2).is_err());
+    let mut replacement = Presenter::offscreen(3, 2)?;
+    assert!(replacement.show(&frame).is_err());
+    let old = Rc::downgrade(&frame.0);
+    display.pin_reference()?;
+    drop(frame);
+    assert_eq!(old.strong_count(), 1);
+    display.clear_reference()?;
+    assert_eq!(old.strong_count(), 0);
+    drop(display);
+    let next = replacement.upload_bgra(&top.repeat(6), 3, 2)?;
+    replacement.show(&next)?;
+    assert_eq!(replacement.present_count()?, 1);
     Ok(())
 }

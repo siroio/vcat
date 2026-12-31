@@ -349,7 +349,7 @@ void *vcat_metal_video(void *context, CVPixelBufferRef source, unsigned width, u
         size_t w = CVPixelBufferGetWidth(source), h = CVPixelBufferGetHeight(source);
         if ((planar && (!deep && !full && format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)) ||
             (planar && CVPixelBufferGetPlaneCount(source) != 2) ||
-            width > w || height > h || w > 16384 || h > 16384) {
+            !width || !height || width > w || height > h || w > 16384 || h > 16384) {
             gpu.failure = @"Invalid VideoToolbox extent or pixel format (expected NV12, P010 or BGRA)";
             return NULL;
         }
@@ -364,6 +364,12 @@ void *vcat_metal_video(void *context, CVPixelBufferRef source, unsigned width, u
         size_t yStride = planar ? CVPixelBufferGetBytesPerRowOfPlane(source,0)
                                 : CVPixelBufferGetBytesPerRow(source);
         size_t uvStride = planar ? CVPixelBufferGetBytesPerRowOfPlane(source,1) : 0;
+        size_t sampleBytes = deep ? 2 : 1;
+        if (yStride < w * (planar ? sampleBytes : 4) || yStride > SIZE_MAX / (2 * h) ||
+            (planar && (uvStride < 2 * cw * sampleBytes || uvStride > SIZE_MAX / (2 * ch)))) {
+            gpu.failure = @"Invalid VideoToolbox row stride";
+            return NULL;
+        }
         size_t cost = MAX(CVPixelBufferGetDataSize(source), yStride * h + uvStride * ch);
         *layout = (VCLayout){ {(uint32_t)w,(uint32_t)h}, {(uint32_t)cw,(uint32_t)ch},
                              deep ? 10u : 8u, full, cost, 0 };
@@ -441,7 +447,7 @@ int vcat_metal_draw(void *context, void *picture, void *reference, void *subtitl
             if (!output || output.width != width || output.height != height ||
                 output.pixelFormat != (hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm)) {
                 dispatch_semaphore_signal(gpu->slots);
-                return DrawBusy;
+                return atomic_load(&gpu->visible) ? DrawBusy : DrawHidden;
             }
         } else {
             output = renderTarget(gpu,width,height,target==TargetReadback);
