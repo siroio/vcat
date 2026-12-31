@@ -5,7 +5,12 @@ use std::{
 };
 use vcat_decode::{AudioDecoder, Decoder, Source};
 
-// ffmpeg.exe is only a fixture generator. The application uses the DLLs directly.
+// FFmpeg is only a fixture generator. The application links the libraries directly.
+#[cfg(windows)]
+const H264: &str = "libopenh264";
+#[cfg(target_os = "macos")]
+const H264: &str = "libx264";
+
 struct Clip(PathBuf);
 
 impl Clip {
@@ -104,7 +109,7 @@ fn reordered_video_seek_drain_and_frame_lifetime() {
         assert_eq!(frame.pts_us, reference.len() as i64 * 40_000);
         assert_eq!(frame.duration_us, 40_000);
         assert_eq!((frame.width, frame.height), (162, 90));
-        assert!(frame.d3d11().is_none());
+        assert!(!frame.has_surface());
         assert_eq!(frame.bgra().unwrap().len(), 162 * 90 * 4);
         reference.push(frame);
     }
@@ -152,7 +157,9 @@ fn rewind_index_hints_use_the_video_origin_without_moving_the_reader() {
             "-i",
             "color=s=160x96:r=25:d=3",
             "-c:v",
-            "libopenh264",
+            H264,
+            "-bf",
+            "0",
             "-g",
             "25",
             "-output_ts_offset",
@@ -324,7 +331,7 @@ fn duplicate_pts_and_unaligned_bgra_rows_keep_frame_identity() {
 #[test]
 fn raw_video_without_timestamps_uses_frame_durations() {
     for (name, codec, rate, n, period, divisor) in [
-        ("raw.h264", "libopenh264", "25", 50, 40_000, 1),
+        ("raw.h264", H264, "25", 50, 40_000, 1),
         ("raw.m2v", "mpeg2video", "30000/1001", 60, 1_001_000, 30),
     ] {
         let source = format!("testsrc2=s=160x96:r={rate}:d=2");
@@ -402,7 +409,9 @@ fn aac_seek_and_fractional_video_rate() {
             "-i",
             "sine=d=2:r=44100",
             "-c:v",
-            "libopenh264",
+            H264,
+            "-bf",
+            "0",
             "-g",
             "15",
             "-c:a",
@@ -446,7 +455,9 @@ fn seek_after_transport_stream_start_offset() {
             "-i",
             "sine=d=2:r=48000",
             "-c:v",
-            "libopenh264",
+            H264,
+            "-bf",
+            "0",
             "-g",
             "12",
             "-c:a",
@@ -526,7 +537,10 @@ fn coarse_audio_timestamps_do_not_create_gaps() {
             "ffv1",
             "-c:a",
             "pcm_s16le",
+            // FFmpeg 8 already uses a 1 ms time base and lacks this option.
+            #[cfg(windows)]
             "-timestamp_scale",
+            #[cfg(windows)]
             "1000000",
         ],
     );
@@ -547,6 +561,101 @@ fn reject_bad_input() {
     assert!(AudioDecoder::open(Path::new("missing-file.mkv"), 0).is_err());
 }
 
+#[cfg(target_os = "macos")]
+fn h264_with_b_frames(name: &str) -> Clip {
+    Clip::generate(
+        name,
+        &[
+            "-i",
+            "testsrc2=s=320x192:r=25:d=2",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-bf",
+            "3",
+        ],
+    )
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn automatic_decode_preserves_reordered_timestamps_and_forced_cpu() {
+    // A CI guest may lack a VideoToolbox session. Both outcomes are valid
+    // here; the hardware-only test below also checks the retained buffer.
+    let clip = h264_with_b_frames("auto.mp4");
+    let expected = clip.timestamps();
+    assert_eq!(expected.len(), 50);
+    for device in [ptr::null_mut(), ptr::dangling_mut()] {
+        // SAFETY: on macOS this value only selects the decoder mode.
+        let mut d = unsafe { Decoder::open(&clip.0, device) }.unwrap();
+        for &us in &expected {
+            let f = d.next_frame().unwrap().unwrap();
+            assert_eq!(f.pts_us, us);
+            assert_eq!(d.hardware(), f.videotoolbox().is_some());
+            assert_eq!(f.has_surface(), d.hardware());
+            assert_eq!(f.bgra().is_some(), !d.hardware());
+            if device.is_null() {
+                assert!(!d.hardware());
+            }
+            assert_eq!(d.rewind_slots(), 0);
+            assert_eq!(d.playback_slots(), 0);
+            assert_eq!(d.step_slots(), 0);
+        }
+        assert!(d.next_frame().unwrap().is_none());
+        for &target in &[1_280_000, 560_000, 0] {
+            d.seek(target).unwrap();
+            let mut f = d.next_frame().unwrap().unwrap();
+            while f.pts_us < target {
+                f = d.next_frame().unwrap().unwrap();
+            }
+            assert_eq!(f.pts_us, target);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires VideoToolbox H.264 decoding on a Mac"]
+fn videotoolbox_surfaces_outlive_decoder() {
+    use std::ffi::c_void;
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    unsafe extern "C" {
+        fn CVPixelBufferGetWidth(pixel: *mut c_void) -> usize;
+        fn CVPixelBufferGetHeight(pixel: *mut c_void) -> usize;
+        fn CVPixelBufferGetPixelFormatType(pixel: *mut c_void) -> u32;
+    }
+
+    let clip = h264_with_b_frames("vt.mp4");
+    // SAFETY: on macOS a non-null token requests VideoToolbox.
+    let mut d = unsafe { Decoder::open(&clip.0, ptr::dangling_mut()) }.unwrap();
+    let first = d.next_frame().unwrap().unwrap();
+    assert!(d.hardware());
+    assert!(first.is_clean_keyframe());
+    let pixel = first.videotoolbox().unwrap();
+    assert!(first.bgra().is_none() && first.rgb10().is_none());
+    for i in 1..50 {
+        let frame = d.next_frame().unwrap().unwrap();
+        assert!(frame.videotoolbox().is_some());
+        assert_eq!(frame.pts_us, i * 40_000);
+    }
+    d.seek(0).unwrap();
+    assert_eq!(d.next_timestamp().unwrap(), Some(0));
+    drop(d);
+    // SAFETY: first owns its AVFrame throughout this block.
+    unsafe {
+        assert_eq!(CVPixelBufferGetWidth(pixel), 320);
+        assert_eq!(CVPixelBufferGetHeight(pixel), 192);
+        assert_eq!(
+            CVPixelBufferGetPixelFormatType(pixel),
+            u32::from_be_bytes(*b"420v")
+        );
+    }
+    assert_eq!(first.color_range, 1);
+}
+
+#[cfg(windows)]
 #[test]
 #[ignore = "needs a physical GPU with D3D11VA H.264 support"]
 fn hardware_surfaces_outlive_decoder() {

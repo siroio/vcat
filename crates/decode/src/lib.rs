@@ -237,9 +237,9 @@ impl Decoder {
     /// Open the best video stream. Pass null to force CPU decoding.
     ///
     /// # Safety
-    /// A non-null device must be a valid ID3D11Device for the duration of
-    /// this call. The decoder enables multithread protection on its immediate
-    /// context and retains its own COM reference when using D3D11VA.
+    /// On Windows a non-null device must be a valid ID3D11Device for this
+    /// call. D3D11VA retains a COM reference and enables context protection.
+    /// On macOS any non-null token requests VideoToolbox and is never dereferenced.
     pub unsafe fn open(path: &Path, device: *mut c_void) -> Result<Self, String> {
         unsafe { Source::probe(path)?.video(device) }
     }
@@ -255,8 +255,8 @@ impl Decoder {
         self.next_video(VideoOutput::DisplayFrame, 0)
     }
 
-    /// Output slices available for disposable playback history, including
-    /// the current picture. Zero if the active decoder bypasses get_buffer2.
+    /// Disposable outputs from a fixed pool, including the current picture.
+    /// Zero for VideoToolbox, whose dynamic buffers use the regular cache.
     pub fn playback_slots(&self) -> usize {
         unsafe { vcat_playback_slots(self.input.raw) as usize }.min(16)
     }
@@ -496,7 +496,7 @@ impl Decoder {
         self.input.fps
     }
 
-    /// Before the first frame, reports whether D3D11VA was requested successfully.
+    /// Before the first frame, reports whether a hardware device was configured.
     /// After that, reports the actual most recent frame format.
     pub fn hardware(&self) -> bool {
         unsafe { vcat_hardware(self.input.raw) != 0 }
@@ -508,8 +508,8 @@ impl Decoder {
         unsafe { vcat_can_prune(self.input.raw) != 0 }
     }
 
-    /// How many earlier D3D11 output slices may be retained across decodes,
-    /// in addition to one candidate. No extra surfaces are allocated.
+    /// Earlier outputs that can be borrowed from a fixed decoder pool in
+    /// addition to one candidate. Never requests extra hardware allocations.
     pub fn rewind_slots(&self) -> usize {
         unsafe { vcat_rewind_slots(self.input.raw, 1) as usize }
     }
@@ -558,8 +558,8 @@ impl SeekBoundary {
     }
 }
 
-/// Owns one FFmpeg frame. Copy textures into renderer storage before caching
-/// to avoid exhausting the decoder's fixed-size array of output surfaces.
+/// Owns one FFmpeg frame. Copy D3D11 textures before caching to avoid
+/// exhausting decoder slices. VideoToolbox buffers may be retained directly.
 #[repr(C)]
 #[derive(Default)]
 pub struct Frame {
@@ -588,7 +588,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// An intact progressive D3D11 keyframe with an original presentation time.
+    /// An intact progressive hardware keyframe with an original presentation time.
     pub fn is_clean_keyframe(&self) -> bool {
         // SAFETY: self keeps the FFmpeg owner alive for this call.
         unsafe { vcat_clean_keyframe(self) != 0 }
@@ -599,9 +599,23 @@ impl Frame {
         self.pruned != 0
     }
 
+    /// Whether the frame refers to a platform video surface instead of CPU pixels.
+    #[inline]
+    pub fn has_surface(&self) -> bool {
+        !self.texture.is_null()
+    }
+
     /// Borrow the ID3D11Texture2D and array slice until this frame is dropped.
+    #[cfg(windows)]
     pub fn d3d11(&self) -> Option<(*mut c_void, u32)> {
-        (!self.texture.is_null()).then_some((self.texture, self.index))
+        self.has_surface().then_some((self.texture, self.index))
+    }
+
+    /// Borrow the CVPixelBufferRef until this frame is dropped. Retain the
+    /// buffer separately before using it asynchronously or in the cache.
+    #[cfg(target_os = "macos")]
+    pub fn videotoolbox(&self) -> Option<*mut c_void> {
+        self.has_surface().then_some(self.texture)
     }
 
     /// Tightly packed BGRA8, top row first. A fallback for HDR sources whose

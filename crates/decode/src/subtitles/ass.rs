@@ -1,4 +1,4 @@
-//! libass through FFmpeg's in-memory ASS filter. Feed the selected packet
+//! libass directly on macOS or via FFmpeg's ASS filter on Windows. Feed the selected packet
 //! window, never a filename that would make the filter scan the entire movie.
 use super::{Cue, Image, Kind, Reader, check};
 use std::{
