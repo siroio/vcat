@@ -1,0 +1,89 @@
+name: Installers
+on:
+  push:
+    branches: [verify/installers]
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+  HOMEBREW_NO_ENV_HINTS: "1"
+
+jobs:
+  media:
+    name: Media libraries (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: windows, os: ubuntu-24.04 }
+          - { platform: macos, os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - &checkout
+        name: Check out the exact public commit
+        shell: bash
+        run: |
+          format=sha1
+          if [[ ${#GITHUB_SHA} == 64 ]]; then format=sha256; fi
+          git init -q --object-format="$format"
+          git fetch -q --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          version=$(awk -F '"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]]
+          if [[ $GITHUB_REF_TYPE == tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Reuse libraries for the same sources and recipe
+        id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/media
+          key: media-${{ matrix.os }}-${{ hashFiles('packaging/runtime/**') }}
+      - name: Install build tools
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          if [[ $RUNNER_OS == macOS ]]; then
+            brew install autoconf automake libtool meson ninja pkgconf
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-win32 nasm meson ninja-build libtool autoconf automake pkg-config
+          fi
+      - name: Build LGPL libraries and verify codec support
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p target
+          bash packaging/runtime/build.sh ${{ matrix.platform }} "$PWD/target/media"
+      - name: Archive the SDK with links and permissions intact
+        run: |
+          if [[ $RUNNER_OS == macOS ]]; then
+            tar -czf target/media.tar.gz -C target media
+          else
+            (cd target && tar -czf media.tar.gz media/{bin/*.dll,include,lib/*.lib,notices})
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.platform }}-sdk
+          path: target/media.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+      - name: Collect the corresponding unmodified sources and recipes
+        if: matrix.platform == 'windows'
+        run: |
+          bash packaging/runtime/fetch.sh
+          mkdir -p dist
+          tar -cf "dist/vcat-$VERSION-media-sources.tar" -C packaging/runtime \
+            README.md NOTICE build.sh fetch.sh windows.ini sources.sha256 archives
+      - if: matrix.platform == 'windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-sources
+          path: dist/*-media-sources.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 5
