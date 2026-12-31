@@ -1,0 +1,157 @@
+use super::*;
+use std::{env, process, thread};
+
+#[test]
+fn first_save_writes_defaults_and_later_saves_preserve_external_edits() {
+    let path = env::temp_dir().join(format!("vcat-first-save-{}.toml", process::id()));
+    let base = Config::default();
+    base.save_to(&path, DEFAULT_PROFILE, Some(&base)).unwrap();
+    assert_eq!(
+        read(&path).unwrap()["audio"]["volume"].as_integer(),
+        Some(100)
+    );
+
+    let external = "[audio]\nvolume = 47 # keep\n";
+    fs::write(&path, external).unwrap();
+    base.save_to(&path, DEFAULT_PROFILE, Some(&base)).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), external);
+    let mut edited = base.clone();
+    edited.speed = 125;
+    let saved = edited.save_to(&path, DEFAULT_PROFILE, Some(&base)).unwrap();
+    assert_eq!((saved.volume, saved.speed), (47, 125));
+    assert!(fs::read_to_string(&path).unwrap().contains("47 # keep"));
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn concurrent_players_keep_each_others_edits() {
+    const CHILD: &str = "VCAT_STORAGE_TEST";
+    const COUNT: usize = 4;
+    if let Some(dir) = env::var_os(CHILD) {
+        let dir = PathBuf::from(dir);
+        let path = dir.join("config.toml");
+        assert_eq!(Config::path().as_deref(), Some(path.as_path()));
+        let id = env::var("VCAT_INSTANCE").unwrap().parse::<usize>().unwrap();
+        let initial = Config::load().unwrap();
+        let mut edited = initial.clone();
+        match id {
+            0 => edited.volume = 47,
+            1 => edited.speed = 125,
+            2 => edited.subtitle_size = 31,
+            3 => edited.frame_limit_mib = 52,
+            _ => unreachable!(),
+        }
+        // All players see the same baseline before any of them saves.
+        let clip = dir.join(format!("{id}.mp4"));
+        fs::write(&clip, "test").unwrap();
+        let start = Instant::now();
+        while !(0..COUNT).all(|i| dir.join(format!("{i}.mp4")).exists()) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(1));
+        }
+        Positions::new().save(&clip, id as i64 + 1).unwrap();
+        Marker::save(
+            &clip,
+            &[Marker {
+                time: 0,
+                occurrence: 0,
+                label: id.to_string(),
+            }],
+        )
+        .unwrap();
+        Marker::update(&dir.join("shared.mp4"), |list| {
+            list.push(Marker {
+                time: 0,
+                occurrence: id,
+                label: id.to_string(),
+            });
+            true
+        })
+        .unwrap();
+        edited.save_profile("shared", &initial).unwrap();
+        edited.save_profile(&format!("user{id}"), &initial).unwrap();
+        return;
+    }
+
+    let dir = env::temp_dir().join(format!("vcat-storage-{}", process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("config.toml");
+    fs::write(dir.join("shared.mp4"), "test").unwrap();
+    fs::write(&path, "profile.active='shared'\n[profiles.shared]\n").unwrap();
+    let children: Vec<_> = (0..COUNT)
+        .map(|i| {
+            process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "storage::concurrency::concurrent_players_keep_each_others_edits",
+                ])
+                .env(CHILD, &dir)
+                .env("VCAT_CONFIG", &path)
+                .env("VCAT_INSTANCE", i.to_string())
+                .stdout(process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in children {
+        let result = child.wait_with_output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+    }
+    let doc = read(&path).unwrap();
+    let pos = read(&path.with_extension("positions.toml")).unwrap();
+    let marks = read(&path.with_extension("markers.toml")).unwrap();
+    let key = marks
+        .iter()
+        .find(|(k, _)| k.contains("shared.mp4|"))
+        .unwrap()
+        .0;
+    let points = Marker::decode(&marks, key).unwrap();
+    assert!(points.iter().map(|m| m.occurrence).eq(0..COUNT));
+    let shared = Config::from_document(&doc, Some("shared")).unwrap();
+    let actual = (
+        pos.len(),
+        marks.len(),
+        shared.profiles.len(),
+        shared.volume,
+        shared.speed,
+        shared.subtitle_size,
+        shared.frame_limit_mib,
+    );
+    for file in fs::read_dir(&dir).unwrap() {
+        let path = file.unwrap().path();
+        assert!(matches!(
+            path.extension().unwrap().to_str(),
+            Some("toml" | "mp4")
+        ));
+        fs::remove_file(path).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
+    assert_eq!(actual, (COUNT, COUNT + 1, COUNT + 2, 47, 125, 31, 52));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_collision_does_not_delete_an_unrelated_file_or_block_readers() {
+    let path = env::temp_dir().join(format!("vcat-reserve-{}.toml", process::id()));
+    let lock = path.with_added_extension("vcat-lock");
+    fs::File::create_new(&path)
+        .unwrap()
+        .write_all(b"n = 1")
+        .unwrap();
+    fs::File::create_new(&lock)
+        .unwrap()
+        .write_all(b"unrelated")
+        .unwrap();
+    assert!(edit(&path).is_err());
+    assert_eq!(fs::read(&lock).unwrap(), b"unrelated");
+    fs::remove_file(&lock).unwrap();
+    let (guard, _) = edit(&path).unwrap();
+    assert_eq!(read(&path).unwrap()["n"].as_integer(), Some(1));
+    drop(guard);
+    assert!(!lock.exists());
+    fs::remove_file(path).unwrap();
+}

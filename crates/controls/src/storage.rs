@@ -5,9 +5,12 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
+
+#[cfg(test)]
+mod concurrency;
 
 fn read(path: &Path) -> Result<DocumentMut, String> {
     match fs::read_to_string(path) {
@@ -19,10 +22,59 @@ fn read(path: &Path) -> Result<DocumentMut, String> {
     }
 }
 
+// A writer must hold the reservation from the read through the atomic rename.
+// Locking the target itself would leave waiters holding the old file.
+fn edit(path: &Path) -> Result<(fs::File, DocumentMut), String> {
+    fn reserve(path: &Path) -> io::Result<fs::File> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        #[cfg(windows)]
+        let attempt = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+            let lock = path.with_added_extension("vcat-lock");
+            let mut options = fs::OpenOptions::new();
+            // Only our newly created file is ever marked for deletion. Windows
+            // releases it even if the process exits without closing the player.
+            options
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+            move || options.open(&lock)
+        };
+        #[cfg(not(windows))]
+        let attempt = || {
+            let dir = fs::File::open(parent)?;
+            dir.try_lock().map_err(io::Error::from)?;
+            Ok::<_, io::Error>(dir)
+        };
+        let start = Instant::now();
+        loop {
+            match attempt() {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::AlreadyExists
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::PermissionDenied
+                    ) && start.elapsed() < Duration::from_secs(1) =>
+                {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                result => return result,
+            }
+        }
+    }
+    let guard = reserve(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((guard, read(path)?))
+}
+
 fn replace(path: &Path, text: &str) -> Result<(), String> {
     fn write(path: &Path, text: &str) -> io::Result<()> {
-        let parent = path.parent().unwrap_or(Path::new("."));
-        fs::create_dir_all(parent)?;
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         let mut file = fs::File::create_new(&tmp)?;
         let result = file
@@ -89,7 +141,7 @@ impl Config {
 
     fn save_to(&self, path: &Path, name: &str, baseline: Option<&Self>) -> Result<Self, String> {
         profile_name(name)?;
-        let mut doc = read(path)?;
+        let (_guard, mut doc) = edit(path)?;
         let loaded = Self::from_document(&doc, None)?;
         let new = self.profile != name;
         let exists = loaded.profiles.iter().any(|n| n == name);
@@ -104,6 +156,12 @@ impl Config {
             None if new => &Self::from_document(&doc, Some(DEFAULT_PROFILE))?,
             None => &Self::from_document(&doc, Some(name))?,
         };
+        let full = new || baseline.is_none() || doc.is_empty();
+        if !full && loaded.profile == name && baseline == Some(self) {
+            let mut saved = loaded;
+            saved.plugins.clone_from(&self.plugins);
+            return Ok(saved);
+        }
         if name != DEFAULT_PROFILE || doc.contains_key("profile") {
             put(doc.as_table_mut(), "profile", "active", name.into())?;
         }
@@ -112,55 +170,80 @@ impl Config {
         } else {
             table(table(doc.as_table_mut(), "profiles")?, name)?
         };
-        let mut set = |section: &str, key: &str, v: Value| put(root, section, key, v);
-        set("playback", "autoplay", self.autoplay.into())?;
-        set("playback", "auto_next", self.auto_next.into())?;
-        set("playback", "resume", self.resume.into())?;
-        set("playback", "speed", (f64::from(self.speed) / 100.).into())?;
-        set("playback", "repeat", self.repeat.to_string().into())?;
-        set("audio", "track", self.audio_track.to_string().into())?;
-        set("audio", "layout", self.audio_layout.name().into())?;
-        set(
+        // New profiles capture the full current state. Saving an existing
+        // profile only changes settings edited by this player since loading.
+        macro_rules! set {
+            ($field:ident, $section:literal, $key:literal, $value:expr) => {
+                if full || self.$field != before.$field {
+                    put(root, $section, $key, ($value).into())?;
+                }
+            };
+        }
+        set!(autoplay, "playback", "autoplay", self.autoplay);
+        set!(auto_next, "playback", "auto_next", self.auto_next);
+        set!(resume, "playback", "resume", self.resume);
+        set!(speed, "playback", "speed", f64::from(self.speed) / 100.);
+        set!(repeat, "playback", "repeat", self.repeat.to_string());
+        set!(audio_track, "audio", "track", self.audio_track.to_string());
+        set!(audio_layout, "audio", "layout", self.audio_layout.name());
+        set!(
+            audio_device,
             "audio",
             "device",
-            self.audio_device.as_deref().unwrap_or("default").into(),
-        )?;
-        set("audio", "delay_ms", i64::from(self.audio_delay).into())?;
-        set("audio", "volume", i64::from(self.volume).into())?;
-        set("audio", "muted", self.muted.into())?;
-        set("subtitle", "track", self.subtitle_track.to_string().into())?;
-        set(
+            self.audio_device.as_deref().unwrap_or("default")
+        );
+        set!(
+            audio_delay,
+            "audio",
+            "delay_ms",
+            i64::from(self.audio_delay)
+        );
+        set!(volume, "audio", "volume", i64::from(self.volume));
+        set!(muted, "audio", "muted", self.muted);
+        set!(
+            subtitle_track,
+            "subtitle",
+            "track",
+            self.subtitle_track.to_string()
+        );
+        set!(
+            subtitle_delay,
             "subtitle",
             "delay_ms",
-            i64::from(self.subtitle_delay).into(),
-        )?;
-        set("subtitle", "size", i64::from(self.subtitle_size).into())?;
-        set(
+            i64::from(self.subtitle_delay)
+        );
+        set!(
+            subtitle_size,
+            "subtitle",
+            "size",
+            i64::from(self.subtitle_size)
+        );
+        set!(
+            hwdec,
             "video",
             "hwdec",
-            Value::from(if self.hwdec { "auto" } else { "no" }),
-        )?;
-        set(
+            if self.hwdec { "auto" } else { "no" }
+        );
+        set!(
+            tone_mapping,
             "video",
             "tone_mapping",
-            Value::from(if self.tone_mapping { "auto" } else { "off" }),
-        )?;
-        set("video", "native_hdr", self.native_hdr.into())?;
-        set(
+            if self.tone_mapping { "auto" } else { "off" }
+        );
+        set!(native_hdr, "video", "native_hdr", self.native_hdr);
+        set!(
+            frame_limit_mib,
             "cache",
             "frame_limit_mib",
-            (self.frame_limit_mib as i64).into(),
-        )?;
-        if new || self.step_rate != before.step_rate {
-            set("frame", "step_rate", i64::from(self.step_rate).into())?;
-        }
-        if new || self.backstep_rate != before.backstep_rate {
-            set(
-                "frame",
-                "backstep_rate",
-                i64::from(self.backstep_rate).into(),
-            )?;
-        }
+            self.frame_limit_mib as i64
+        );
+        set!(step_rate, "frame", "step_rate", i64::from(self.step_rate));
+        set!(
+            backstep_rate,
+            "frame",
+            "backstep_rate",
+            i64::from(self.backstep_rate)
+        );
 
         // Only write inputs edited in this session. Preserve comments, original
         // key aliases, and unrelated shortcuts edited on disk since startup.
@@ -212,7 +295,7 @@ impl Config {
 
     pub fn remember_profile(&self) -> Result<(), String> {
         let path = config_path()?;
-        let mut doc = read(&path)?;
+        let (_guard, mut doc) = edit(&path)?;
         let mut latest = Self::from_document(&doc, Some(&self.profile))?;
         latest.plugins.clone_from(&self.plugins);
         if &latest != self {
@@ -232,7 +315,7 @@ impl Config {
 
     pub fn delete_profile(&mut self, name: &str) -> Result<(), String> {
         let path = config_path()?;
-        let mut doc = read(&path)?;
+        let (_guard, mut doc) = edit(&path)?;
         if name == DEFAULT_PROFILE
             || self.profile == name
             || Self::from_document(&doc, None)?.profile == name
@@ -313,10 +396,30 @@ impl Marker {
         Ok(points)
     }
     pub fn save(file: &Path, points: &[Self]) -> Result<(), String> {
+        Self::update(file, |current| {
+            if current == points {
+                return false;
+            }
+            current.clear();
+            current.extend_from_slice(points);
+            true
+        })
+        .map(drop)
+    }
+    /// Edit the latest list, including other players' markers. Return true
+    /// from the callback when the list needs to be written back.
+    pub fn update(
+        file: &Path,
+        change: impl FnOnce(&mut Vec<Self>) -> bool,
+    ) -> Result<Vec<Self>, String> {
         let (db, key) = Self::location(file)?;
-        let mut doc = read(&db)?;
-        Self::encode(&mut doc, &key, points);
-        replace(&db, &doc.to_string())
+        let (_guard, mut doc) = edit(&db)?;
+        let mut points = Self::decode(&doc, &key)?;
+        if change(&mut points) {
+            Self::encode(&mut doc, &key, &points);
+            replace(&db, &doc.to_string())?;
+        }
+        Ok(points)
     }
     fn encode(doc: &mut DocumentMut, key: &str, points: &[Self]) {
         if points.is_empty() {
@@ -390,14 +493,22 @@ impl Positions {
         let Some(key) = file.to_str() else {
             return Ok(());
         };
-        let mut doc = read(path)?;
+        let (_guard, mut doc) = edit(path)?;
         let previous = doc.remove(key);
         if position > 0 {
             let Some((len, mtime)) = stamp(file) else {
                 return Ok(());
             };
+            let fields = [position, len, mtime];
+            if previous
+                .as_ref()
+                .and_then(Item::as_array)
+                .is_some_and(|values| values.iter().map(Value::as_integer).eq(fields.map(Some)))
+            {
+                return Ok(());
+            }
             let mut values = Array::new();
-            for n in [position, len, mtime] {
+            for n in fields {
                 values.push(n);
             }
             doc[key] = Item::Value(Value::Array(values));
