@@ -431,6 +431,17 @@ fn aac_seek_and_fractional_video_rate() {
         samples += (block.samples.len() / 2) as i64;
     }
     assert_eq!(samples, 96_000);
+
+    // At the native rate only 136 samples of the last 1,024-sample AAC
+    // frame belong to the track. Seeking must discard the same padding.
+    let mut native = AudioDecoder::open(&clip.0, 44_100).unwrap();
+    native.seek(1_980_000).unwrap();
+    let mut tail = 0;
+    while let Some(block) = native.next_frame().unwrap() {
+        tail += block.samples.len() / 2;
+    }
+    assert_eq!(tail, 882);
+
     for target in [1_880_005, 713_001, 0] {
         audio.seek(target).unwrap();
         let block = audio.next_frame().unwrap().unwrap();
@@ -612,6 +623,33 @@ fn automatic_decode_preserves_reordered_timestamps_and_forced_cpu() {
             assert_eq!(f.pts_us, target);
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn automatic_decode_falls_back_for_h264_444() {
+    // H.264 is eligible for VideoToolbox, but this stream cannot use
+    // the renderer's NV12 or P010 path. Keep its chroma on the CPU.
+    let clip = Clip::generate(
+        "h264-444.mp4",
+        &[
+            "-i",
+            "testsrc2=s=128x72:r=25:d=0.2,format=yuv444p",
+            "-c:v",
+            H264,
+            "-pix_fmt",
+            "yuv444p",
+        ],
+    );
+    // SAFETY: on macOS a non-null token only requests VideoToolbox.
+    let mut d = unsafe { Decoder::open(&clip.0, ptr::dangling_mut()) }.unwrap();
+    for i in 0..5 {
+        let f = d.next_frame().unwrap().unwrap();
+        assert_eq!(f.pts_us, i * 40_000);
+        assert!(!d.hardware() && !f.has_surface());
+        assert_eq!(f.bgra().unwrap().len(), 128 * 72 * 4);
+    }
+    assert!(d.next_frame().unwrap().is_none());
 }
 
 #[cfg(target_os = "macos")]
