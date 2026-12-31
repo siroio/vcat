@@ -797,7 +797,11 @@ fn measure_rewind_pixels() -> Result<(), String> {
     let path = PathBuf::from(env::var_os("VCAT_REVERSE_PROBE").unwrap());
     let parent = Hidden::new()?;
     let display = &mut parent.presenter()?;
-    let mut movie = Movie::open(&path, &Config::default(), display)?;
+    let mut config = Config::default();
+    if let Ok(value) = env::var("VCAT_REVERSE_MIB") {
+        config.frame_limit_mib = value.parse::<usize>().map_err(|e| e.to_string())?;
+    }
+    let mut movie = Movie::open(&path, &config, display)?;
     // Include successive pictures on both sides of common GOP boundaries.
     let selected = [
         11, 35, 57, 80, 115, 119, 120, 121, 122, 136, 159, 176, 179, 180, 181, 182, 187, 202, 221,
@@ -816,7 +820,7 @@ fn measure_rewind_pixels() -> Result<(), String> {
     for from_seek in [false, true] {
         if from_seek {
             drop(movie);
-            movie = Movie::open(&path, &Config::default(), display)?;
+            movie = Movie::open(&path, &config, display)?;
             movie.seek_occurrence(target.us, target.repeat, None, display)?;
         }
         let mut previous = samples.iter().rev().peekable();
@@ -824,6 +828,7 @@ fn measure_rewind_pixels() -> Result<(), String> {
             movie.step(-1, display)?;
             let current = movie.current().unwrap();
             assert_eq!(current.stamp(), stamps[n - 1], "wrong PTS at {n}");
+            assert!(movie.history.extra_bytes() <= config.frame_limit_mib * 1024 * 1024);
             if !from_seek || current.number.is_some() {
                 assert_eq!(current.number, Some(n as u64));
             }

@@ -31,6 +31,7 @@ jobs:
           sw_vers
           xcodebuild -version
           rustc -Vv
+          echo "TOOLCHAIN=$( (rustc -Vv; xcodebuild -version) | shasum | cut -d' ' -f1)" >> "$GITHUB_ENV"
           cargo -V
           swift -e 'import Metal; print("Metal:", MTLCreateSystemDefaultDevice() != nil)'
           swift -e 'import CoreMedia; import VideoToolbox; print("H.264:", VTIsHardwareDecodeSupported(kCMVideoCodecType_H264))'
@@ -40,8 +41,16 @@ jobs:
             xcodebuild -downloadComponent MetalToolchain
             xcrun -sdk macosx metal --version
           fi
+      - name: Reuse compiled dependencies on this toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: arm64-${{ env.TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            target/release
       - name: Check configuration and controls
-        run: cargo test --locked -p vcat-controls -- --test-threads=1
+        run: cargo test --release --locked -p vcat-controls -- --test-threads=1
       - name: Install native media dependencies
         run: |
           brew install ffmpeg@8 libass
@@ -50,8 +59,8 @@ jobs:
           echo "$(brew --prefix ffmpeg@8)/bin" >> "$GITHUB_PATH"
       - name: Exercise Metal, Core Video and HDR output
         run: |
-          if ! cargo test --locked -p vcat-render -- --nocapture --test-threads=1; then
-            bin=$(find target/debug -name 'vcat_render-*' -type f -perm -111 | head -1)
+          if ! cargo test --release --locked -p vcat-render -- --nocapture --test-threads=1; then
+            bin=$(find target/release -name 'vcat_render-*' -type f -perm -111 | head -1)
             if [[ -x "$bin" ]]; then
               lldb --batch -o run -k 'thread backtrace all' -k 'register read' -- "$bin" --nocapture --test-threads=1
             fi
@@ -59,37 +68,37 @@ jobs:
           fi
       - name: Verify hardware decoding and Main 10 pixel buffers
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p vcat-decode --test decode --test hdr --no-fail-fast -- --ignored --test-threads=1
+        run: cargo test --release --locked -p vcat-decode --test decode --test hdr --no-fail-fast -- --ignored --test-threads=1
       - name: Test FFmpeg and automatic VideoToolbox fallback
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p vcat-decode --no-fail-fast -- --test-threads=1
+        run: cargo test --release --locked -p vcat-decode --no-fail-fast -- --test-threads=1
       - name: Build GPUI, audio and player
         if: ${{ !cancelled() }}
         id: player
-        run: cargo build --locked --bin vcat
+        run: cargo build --release --locked --bin vcat
       - name: Run shared and native player tests
         if: ${{ !cancelled() && steps.player.outcome == 'success' }}
-        run: cargo test --locked -p vcat --no-fail-fast -- --test-threads=1
+        run: cargo test --release --locked -p vcat --no-fail-fast -- --nocapture --test-threads=1
       - name: Launch GPUI and exercise CLI, multi-instance and frame accuracy
         if: ${{ !cancelled() && steps.player.outcome == 'success' }}
         timeout-minutes: 6
-        run: cargo test --locked --test macos --test playback --test captions --no-fail-fast -- --ignored --nocapture --test-threads=1
+        run: cargo test --release --locked --test macos --test playback --test captions --no-fail-fast -- --ignored --nocapture --test-threads=1
       - name: Check Core Audio controls and resume with a silent clip
         if: ${{ !cancelled() && steps.player.outcome == 'success' }}
         timeout-minutes: 3
         run: |
           if system_profiler SPAudioDataType | grep -q 'Default Output Device: Yes'; then
-            cargo test --locked --test features -- --ignored --nocapture --test-threads=1
+            cargo test --release --locked --test features -- --ignored --nocapture --test-threads=1
           else
             echo '::notice::No default sound device. Physical audio output needs a Mac with an active endpoint.'
           fi
       - name: Check Apple Silicon app bundle
         if: ${{ !cancelled() && steps.player.outcome == 'success' }}
-        run: ./build-macos.sh --debug --no-build
+        run: ./build-macos.sh --no-build
       - name: Verify the app through Launch Services and Metal presentation counts
         if: ${{ !cancelled() && steps.player.outcome == 'success' }}
         timeout-minutes: 3
-        run: bash packaging/macos/test-app.sh target/debug/vcat.app
+        run: bash packaging/macos/test-app.sh target/release/vcat.app
       - name: Check 150 ordered reverse steps on 4K H.264 across keyframes
         if: ${{ !cancelled() && steps.player.outcome == 'success' }}
         timeout-minutes: 6
@@ -97,7 +106,22 @@ jobs:
           export VCAT_REVERSE_PROBE="$RUNNER_TEMP/vcat-uhd.mp4"
           ffmpeg -v error -nostdin -f lavfi -i 'testsrc2=s=3840x2160:r=30:d=6' -an \
             -c:v libx264 -preset ultrafast -threads 3 -g 90 -bf 3 -sc_threshold 0 -pix_fmt yuv420p "$VCAT_REVERSE_PROBE"
-          VCAT_REVERSE_FPS=30 cargo test --locked --bin vcat video::tests::measure_rewind -- --exact --ignored --nocapture
+          VCAT_REVERSE_FPS=30 cargo test --release --locked --bin vcat video::tests::measure_rewind -- --exact --ignored --nocapture
+      - name: Verify reverse pixel identity after playback and time seeks
+        if: ${{ !cancelled() && steps.player.outcome == 'success' }}
+        timeout-minutes: 4
+        run: |
+          export VCAT_REVERSE_PROBE="$RUNNER_TEMP/vcat-reordered.mp4"
+          ffmpeg -v error -nostdin -f lavfi -i 'testsrc2=s=640x360:r=30:d=12' -an \
+            -c:v libx264 -preset veryfast -g 120 -bf 3 -sc_threshold 0 -pix_fmt yuv420p "$VCAT_REVERSE_PROBE"
+          VCAT_REVERSE_MIB=2 cargo test --release --locked --bin vcat video::tests::measure_rewind_pixels -- --exact --ignored --nocapture
       - name: Check all targets
         if: ${{ !cancelled() }}
-        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+        run: cargo clippy --release --workspace --locked --all-targets -- -D warnings
+      - name: Save signed app and CLI
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: target/release/vcat-macos-arm64.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14

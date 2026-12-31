@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::{DirEntryExt, MetadataExt};
 use std::{
     cmp::Ordering,
     fs,
@@ -43,15 +45,34 @@ impl Playlist {
         } else {
             return Err(format!("expected a file or folder: {}", path.display()));
         };
+        // APFS can resolve several spellings of the same file (including
+        // composed and decomposed Japanese names). Reuse the directory's
+        // inode data, without a stat for every sibling or following symlinks.
+        #[cfg(target_os = "macos")]
+        let selected = if metadata.is_file() && is_video(&path) {
+            path.symlink_metadata().ok().map(|m| m.ino())
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
+        let mut disk_name = None;
         let mut files = match fs::read_dir(dir) {
             Ok(entries) => entries
                 .flatten()
                 .filter_map(|entry| {
-                    let path = entry.path();
+                    let candidate = entry.path();
                     // DirEntry has the file type from enumeration on Windows.
                     let ty = entry.file_type().ok()?;
-                    (is_video(&path) && (ty.is_file() || (ty.is_symlink() && path.is_file())))
-                        .then_some(path)
+                    if !is_video(&candidate)
+                        || !(ty.is_file() || (ty.is_symlink() && candidate.is_file()))
+                    {
+                        return None;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if selected == Some(entry.ino()) && candidate != path {
+                        disk_name = Some(candidate.clone());
+                    }
+                    Some(candidate)
                 })
                 .collect::<Vec<_>>(),
             Err(_) if metadata.is_file() => Vec::new(),
@@ -61,6 +82,18 @@ impl Playlist {
             // On Windows the user can supply a different case from the directory entry.
             #[cfg(windows)]
             files.retain(|f| !f.as_os_str().eq_ignore_ascii_case(&path));
+            #[cfg(target_os = "macos")]
+            if let Some(actual) = disk_name {
+                // Sort by the on-disk name before restoring the input spelling.
+                // Combining characters must not move the selection out of order.
+                sort_files(&mut files);
+                let index = files.iter().position(|p| *p == actual).unwrap();
+                files[index] = path;
+                return Ok(Self {
+                    files: Arc::new(files),
+                    index,
+                });
+            }
             files.push(path.clone());
         }
         if files.is_empty() {
@@ -173,6 +206,14 @@ fn sort_files(files: &mut [PathBuf]) {
 }
 
 fn is_video(path: &Path) -> bool {
+    // AppleDouble metadata files on external drives mirror the movie extension.
+    #[cfg(target_os = "macos")]
+    if path
+        .file_name()
+        .is_some_and(|n| n.as_encoded_bytes().starts_with(b"._"))
+    {
+        return false;
+    }
     const FORMATS: &[&str] = &[
         "mkv", "mp4", "mov", "m4v", "avi", "webm", "wmv", "flv", "3gp", "3g2", "ts", "m2ts", "mts",
         "m2v", "mpg", "mpeg", "vob", "ogv", "asf", "divx", "f4v", "mxf", "ivf", "rm", "rmvb",
@@ -279,6 +320,33 @@ mod tests {
         assert!(expanded.next_file().unwrap().ends_with("第10話.mp4"));
         assert!(expanded.next_file().is_none());
         assert!(expanded.current().ends_with("第10話.mp4"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finder_sidecars_and_alternate_spellings_do_not_repeat_a_clip() {
+        let dir = std::env::temp_dir().join(format!("vcat-finder-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let movie = dir.join("ビデオ10.MOV");
+        let second = dir.join("ビデオ2.mov");
+        let alias = dir.join("ヒ\u{3099}テ\u{3099}オ10.mov");
+        fs::write(&movie, []).unwrap();
+        fs::write(&second, []).unwrap();
+        fs::write(dir.join("._ビデオ10.MOV"), []).unwrap();
+        assert_eq!(Playlist::open(&dir).unwrap().len(), 2);
+        if alias.exists() {
+            let list = Playlist::open(&alias).unwrap();
+            assert_eq!(list.current(), alias);
+            assert_eq!((list.len(), list.index()), (2, 1));
+        } else {
+            // A case-sensitive volume can have two distinct files here.
+            fs::write(&alias, []).unwrap();
+            assert_eq!(Playlist::open(&alias).unwrap().len(), 3);
+            fs::remove_file(&alias).unwrap();
+        }
+        std::os::unix::fs::symlink(&movie, dir.join("link.mov")).unwrap();
+        assert_eq!(Playlist::open(&movie).unwrap().len(), 3);
         fs::remove_dir_all(dir).unwrap();
     }
 
