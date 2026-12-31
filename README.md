@@ -10,7 +10,9 @@ Windows 用の動画プレイヤー。Rust と GPUI で操作画面を作り、F
 .\target\release\vcat.exe -- 'C:\動画'
 ```
 
-引数なしで起動したら、左下の「ファイルを開く」「フォルダーを開く」を選ぶか、動画やフォルダをドロップする。空の画面をダブルクリックするとファイル、右クリックするとフォルダを選べる。
+引数なしで開いた空の画面では、左下の「ファイルを開く」「フォルダーを開く」を選ぶか、動画やフォルダをドロップする。空の画面をダブルクリックするとファイル、右クリックするとフォルダを選べる。
+
+起動中に別の動画やフォルダを指定すると、同じウィンドウで開く。引数なしで再び起動すると、最小化・非表示だった窓も復元し、前面表示を要求する。Windowsが切り替えを制限したときはタスクバーで知らせる。[複数の窓で同時に再生する](docs/CLI.md#複数のプレイヤーを使い分ける)には、端末ごとに異なる `VCAT_INSTANCE` を指定する。
 
 単体ファイルを開くと、同じフォルダの再生リストをバックグラウンドで作る。フォルダ指定なら直下の動画を「第1話、第2話、第10話」の順に並べ、先頭から再生する。サブフォルダには入らない。
 
@@ -81,7 +83,7 @@ HDR 映像（PQ・HLG）は既定で SDR に変換する。Windows で HDR が�
 
 ## CLI から操作する
 
-`target\release` を PATH に追加した場合、別の端末で次のように操作できる。起動中に別のファイルを指定すると、同じプレイヤーで開く。
+`target\release` を PATH に追加した場合、別の端末で次のように操作できる。
 
 ```powershell
 vcat ctl pause
@@ -107,8 +109,8 @@ vcat ctl status
 
 - `playback.repeat` は `"off"`、`"one"`、`"all"`。1本のリピートは `auto_next` より優先する。リスト末尾から先頭に戻るには `auto_next = true` と `repeat = "all"` を指定する。
 - `video.hwdec = "no"` で CPU デコードを選べる。この場合も表示には D3D11 を使用する。
-- `cache.frame_limit_mib` は表示中の1枚を除く GPU 履歴の予算。既定は128 MiB。通常の再生中は直前の2コマ、F4 のレビューでは予算内で最大24コマを残す。比較は1枚分を差し引く。0 なら固定を解除し、戻るたびに再デコードする。デコーダーの参照面、表示バッファ、再利用枠1枚などは別枠。
-- **逆送り**は押した瞬間に1コマ戻り、約0.5秒押し続けると毎秒30コマを目標に戻る。1枚ずつ順番に描画し、処理が間に合わないときは速度を落とす。キーやボタンを離すと連続動作が止まる。前進の長押しは OS のキーリピートと `frame.step_rate` に従う。
+- `cache.frame_limit_mib` は表示中の1枚を除く GPU 履歴の予算。既定は128 MiB。通常再生では直前の2～3コマ、F4 のレビューでは最大24コマを予算内で残す。長い GOP の動画で D3D11VA の出力面を使える場合は、直前の1コマだけをコピーで残し、より古いコマはデコーダーの出力を再利用する。比較は1枚分を差し引く。0 なら固定を解除し、戻るたびに再デコードする。デコーダーの出力面や表示バッファは別枠。
+- **逆送り**は押した瞬間に1コマ戻り、通常は約0.5秒で毎秒30コマを目標に連続で戻る。長い GOP を復元中で履歴が少ないときは、連続動作の開始目安を押し始めから最長1秒まで延ばす。1枚ずつ順番に描画し、処理が間に合わなければ速度を落とす。離すと連続動作が止まる。前進の長押しは OS のキーリピートと `frame.step_rate` に従う。
 - F2 → 映像 →「逆送りの速さ」で毎秒24コマなどに変更できる。CLI なら `vcat ctl backstep-rate 24` で変更し、`vcat ctl save-settings` で保存する。既存の TOML に `frame.backstep_rate = 15` があればその値が優先される。長い GOP の動画は再生前に F4 を開くと、より多くのコマを履歴に残せる。
 - CLI で連続逆送りを始めるには `vcat ctl rewind on`、停止は `vcat ctl rewind off`。`vcat ctl get rewinding` で動作中か確認できる。
 
@@ -146,11 +148,18 @@ GPU の実機テストと GUI を起動する結合テストは明示的に実�
 
 ```powershell
 $env:PATH = "$env:FFMPEG_DIR\bin;$env:PATH"
-cargo test --workspace --locked -- --include-ignored --skip measure_rewind
+cargo test --workspace --locked -- --test-threads=1
+cargo test --locked -p vcat-decode --test hdr --test decode -- --ignored --test-threads=1
+cargo test --locked --bin vcat -- --ignored --test-threads=1 vp9_pressure forward_decode
+cargo test --locked --test playback --test captions --test features --test instances -- --ignored --test-threads=1
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
+コーデックとキーフレーム間隔を指定する試験は、[再測定の手順](docs/VERIFICATION.md#再測定)に従って素材を用意する。
+
 ## 現時点の制約
+
+逆送りではコマを飛ばさず、復元に時間がかかるときは速度を落とす。特にキーフレームの間隔が長い動画をシークした直後は、前の区間まで戻るのに時間がかかる。実測値は[4K・GOP 240～960の逆送り](docs/VERIFICATION.md#複数窓の調整後に単独で逆送りした結果)と[複数窓での再生](docs/VERIFICATION.md#複数窓の通常再生と逆送り)にまとめた。
 
 シーク可能なローカル動画が対象。時刻索引がない入力では先頭からの再デコードが必要になる。ASS の描画面は最大1920×1080相当。音声出力は共有モードで、接続先によってはチャンネル変換が入る。動画表示用の D3D11 デバイス喪失時には表示位置を保って最大3回再生成する。物理機器の抜き差し、ドライバーリセット、HDR10 モニターでの色の目視確認は未実施。[検証結果と限界](docs/VERIFICATION.md) と [設計](DESIGN.md) に詳細をまとめている。

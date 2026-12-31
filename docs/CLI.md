@@ -2,6 +2,8 @@
 
 各ツールから `vcat.exe` が `PATH` で見つかることを前提とする。PowerShell で動画を開くには、ファイルかフォルダを1つ指定する。起動中の vcat があればそこに渡し、なければ起動する。`--` の後ろは常にパスとして扱う。
 
+引数なしの `vcat.exe` は、同じ名前のプレイヤーがあればそのウィンドウを前に出す。最小化した窓や呼び出し元が非表示にした窓も表示する。再生位置や一時停止状態は変えない。起動中のプレイヤーがなければ空のウィンドウを開く。[Windows が前面への切り替えを制限した場合](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)はタスクバーで知らせる。
+
 ```powershell
 vcat.exe -- 'C:\動画 1\第2話.mkv'
 ```
@@ -13,6 +15,7 @@ vcat.exe -- 'C:\動画 1\第2話.mkv'
 | 引数 | 動作 |
 | --- | --- |
 | `open 'C:\動画 1'` | ファイルかフォルダを開く。フォルダは直下の動画を自然順で再生 |
+| `activate` | 起動中のウィンドウを前に出す。最小化・非表示なら復元する。起動していなければエラー |
 | `play` / `pause` / `toggle` | 再生、一時停止、切り替え |
 | `speed 1.25` / `speed-up` / `speed-down` | 0.25～4.00倍を小数点以下2桁まで指定。増減は0.25倍ずつ。`speed 1` で等速 |
 | `volume 50` | vcat の音量を 0～100 の整数で指定。既定値は 100 |
@@ -20,7 +23,7 @@ vcat.exe -- 'C:\動画 1\第2話.mkv'
 | `mute` | ミュートのオン・オフを切り替え。既定キーは M |
 | `repeat off` / `repeat one` / `repeat all` | 繰り返しなし、現在の動画を繰り返す、再生リスト全体を繰り返す |
 | `frame-step -1` / `frame-step 1` | 1コマ戻す、進める。符号付きで1～1000コマを指定できる。複数コマの指定では到着したコマだけを表示する |
-| `rewind on` / `rewind off` | 連続逆送りを開始・停止。開始時に1コマ戻り、約0.5秒後から指定速度で戻る。停止位置で一時停止 |
+| `rewind on` / `rewind off` | 連続逆送りを開始・停止。即座に1コマ戻り、通常は約0.5秒後から指定速度を目標に戻る。履歴が少なく先読みが遅れている場合、開始目安は最長1秒。直前のコマの復元が間に合わない場合はさらに待つ。停止位置で一時停止 |
 | `backstep-rate 24` | 連続逆送りを毎秒24コマに設定する。1～1000の整数、既定30。`save-settings` で保存 |
 | `frame-seek 150` | 先頭を1とした150コマ目へ移動し一時停止。表示順の照合と移動を待って終了 |
 | `seek 12.5` | 先頭から12.5秒に移動。小数点以下は6桁まで |
@@ -55,7 +58,7 @@ vcat.exe ctl snapshot
 | `compare off` / `compare toggle` / `compare clear` | 比較を隠す、表示を切り替える、参照とデコーダーを解放する。隠している間は参照動画の更新を停止 |
 | `zoom 200` / `zoom in` / `zoom out` / `zoom fit` | 100～800% の整数で指定。増減は25ポイント。全体表示に戻すと位置も中央に戻る |
 | `pan -25 40` | 拡大時の横と縦の位置。各軸 −100～100、中央は `0 0` |
-| `snapshot` / `snapshot 'C:\画像\確認.png'` | 元の画素数で PNG を保存しパスを返す。既存ファイルの上書きはしない。省略時は動画の隣の `vcat-frames` に自動採番 |
+| `snapshot` / `snapshot 'C:\画像\確認.png'` | 元の画素数で PNG を保存しパスを返す。既存ファイルの上書きはしない。省略時は動画の隣の `vcat-frames` に自動採番し、別の窓と重なれば空いている次の番号で保存 |
 | `copy-frame` | 現在のコマを Windows のクリップボードに画像としてコピー |
 
 保存・コピーするのは現在のコマの SDR 画像。字幕、比較用の基準コマ、拡大やパンの効果は含まない。比較には1コマ分以上の履歴予算が必要。HDR10 出力中は比較を使えない。
@@ -138,7 +141,7 @@ vcat.exe ctl get subtitle-text
 | `profile-delete 編集` | 選択中の設定と標準設定を除く、指定したプロファイルを削除 |
 | `settings playback` / `settings video` / `settings audio` / `settings subtitle` / `settings keys` / `settings profiles` | 設定ウィンドウで再生・映像・音声・字幕・操作・プロファイルの各ページを開く。引数を省略すると再生設定を開き、`settings off` で閉じる |
 
-`resume` は既定でオン。一時停止、ファイル切り替え、終了時などに再生位置を自動で記録し、最後まで再生した動画の位置は消去する。設定の変更を次回の起動にも反映するには `save-settings` を実行する。 コマ番号の照合結果は必要な範囲だけ `config.frame-index` に保存し、開き直す際に再利用する。`resume off` で索引の読み書きも停止する。
+`resume` は既定でオン。一時停止、ファイル切り替え、終了時などに再生位置を自動で記録し、最後まで再生した動画の位置は消去する。設定の変更を次回の起動にも反映するには `save-settings` を実行する。コマ番号の照合結果は必要な範囲だけ `config.frame-index` に保存し、開き直す際に再利用する。`resume off` で索引の読み書きも停止する。
 
 割り当ては即時に反映される。次回も使う場合は `save-settings` を実行する。単独の組み込み操作に加え、`open-file`、`open-folder`、`fullscreen`、`toggle-settings`、`toggle-list`、`toggle-review`、`search`、`go-to-frame` を割り当てられる。左ボタンには `drag-pan` と `drag-split` も指定できる。
 
@@ -205,7 +208,7 @@ vcat.exe ctl get gpu-bytes
 | `hwdec` / `decoder` | 設定（`auto` / `no`）、使用中のデコーダー（`d3d11va` / `cpu`） |
 | `hdr` / `tone-mapping` | 入力映像の種別（`pq` / `hlg` / `sdr`、表示前は `none`）、変換設定（`auto` / `off`） |
 | `native-hdr` / `output` | HDR10 出力の設定値（真偽値）と実際の出力形式（`hdr10` / `sdr`） |
-| `cache-limit` / `cache-bytes` | 履歴の設定上限（MiB）、基準コマの予算を含む使用量（バイト） |
+| `cache-limit` / `cache-bytes` | 履歴の設定上限（MiB）と基準コマを含む使用量（バイト）。転送用テクスチャを履歴に回した分は含む。デコーダー内で再利用する画像と表示バッファは別枠。再生アダプター上でプロセスが使うメモリ量は `gpu-bytes` で確認 |
 | `backstep-rate` | 連続逆送りの目標速度（コマ/秒） |
 | `rewinding` | 連続逆送りの動作中は `true`。この間、通常の再生は一時停止 |
 | `cache-hits` / `refills` | キャッシュのヒット回数、再読み込み回数 |
@@ -219,42 +222,81 @@ $frame = vcat.exe ctl get frame
 if ($LASTEXITCODE -eq 0) { $frame }
 ```
 
-### 普段の再生とテストを分ける
+### 複数のプレイヤーを使い分ける
 
-プレイヤーの起動前と `ctl` の実行前に、両方の PowerShell で[環境変数](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_environment_variables)を `$env:VCAT_INSTANCE = 'review_1'` と設定する。同じ名前のプレイヤーだけが操作対象になる。名前は ASCII 英数字・`_`・`-` の1～40文字で、大文字と小文字を区別する。不正な名前では接続を拒否する。`Remove-Item Env:VCAT_INSTANCE` で未設定に戻すと、以後のコマンドは通常の接続先を使う。
+PowerShell では[環境変数](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_environment_variables) `VCAT_INSTANCE` でプレイヤー名を指定する。起動時と `ctl` 実行時に同じ名前を使う。別の端末から操作するときは、その端末にも同じ名前を設定する。名前は ASCII 英数字・`_`・`-` の1～40文字で、大文字と小文字を区別する。不正な名前では接続を拒否する。`Remove-Item Env:VCAT_INSTANCE` で未設定に戻すと、以後のコマンドは通常の接続先を使う。
+
+```powershell
+# 同じ端末から二つのウィンドウを開き、それぞれに指示する
+$env:VCAT_INSTANCE = 'left'
+Start-Process vcat.exe -ArgumentList '"C:\動画 1\A.mkv"'
+$env:VCAT_INSTANCE = 'right'
+Start-Process vcat.exe -ArgumentList '"C:\動画 1\B.mkv"'
+
+# 各ウィンドウが開いたら、right を一時停止し、left を前に出す
+vcat.exe ctl pause
+$env:VCAT_INSTANCE = 'left'
+vcat.exe
+```
+
+名前を分けると、再生位置、選択中の動画、音量などを独立に操作できる。動画のデコードやコマ履歴のメモリも各プレイヤーで使用する。同じ名前で複数のファイルを一斉に開いた場合、最後に処理したファイルが残る。処理順は保証されない。
+
+`VCAT_CONFIG` が共通なら設定・再生履歴・マーカーの保存先も共通になる。設定を保存すると、そのウィンドウで変更した項目を最新のファイルに反映する。別ウィンドウの設定や表示中のマーカー一覧は自動更新しない。同じ設定項目、同じ動画の再生位置、同一コマのマーカー名は最後の変更を優先する。保存先も分ける場合は、各プレイヤーを起動する前に別フォルダの `config.toml` を `VCAT_CONFIG` に指定する。
 
 ## 他のツールから開く
 
-以下は各ツール専用の例。vcat の `config.toml` には記入しない。
+以下は各ツールの設定例。vcat の `config.toml` には記入しない。どの例も、呼び出し元から継承した `VCAT_INSTANCE` に接続する。
 
 ### Neovim
 
-コマンドラインで [`vim.system()`](https://neovim.io/doc/user/lua/#vim.system()) に引数の配列を渡す。`[[…]]` 内のバックスラッシュはそのまま使える。
+`init.lua` に次の[ユーザーコマンド](https://neovim.io/doc/user/api/#nvim_create_user_command())を追加する。Windows では、初回の起動から窓を表示するために [`vim.uv.spawn`](https://neovim.io/doc/user/luvref/#uv.spawn()) に `hide = false` を渡す。
 
-```vim
-:lua vim.system({ "vcat.exe", "--", [[C:\動画 1\第2話.mkv]] }, { detach = true })
+```lua
+vim.api.nvim_create_user_command("Vcat", function(opts)
+  local args = {}
+  if opts.args ~= "" then
+    args = { "--", vim.fn.fnamemodify(opts.args, ":p") }
+  end
+  local child, result
+  child, result = vim.uv.spawn("vcat.exe", {
+    args = args, detached = true, hide = false,
+  }, function() child:close() end)
+  assert(child, result)
+  child:unref()
+end, { nargs = "?", complete = "file" })
 ```
+
+- `:Vcat C:\動画 1\第2話.mkv` で動画を、`:Vcat C:\動画 1` でフォルダを開く。空白を含むパスも引用符は不要。
+- `:Vcat` だけなら同名の窓を呼び出す。起動していない場合は空の窓が開く。
+- Neovim 0.10.3 の [`vim.system()`](https://neovim.io/doc/user/lua/#vim.system()) で新規に起動すると、この環境では動画を読み込んでも窓が隠れていた。すでに起動済みなら `:Vcat` または `vcat.exe ctl activate` で表示できる。
 
 ### Emacs
 
-`M-:` で次の式を評価する。[`start-process`](https://www.gnu.org/s/emacs/manual/pdf/elisp.pdf#page=1170) の引数を分け、[空白の引用処理](https://www.gnu.org/software/emacs/manual/pdf/emacs.pdf#page=682)を有効にする。Windows 版の[プロセス起動処理](https://github.com/emacs-mirror/emacs/blob/master/src/w32proc.c#L2082)に合わせ、日本語を表現できるシステムロケールを前提とする。
+`M-:` で次の式を評価する。[`start-process`](https://www.gnu.org/s/emacs/manual/pdf/elisp.pdf#page=1170) に実行ファイルと引数を分けて渡す。[Windows 版の起動設定](https://github.com/emacs-mirror/emacs/blob/master/src/w32proc.c)をこの呼び出しだけ変更して、ウィンドウの表示と[空白を含むパスの引用処理](https://www.gnu.org/software/emacs/manual/pdf/emacs.pdf#page=682)を有効にする。日本語を表現できるシステムロケールを前提とする。
 
 ```elisp
 (let ((w32-quote-process-args t)
+      (w32-start-process-show-window t)
       (coding-system-for-write locale-coding-system))
   (start-process "vcat" nil "vcat.exe" "--" "C:/動画 1/第2話.mkv"))
 ```
 
 ### Yazi
 
-[Windows の設定ファイル](https://yazi-rs.github.io/docs/configuration/overview/) `%APPDATA%\yazi\config\yazi.toml` に追加する。既存の節があれば中身を統合する。[`%s1`](https://yazi-rs.github.io/docs/configuration/yazi/#opener) で選択した先頭の1件を渡し、[動画の優先ルール](https://yazi-rs.github.io/docs/configuration/yazi/#open)に登録する。
+[Windows の設定ファイル](https://yazi-rs.github.io/docs/configuration/overview/) `%APPDATA%\yazi\config\yazi.toml` に追加する。既存の節があれば中身を統合する。次はこのPCで確認した [Yazi 25.5.31 の引数形式](https://github.com/sxyazi/yazi/blob/v25.5.31/yazi-config/preset/yazi-default.toml)。[動画の優先ルール](https://yazi-rs.github.io/docs/configuration/yazi/#open)で、選択した先頭の1件を渡す。
 
 ```toml
 [opener]
-vcat = [{ run = "vcat.exe -- %s1", orphan = true, for = "windows" }]
+vcat = [{ run = 'vcat.exe -- "%1"', orphan = true, for = "windows" }]
 
 [open]
 prepend_rules = [{ mime = "video/*", use = "vcat" }]
 ```
 
-**確認範囲**　Neovim 0.10.3 の `vim.system()` から日本語と空白を含む動画パスを渡し、起動済みの vcat がその動画を開いたことを確認した。Emacs と Yazi は実機未検証。
+[`%s1` 形式を使う版](https://yazi-rs.github.io/docs/configuration/yazi/#opener)では、上の `vcat =` の行だけを次に置き換える。25.5.31 では `%s1` がそのままファイル名として渡される。
+
+```toml
+vcat = [{ run = "vcat.exe -- %s1", orphan = true, for = "windows" }]
+```
+
+**確認範囲**　Windows の Neovim 0.10.3 と Yazi 25.5.31 から、空白と日本語の入った動画を開き、同じウィンドウでの切り替えを確認した。Emacs と新しい Yazi の `%s1` 形式は実機未検証。
