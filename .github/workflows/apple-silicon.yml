@@ -43,7 +43,21 @@ jobs:
           echo "LIBASS_DIR=$(brew --prefix libass)" >> "$GITHUB_ENV"
           echo "$(brew --prefix ffmpeg@8)/bin" >> "$GITHUB_PATH"
       - name: Exercise Metal, Core Video and HDR output
-        run: cargo test --locked -p vcat-render -- --nocapture --test-threads=1
+        run: |
+          if ! cargo test --locked -p vcat-render -- --nocapture --test-threads=1; then
+            bin=$(find target/debug -name 'vcat_render-*' -type f -perm -111 | head -1)
+            if [[ -x "$bin" ]]; then
+              lldb --batch -o run -k 'thread backtrace all' -k 'register read' -- "$bin" --nocapture --test-threads=1
+            fi
+            exit 1
+          fi
+      - name: Inspect AAC end padding on FFmpeg 8
+        if: ${{ !cancelled() }}
+        run: |
+          ffmpeg -v error -y -f lavfi -i testsrc2=s=164x100:r=30000/1001:d=2 -f lavfi -i sine=d=2:r=44100 -c:v libx264 -bf 0 -g 15 -c:a aac aac.mp4
+          ffprobe -v error -select_streams a:0 -show_entries stream=start_pts,duration_ts,time_base:frame=pts,duration,nb_samples -of compact aac.mp4 | tail -5
+          ffprobe -v error -select_streams a:0 -show_entries packet=pts,duration -of compact aac.mp4 | tail -3
+          xcrun -sdk macosx metal --version || true
       - name: Verify hardware decoding and Main 10 pixel buffers
         if: ${{ !cancelled() }}
         run: cargo test --locked -p vcat-decode --test decode --test hdr --no-fail-fast -- --ignored --test-threads=1
