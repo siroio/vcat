@@ -3,6 +3,7 @@ use std::{
     io::{BufWriter, ErrorKind, Write},
     path::{Path, PathBuf},
 };
+#[cfg(windows)]
 use windows::{
     Win32::{
         Foundation::{HANDLE, HGLOBAL},
@@ -16,9 +17,12 @@ use windows::{
     core::{Error, Owned},
 };
 
-use crate::{Presenter, gpu::Readback};
+use crate::Presenter;
+#[cfg(windows)]
+use crate::gpu::Readback;
 
 impl Presenter {
+    #[cfg(windows)]
     fn capture(&self) -> Result<Readback<'_>, String> {
         let frame = self.last.upgrade().ok_or("No video frame to capture")?;
         self.gpu
@@ -48,7 +52,13 @@ impl Presenter {
                 }
                 Err(e) => return Err(format!("{}: {e}", path.display())),
             };
-            image.write_png(BufWriter::new(file)).map_err(|e| {
+            write_png(
+                image.size(),
+                image.pixel_aspect,
+                image.rows(),
+                BufWriter::new(file),
+            )
+            .map_err(|e| {
                 // Only remove our own incomplete file after the writer has closed.
                 let _ = fs::remove_file(&path);
                 format!("PNG export to {}: {e}", path.display())
@@ -59,6 +69,7 @@ impl Presenter {
     }
 
     /// Copy the same full-resolution SDR picture to the Windows clipboard.
+    #[cfg(windows)]
     pub fn copy_frame(&self) -> Result<(), String> {
         // Prepare the complete DIB and release the GPU map before opening the
         // clipboard. Ownership passes to Windows only on SetClipboardData success.
@@ -75,38 +86,51 @@ impl Presenter {
                 .map_err(|e| format!("Copy frame: {e}"))
         }
     }
+
+    #[cfg(target_os = "macos")]
+    pub fn copy_frame(&self) -> Result<(), String> {
+        let image = self.capture()?;
+        let mut png = Vec::new();
+        write_png(image.size(), image.pixel_aspect, image.rows(), &mut png)
+            .map_err(|e| format!("PNG encoding: {e}"))?;
+        crate::macos::copy_png(&png)
+    }
 }
 
-impl Readback<'_> {
-    fn write_png(&self, out: impl Write) -> Result<(), png::EncodingError> {
-        let (w, h) = self.size();
-        let mut encoder = png::Encoder::new(out, w, h);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-        encoder.set_compression(png::Compression::Fast);
-        let (num, den) = self.pixel_aspect;
-        if num != den {
-            // PNG pHYs records density, the reciprocal of sample aspect ratio.
-            encoder.set_pixel_dims(Some(png::PixelDimensions {
-                xppu: den,
-                yppu: num,
-                unit: png::Unit::Unspecified,
-            }));
-        }
-        let mut writer = encoder.write_header()?;
-        let mut stream = writer.stream_writer()?;
-        let mut rgb = vec![[0; 3]; w as usize];
-        for row in self.rows() {
-            for (pixel, &[b, g, r, _]) in rgb.iter_mut().zip(row) {
-                *pixel = [r, g, b];
-            }
-            stream.write_all(rgb.as_flattened())?;
-        }
-        stream.finish()?;
-        writer.finish()
+fn write_png<'a>(
+    (w, h): (u32, u32),
+    (num, den): (u32, u32),
+    rows: impl Iterator<Item = &'a [[u8; 4]]>,
+    out: impl Write,
+) -> Result<(), png::EncodingError> {
+    let mut encoder = png::Encoder::new(out, w, h);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    encoder.set_compression(png::Compression::Fast);
+    if num != den {
+        // PNG pHYs records density, the reciprocal of sample aspect ratio.
+        encoder.set_pixel_dims(Some(png::PixelDimensions {
+            xppu: den,
+            yppu: num,
+            unit: png::Unit::Unspecified,
+        }));
     }
+    let mut writer = encoder.write_header()?;
+    let mut stream = writer.stream_writer()?;
+    let mut rgb = vec![[0; 3]; w as usize];
+    for row in rows {
+        for (pixel, &[b, g, r, _]) in rgb.iter_mut().zip(row) {
+            *pixel = [r, g, b];
+        }
+        stream.write_all(rgb.as_flattened())?;
+    }
+    stream.finish()?;
+    writer.finish()
+}
 
+#[cfg(windows)]
+impl Readback<'_> {
     fn dib(&self) -> windows::core::Result<Owned<HGLOBAL>> {
         let (w, h) = self.size();
         let header = BITMAPINFOHEADER {
@@ -141,6 +165,7 @@ impl Readback<'_> {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn clipboard_dib_has_an_opaque_bottom_up_bitmap_without_touching_the_clipboard()
 -> windows::core::Result<()> {
