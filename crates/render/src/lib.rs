@@ -1,24 +1,36 @@
-//! D3D11 video presentation on the playback thread.
-//!
-//! The decoder and renderer share a device and its immediate context. No
-//! decoded surfaces or CPU buffers are retained after an upload returns.
+//! Video presentation on the playback thread. D3D11 copies decoder slices to
+//! independent textures. Metal can share a VideoToolbox image in place.
 
 mod export;
+#[cfg(windows)]
 mod gpu;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(windows)]
 mod output;
+#[cfg(windows)]
 mod window;
 
-#[cfg(test)]
+#[cfg(all(windows, test))]
 mod tests;
 
+#[cfg(windows)]
 use std::ffi::c_void;
+#[cfg(windows)]
 use std::rc::{Rc, Weak};
 use std::time::Instant;
 
+#[cfg(windows)]
 pub use gpu::Picture;
+#[cfg(windows)]
 use gpu::{Frame, Gpu, Reference, View};
+#[cfg(target_os = "macos")]
+pub use macos::{Picture, PreparedPresenter, Presenter, VideoHost};
+#[cfg(windows)]
 use output::HdrMonitor;
+#[cfg(windows)]
 use window::VideoWindow;
+#[cfg(windows)]
 use windows::{
     Win32::{
         Foundation::HWND,
@@ -30,16 +42,18 @@ use windows::{
     core::{Error, Interface},
 };
 
-/// DXGI's local-memory snapshot for this process on the playback adapter.
+/// Adapter memory estimate. Metal reports its own device allocations; on
+/// macOS this is not process RSS or a complete VideoToolbox allocation count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryBudget {
     /// Target assigned by the OS, in bytes.
     pub budget_bytes: u64,
-    /// Process-wide usage on this adapter, including decoder and UI resources.
+    /// DXGI process usage or Metal device allocations, in bytes.
     /// This can exceed the current budget.
     pub usage_bytes: u64,
 }
 
+#[cfg(windows)]
 impl MemoryBudget {
     fn from_dxgi(info: DXGI_QUERY_VIDEO_MEMORY_INFO) -> Option<Self> {
         (info.Budget != 0).then_some(Self {
@@ -58,6 +72,7 @@ pub enum Delivery {
 }
 
 /// Keep the presenter, pictures and the child HWND on the playback thread.
+#[cfg(windows)]
 pub struct Presenter {
     // Release all back-buffer references before destroying the HWND.
     target: Option<ID3D11RenderTargetView>,
@@ -76,8 +91,10 @@ pub struct Presenter {
 
 /// The playback device is independent of the window. A decoder can use it
 /// while GPUI creates the parent; attachment never replaces this device.
+#[cfg(windows)]
 pub struct PreparedPresenter(Gpu);
 
+#[cfg(windows)]
 impl PreparedPresenter {
     pub fn decoder_device(&self) -> &ID3D11Device {
         &self.0.device
@@ -119,6 +136,7 @@ impl PreparedPresenter {
     }
 }
 
+#[cfg(windows)]
 impl Presenter {
     pub fn prepare() -> Result<PreparedPresenter, String> {
         Gpu::new()
