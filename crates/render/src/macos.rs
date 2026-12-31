@@ -287,7 +287,10 @@ impl Presenter {
         self.gpu.status() & native::BUSY == 0
     }
     pub fn reserve_decode(&mut self) -> bool {
-        self.preroll_ready(false)
+        // A full graphics queue controls presentation only. The decoder
+        // returns synchronously completed images, so a seek must not spin
+        // waiting for an unrelated drawable while the window is hidden.
+        true
     }
 
     /// Accepted Metal submissions, not a claim about monitor scanout.
@@ -605,7 +608,11 @@ impl Presenter {
                 Submission::Accepted => {
                     self.accepted = self.accepted.wrapping_add(1);
                 }
-                Submission::Hidden => {}
+                Submission::Hidden => {
+                    // Visibility can change after status() and again before the
+                    // next pump. Redraw the paused frame when visible again.
+                    self.display_flags &= !native::VISIBLE;
+                }
                 Submission::Retry if ordered => {
                     // A resize may still be crossing the main queue. An ordered
                     // step cannot be silently replaced by a later picture.
