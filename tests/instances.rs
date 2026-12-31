@@ -1,0 +1,183 @@
+//! Optional Windows integration tests for simultaneous launches and CLI routing.
+#![cfg(windows)]
+
+use std::{
+    env, fs, io,
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    thread::sleep,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+fn until<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(value) = poll() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        sleep(Duration::from_millis(25));
+    }
+}
+
+// Keep every child under a guard, including short-lived CLI helpers.
+struct Process(Child);
+
+impl Process {
+    fn start(cmd: &mut Command) -> Self {
+        Self(cmd.creation_flags(0x08000000).spawn().unwrap()) // CREATE_NO_WINDOW
+    }
+
+    fn exited(&mut self) -> bool {
+        if let Some(status) = self.0.try_wait().unwrap() {
+            assert!(status.success(), "process {}: {status}", self.0.id());
+            return true;
+        }
+        false
+    }
+
+    fn finish(&mut self) {
+        until("process exit", || self.exited().then_some(()));
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            for _ in 0..80 {
+                if matches!(self.0.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+struct Fixture {
+    dir: PathBuf,
+    prefix: String,
+}
+
+impl Fixture {
+    fn new(test: &str) -> Self {
+        let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let prefix = format!("{test}-{:x}-{:x}", std::process::id(), t.as_nanos());
+        let dir = env::temp_dir().join(format!("vcat {prefix}"));
+        fs::create_dir(&dir).unwrap();
+        let fixture = Self { dir, prefix };
+        fs::write(
+            fixture.dir.join("config.toml"),
+            "playback.autoplay=false\nplayback.resume=false\naudio.muted=true\nvideo.hwdec='no'\n",
+        )
+        .unwrap();
+        let ffmpeg = env::var_os("FFMPEG_DIR")
+            .map(|dir| PathBuf::from(dir).join("bin/ffmpeg.exe"))
+            .unwrap_or_else(|| "ffmpeg.exe".into());
+        Process::start(
+            Command::new(ffmpeg)
+                .args(["-v", "error", "-nostdin", "-n", "-f", "lavfi", "-i"])
+                .args(["testsrc2=s=160x90:r=25:d=1", "-c:v", "ffv1"])
+                .arg(fixture.dir.join("動画 1.mkv")),
+        )
+        .finish();
+        fixture
+    }
+
+    fn vcat(&self, name: &str) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vcat"));
+        cmd.env("VCAT_INSTANCE", format!("{}-{name}", self.prefix))
+            .env("VCAT_CONFIG", self.dir.join("config.toml"));
+        cmd
+    }
+
+    fn open(&self, name: &str, file: &str) -> Process {
+        Process::start(
+            self.vcat(name)
+                .arg("--")
+                .arg(self.dir.join(file))
+                .stdout(Stdio::null()),
+        )
+    }
+
+    fn request(&self, name: &str, args: &[&str]) -> Option<String> {
+        let mut ctl = Process::start(
+            self.vcat(name)
+                .arg("ctl")
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        );
+        let status = until("CLI response", || ctl.0.try_wait().unwrap());
+        status.success().then(|| {
+            io::read_to_string(ctl.0.stdout.take().unwrap())
+                .unwrap()
+                .trim_end()
+                .to_owned()
+        })
+    }
+
+    fn ctl(&self, name: &str, args: &[&str]) -> String {
+        self.request(name, args)
+            .unwrap_or_else(|| panic!("{name}: {args:?} failed"))
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for file in ["動画 1.mkv", "動画 2.mkv", "config.toml"] {
+            let _ = fs::remove_file(self.dir.join(file));
+        }
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+
+#[test]
+#[ignore = "opens a Windows player and requires ffmpeg.exe"]
+fn simultaneous_opens_forward_to_one_player() {
+    let f = Fixture::new("same");
+    // Start both before polling either pipe. The scheduler decides who wins.
+    let files = ["動画 1.mkv", "動画 2.mkv"];
+    fs::copy(f.dir.join(files[0]), f.dir.join(files[1])).unwrap();
+    let mut players = files.map(|file| f.open("shared", file));
+    let client = until("one launcher to exit", || {
+        players.iter_mut().position(Process::exited)
+    });
+    let owner = &mut players[1 - client];
+    assert!(!owner.exited());
+    assert_eq!(
+        f.ctl("shared", &["get", "file"]),
+        f.dir.join(files[client]).to_string_lossy()
+    );
+    f.ctl("shared", &["frame-step", "2"]);
+    assert_eq!(f.ctl("shared", &["get", "frame"]), "3");
+    f.ctl("shared", &["quit"]);
+    owner.finish();
+}
+
+#[test]
+#[ignore = "opens two Windows players and requires ffmpeg.exe"]
+fn distinct_instances_keep_independent_playheads_and_lifetimes() {
+    let f = Fixture::new("case");
+    let mut a = f.open("review", "動画 1.mkv");
+    let mut b = f.open("Review", "動画 1.mkv");
+    for name in ["review", "Review"] {
+        until("paused player", || {
+            assert!(!a.exited() && !b.exited());
+            (f.request(name, &["get", "state"]).as_deref() == Some("paused")).then_some(())
+        });
+    }
+    f.ctl("review", &["frame-step", "8"]);
+    f.ctl("Review", &["frame-step", "3"]);
+    assert_eq!(f.ctl("review", &["get", "frame"]), "9");
+    assert_eq!(f.ctl("Review", &["get", "frame"]), "4");
+    f.ctl("review", &["quit"]);
+    a.finish();
+    assert!(f.request("review", &["get", "state"]).is_none());
+    f.ctl("Review", &["frame-step", "-1"]);
+    assert_eq!(f.ctl("Review", &["get", "frame"]), "3");
+    f.ctl("Review", &["quit"]);
+    b.finish();
+}
