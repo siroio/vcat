@@ -176,6 +176,36 @@ fn rewind_index_hints_use_the_video_origin_without_moving_the_reader() {
 }
 
 #[test]
+#[ignore = "release SDK check: older FFmpeg builds may only expose negative DTS for MP4"]
+fn release_mp4_index_supports_long_gop_rewind_with_b_frames() {
+    let clip = Clip::generate(
+        "long-gop.mp4",
+        &[
+            "-i",
+            "color=s=160x96:r=30:d=11",
+            "-c:v",
+            "mpeg4",
+            "-bf",
+            "2",
+            "-g",
+            "300",
+            "-sc_threshold",
+            "1000000000",
+        ],
+    );
+    let mut d = Decoder::open_worker(&clip.0).unwrap();
+    assert_eq!(d.next_timestamp().unwrap(), Some(0));
+    // A negative origin makes the conservative history policy discard
+    // the tail of a long GOP just when playback crosses into the next one.
+    assert_eq!(d.keyframe_hint(9_000_000), Some(0));
+    assert!(matches!(
+        d.keyframe_hint(10_100_000),
+        Some(9_000_001..=10_100_000)
+    ));
+    assert_eq!(d.next_timestamp().unwrap(), Some(33_333));
+}
+
+#[test]
 fn thumbnails_fit_the_display_aspect_and_use_tightly_packed_bgra() {
     for (name, source, expected) in [
         ("anamorphic.mkv", "320x240,setsar=4/3", (224, 126)),

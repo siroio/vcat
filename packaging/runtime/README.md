@@ -1,6 +1,8 @@
 # Release media libraries
 
-The `media-sources.tar` attached to each vcat release includes the build recipe, licenses and the seven unmodified source archives. Each line of `sources.sha256` records the SHA-256, component name, GitHub repository, release tag and exact commit. `fetch.sh` verifies every archive, downloading only missing files.
+The `media-sources.tar` attached to each vcat release includes the build recipe, licenses and the seven unmodified source archives. Each line of `sources.sha256` records the SHA-256, component name, GitHub repository, version and exact commit. `fetch.sh` verifies every archive, downloading only missing files.
+
+FFmpeg is pinned to a development snapshot. The installer tests require its MP4 index to expose a usable origin for B-frame videos so long-GOP rewind can keep the end of the preceding group.
 
 Run these commands from the directory containing this README. Choose a new, absolute SDK directory without spaces. The recipes use the sources from `archives` and do not require a network connection once the build tools and archives are present.
 
