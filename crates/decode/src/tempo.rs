@@ -1,5 +1,6 @@
 use super::{AudioDecoder, AudioFrame, check};
 use std::{
+    collections::BTreeMap,
     ffi::{c_int, c_void},
     path::Path,
     ptr, slice,
@@ -93,7 +94,20 @@ impl AudioStream {
         speed: f64,
         mask: u32,
     ) -> Result<Self, String> {
-        let decoder = AudioDecoder::open_mask(path, rate, track, mask)?;
+        Self::open_mask_with_options(path, rate, track, speed, mask, &BTreeMap::new())
+    }
+
+    /// Select the named FFmpeg decoder for the chosen track's canonical codec.
+    /// Missing entries and `auto` retain FFmpeg's default implementation.
+    pub fn open_mask_with_options(
+        path: &Path,
+        rate: u32,
+        track: Option<usize>,
+        speed: f64,
+        mask: u32,
+        rules: &BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        let decoder = AudioDecoder::open_mask(path, rate, track, mask, rules)?;
         Ok(Self {
             decoder,
             filter: Tempo::new(rate, speed, mask)?,
@@ -112,6 +126,14 @@ impl AudioStream {
 
     pub fn track(&self) -> usize {
         self.decoder.track()
+    }
+
+    pub fn codec_name(&self) -> &'static str {
+        self.decoder.input.codec_name().unwrap_or("unknown")
+    }
+
+    pub fn decoder_name(&self) -> &'static str {
+        self.decoder.input.decoder_name()
     }
 
     /// A negative media position delays the track by inserting silence before zero.

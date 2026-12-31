@@ -1,9 +1,10 @@
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     process::Command,
     ptr,
 };
-use vcat_decode::{AudioDecoder, Decoder, Source};
+use vcat_decode::{AudioDecoder, AudioStream, Decoder, Source, decoder_choices};
 
 // FFmpeg is only a fixture generator. The application links the libraries directly.
 #[cfg(windows)]
@@ -44,6 +45,108 @@ impl Clip {
 impl Drop for Clip {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn registered_choices_separate_codec_names_from_usable_implementations() {
+    let audio = decoder_choices(true);
+    for (codec, name) in [("aac", "aac_fixed"), ("mp3", "mp3float"), ("mp3", "mp3")] {
+        assert!(audio.iter().any(|c| c.codec == codec && c.decoder == name));
+    }
+    assert!(
+        audio
+            .iter()
+            .all(|c| c.software && !c.hardware && c.codec != "h264")
+    );
+    let video = decoder_choices(false);
+    assert!(
+        video
+            .iter()
+            .any(|c| c.codec == "h264" && c.decoder == "h264" && c.hardware && c.software)
+    );
+    for c in &video {
+        assert!(c.hardware || c.software);
+        assert_ne!(c.codec, "aac");
+        for suffix in ["_cuvid", "_qsv", "_amf", "_v4l2m2m"] {
+            assert!(!c.decoder.ends_with(suffix), "{c:?}");
+        }
+        if c.decoder == "av1" {
+            assert!(c.hardware && !c.software);
+        }
+    }
+}
+
+#[test]
+fn audio_only_input_uses_the_descriptor_key_for_both_mpeg_decoders() {
+    let clip = Clip::generate(
+        "audio-only.mka",
+        &["-i", "sine=r=48000:d=0.3", "-c:a", "mp2"],
+    );
+    let source = Source::probe(&clip.0).unwrap();
+    assert_eq!(source.video_codec(), None);
+    assert!(unsafe { source.video(ptr::null_mut()) }.is_err());
+    for name in ["mp2", "mp2float"] {
+        let rules = BTreeMap::from([("mp2".into(), name.into())]);
+        let mut stream =
+            AudioStream::open_mask_with_options(&clip.0, 48_000, None, 1., 3, &rules).unwrap();
+        assert_eq!(stream.codec_name(), "mp2");
+        let decoder = stream.decoder_name();
+        let samples = stream.next_block().unwrap().unwrap();
+        assert!(samples.iter().any(|x| x.abs() > 0.01));
+        drop(stream);
+        assert_eq!(decoder, name);
+    }
+}
+
+#[test]
+fn video_rules_preserve_timestamps_and_isolate_playback_threads() {
+    let clip = Clip::generate(
+        "rules.mp4",
+        &[
+            "-i",
+            "testsrc2=s=160x96:r=25:d=0.48",
+            "-c:v",
+            H264,
+            "-bf",
+            "0",
+            "-g",
+            "5",
+        ],
+    );
+    let expected = clip.timestamps();
+    let open = |name: &str, threads| {
+        let rules = BTreeMap::from([
+            ("h264".into(), name.to_owned()),
+            ("hevc".into(), "missing".into()),
+        ]);
+        let source = Source::probe(&clip.0).unwrap();
+        assert_eq!(source.video_codec(), Some("h264"));
+        unsafe { source.video_with_options(ptr::null_mut(), &rules, threads) }
+    };
+    for (name, threads) in [("cpu", 1), ("h264", 3), ("gpu", 2), ("auto", 0)] {
+        let mut decoder = open(name, threads).unwrap();
+        assert_eq!(decoder.codec_name(), "h264");
+        assert_eq!(decoder.decoder_name(), "h264");
+        if threads != 0 {
+            assert_eq!(decoder.threads(), threads);
+        }
+        assert!(!decoder.hardware());
+        for &pts in &expected {
+            let frame = decoder.next_frame().unwrap().unwrap();
+            assert_eq!(frame.pts_us, pts);
+            assert!(frame.bgra().is_some());
+        }
+        assert!(decoder.next_frame().unwrap().is_none());
+        decoder.seek(200_000).unwrap();
+        assert_eq!(decoder.next_timestamp().unwrap(), Some(200_000));
+    }
+    assert_eq!(Decoder::open_worker(&clip.0).unwrap().threads(), 2);
+    assert!(open("cpu", 33).is_err());
+    assert!(open("h264\0bad", 0).is_err());
+    for invalid in ["aac", "hevc", "h264_qsv", "h264_cuvid", "missing"] {
+        let err = open(invalid, 0).err().unwrap();
+        assert!(err.contains(invalid) && err.contains("h264"), "{err}");
     }
 }
 
@@ -724,6 +827,84 @@ fn videotoolbox_surfaces_outlive_decoder() {
 }
 
 #[cfg(windows)]
+fn av1_clip(name: &str) -> Clip {
+    Clip::generate(
+        name,
+        &[
+            "-i",
+            "testsrc2=s=320x192:r=10:d=0.5",
+            "-c:v",
+            "libaom-av1",
+            "-cpu-used",
+            "8",
+        ],
+    )
+}
+
+#[cfg(windows)]
+#[test]
+fn av1_rules_try_the_platform_device_and_replay_the_first_packet_on_cpu() {
+    use windows::{
+        Win32::Graphics::{Direct3D::D3D_DRIVER_TYPE_WARP, Direct3D11::*},
+        core::Interface,
+    };
+
+    let clip = av1_clip("av1.mkv");
+    let expected = clip.timestamps();
+    assert_eq!(expected.len(), 5);
+    // WARP supplies a real D3D11 device without a physical video decoder.
+    let mut device = None;
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_WARP,
+            Default::default(),
+            D3D11_CREATE_DEVICE_FLAG::default(),
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+    }
+    .unwrap();
+    let device = device.unwrap();
+    let choices = decoder_choices(false);
+    assert!(
+        choices
+            .iter()
+            .any(|c| c.codec == "av1" && c.decoder == "libdav1d" && c.software)
+    );
+    for rule in ["gpu", "libdav1d", "libaom-av1"] {
+        let rules = BTreeMap::from([("av1".into(), rule.into())]);
+        let source = Source::probe(&clip.0).unwrap();
+        assert_eq!(source.video_codec(), Some("av1"));
+        let result = unsafe { source.video_with_options(device.as_raw(), &rules, 2) };
+        // The distribution runtime can have fewer decoders than the SDK.
+        if rule != "gpu" && !choices.iter().any(|c| c.decoder == rule && c.software) {
+            assert!(result.is_err());
+            continue;
+        }
+        let mut d = result.unwrap();
+        assert_eq!(d.codec_name(), "av1");
+        assert_eq!(
+            d.decoder_name(),
+            if rule == "gpu" { "libdav1d" } else { rule }
+        );
+        for &pts in &expected {
+            let f = d.next_frame().unwrap().unwrap();
+            assert_eq!(f.pts_us, pts);
+            assert!(f.bgra().is_some());
+        }
+        assert!(!d.hardware());
+        assert!(d.next_frame().unwrap().is_none());
+    }
+    let rules = BTreeMap::from([("av1".into(), "av1".into())]);
+    let source = Source::probe(&clip.0).unwrap();
+    assert!(unsafe { source.video_with_options(ptr::null_mut(), &rules, 0) }.is_err());
+}
+
+#[cfg(windows)]
 #[test]
 #[ignore = "needs a physical GPU with D3D11VA H.264 support"]
 fn hardware_surfaces_outlive_decoder() {
@@ -761,6 +942,32 @@ fn hardware_surfaces_outlive_decoder() {
     }
     .unwrap();
     let device = device.unwrap();
+    for (rule, hardware) in [("cpu", false), ("h264", false), ("gpu", true)] {
+        let rules = BTreeMap::from([("h264".into(), rule.into())]);
+        let source = Source::probe(&clip.0).unwrap();
+        let mut d = unsafe { source.video_with_options(device.as_raw(), &rules, 3) }.unwrap();
+        let first = d.next_frame().unwrap().unwrap();
+        assert_eq!(first.pts_us, 0);
+        assert_eq!(first.has_surface(), hardware);
+        assert_eq!(d.threads(), if hardware { 1 } else { 3 });
+    }
+    let av1 = av1_clip("hw-av1.mkv");
+    let rules = BTreeMap::from([("av1".into(), "gpu".into())]);
+    let source = Source::probe(&av1.0).unwrap();
+    let mut av1_decoder = unsafe { source.video_with_options(device.as_raw(), &rules, 0) }.unwrap();
+    for pts in av1.timestamps() {
+        let frame = av1_decoder.next_frame().unwrap().unwrap();
+        assert_eq!(frame.pts_us, pts);
+        assert_eq!(
+            av1_decoder.decoder_name(),
+            if frame.has_surface() {
+                "av1"
+            } else {
+                "libdav1d"
+            }
+        );
+    }
+    drop(av1_decoder);
     let mut d = unsafe { Decoder::open(&clip.0, device.as_raw()) }.unwrap();
     drop(device);
     let first = d.next_frame().unwrap().unwrap();
