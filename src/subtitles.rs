@@ -562,6 +562,28 @@ impl Subtitles {
 }
 
 #[cfg(test)]
+impl Subtitles {
+    // Normal track changes disconnect the loader without waiting for I/O.
+    // Tests that immediately remove their files must wait until the worker
+    // has dropped the FFmpeg reader. Its last sender is dropped afterwards.
+    fn close_before_cleanup(self) {
+        if let Some(loader) = self.loader {
+            drop(loader.requests);
+            loop {
+                match loader
+                    .updates
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                {
+                    Ok(_) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => panic!("subtitle reader still running"),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{
@@ -673,7 +695,7 @@ mod tests {
         wait(&mut s, 12 * SECOND, "中間");
         wait(&mut s, 65 * SECOND, "最後");
         wait(&mut s, 0, "最初");
-        drop(s);
+        s.close_before_cleanup();
         fs::remove_dir_all(dir).unwrap();
     }
 

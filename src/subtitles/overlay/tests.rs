@@ -146,6 +146,6 @@ fn sup_discovery_removal_clear_and_nonsequential_seek() {
     assert_eq!(s.count(), 1);
     assert!(s.add(&dir.join("missing.sub")).is_err());
     assert_eq!(wait(&mut s, 500_000).pixels, first.pixels);
-    drop(s);
+    s.close_before_cleanup();
     fs::remove_dir_all(dir).unwrap();
 }
