@@ -975,7 +975,7 @@ H.264のBフレームありとなし、HEVC 8bit・GOP 60、HEVC Main 10、VP9�
 
 ## 再測定
 
-[ビルドの準備](../README.md#ソースからビルドする)を済ませ、`FFMPEG_DIR` と DLL の検索パスを設定する。下の例には、先頭の表示時刻が0で、350コマ以上ある30 fps固定の動画を使う。[再生スレッドのテスト](../src/player/tests.rs)、[時刻・画像照合](../src/video/tests.rs)、[レンダラーのテスト](../crates/render/src/tests.rs)で測定内容を確認できる。
+[ビルドの準備](BUILD.md#windows-x64)を済ませ、`FFMPEG_DIR` と DLL の検索パスを設定する。下の例には、先頭の表示時刻が0で、350コマ以上ある30 fps固定の動画を使う。[再生スレッドのテスト](../src/player/tests.rs)、[時刻・画像照合](../src/video/tests.rs)、[レンダラーのテスト](../crates/render/src/tests.rs)で測定内容を確認できる。
 
 ```powershell
 $env:PATH = "$env:FFMPEG_DIR\bin;$env:PATH"

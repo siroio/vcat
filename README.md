@@ -1,165 +1,34 @@
 # vcat
 
-Windows 用の動画プレイヤー。Rust と GPUI で操作画面を作り、FFmpeg のライブラリを直接呼び出す。D3D11VA 対応の動画は GPU 上で色変換・表示し、非対応の動画は CPU でデコードする。普段はシークと再生操作を中心に表示し、必要なときにコマ指定、左右比較、マーカー、区間リピートを呼び出せる。
+1コマずつ前後に移動できる動画プレイヤーです。2本の動画を同期して左右で見比べられます。
 
-## 起動する
+**ダウンロード**　[先行版 v0.1.0-beta.3][release] · [導入と更新][install]
 
-```powershell
-.\target\release\vcat.exe
-.\target\release\vcat.exe -- 'C:\動画\第2話.mp4'
-.\target\release\vcat.exe -- 'C:\動画'
-```
+- [Windows x64 (.exe)][windows]
+- [Apple Silicon Mac (.dmg)][mac]　macOS 15 以降
 
-引数なしで開いた空の画面では、左下の「ファイルを開く」「フォルダーを開く」を選ぶか、動画やフォルダをドロップする。空の画面をダブルクリックするとファイル、右クリックするとフォルダを選べる。
+![vcat のレビュー画面。映像の右にマーカー一覧、下に繰り返す区間を表示](docs/player.png)
 
-起動中に別の動画やフォルダを指定すると、同じウィンドウで開く。引数なしで再び起動すると、最小化・非表示だった窓も復元し、前面表示を要求する。Windowsが切り替えを制限したときはタスクバーで知らせる。[複数の窓で同時に再生する](docs/CLI.md#複数のプレイヤーを使い分ける)には、端末ごとに異なる `VCAT_INSTANCE` を指定する。
+## 基本操作
 
-単体ファイルを開くと、同じフォルダの再生リストをバックグラウンドで作る。フォルダ指定なら直下の動画を「第1話、第2話、第10話」の順に並べ、先頭から再生する。サブフォルダには入らない。
+動画やフォルダをドロップすると再生が始まり、同じフォルダの次の動画に自動で進みます。
 
-自動送りが有効なとき、フォルダを開いた場合と動画の終了後は、最初のコマを読めないファイルを飛ばす。全件が失敗したら最大1周で停止する。ファイルを直接選択した場合や手動で前後に移動した場合は、失敗したファイルのエラーを表示する。
-
-| 操作 | キー・マウス |
+| 操作 | キー |
 | --- | --- |
-| 再生・一時停止 | Space、映像のクリック |
-| 1コマ戻す・進める | ← / → または `,` / `.`。自動で一時停止し、長押しで連続移動。操作バーの「1コマ戻す」も長押し可能 |
-| 指定時刻へ移動 | シークバーをクリック、またはドラッグして離す。ポインターを止めると縮小プレビュー |
-| 前・次の動画 | P / N |
-| 0.25倍ずつ減速・加速、等速に戻す | `[` / `]`、等速に戻すには `0` |
-| 音量・ミュート | ↑ / ↓、ホイール、音量フェーダーのドラッグ。ミュートは M |
-| 音声・字幕トラックを切り替える | A / S |
-| ファイル・フォルダを開く | Ctrl+O / Ctrl+Shift+O |
-| 再生リストを開く・検索 | F3 / Ctrl+F。項目にポインターを合わせると並べ替えや一覧からの除外ができる。動画ファイルは変更しない |
-| キー・マウスの操作を変更 | F1。操作の検索、追加、変更、解除、既定に戻す操作ができる |
-| 設定を開く・閉じる | F2 または Ctrl+, |
-| 全画面切り替え | F。Esc は入力・設定・パネルを閉じるか、全画面を解除。通常表示での既定動作は終了 |
+| 再生・一時停止 | <kbd>Space</kbd> |
+| 1コマ戻す・進める | <kbd>←</kbd> / <kbd>→</kbd>（長押し可） |
+| 前の動画・次の動画 | <kbd>P</kbd> / <kbd>N</kbd> |
+| レビューを開く | <kbd>F4</kbd> |
+| 設定を開く | <kbd>F2</kbd> |
 
-再生ボタンの右にある時刻をクリックするとコマ番号に切り替わる。レビュー中はクリックでコマ番号の入力欄に移る。再生中の全画面では、パネルを閉じて操作部からポインターを離すと約2.3秒で再生バーが隠れる。
+<kbd>R</kbd> で今のコマを左に固定し、<kbd>←</kbd> / <kbd>→</kbd> で右側だけ動かせます。<kbd>C</kbd> で通常表示に戻ります。
 
-## コマ単位で確認する
+[操作ガイド](docs/GUIDE.md) · [デコーダーと音声][decoders] · [CLI・外部連携][cli] · [Lua プラグイン][lua] · [ビルド](docs/BUILD.md)
 
-**F4** でレビューを開く。細かい時間目盛りと、必要な操作だけを展開できるパネルが表示される。ショートカットはパネルを閉じたままでも使える。
-
-| 操作 | 既定のキー・マウス |
-| --- | --- |
-| 指定コマへ移動 | Ctrl+G → 1から始まる番号を入力 → Enter。移動先で一時停止 |
-| 基準コマを固定・比較 | R で左に固定し、← / → で右のコマを変える。Shift+ドラッグで境界を移動、C で比較表示を切り替え |
-| 拡大・位置調整 | Ctrl+ホイール、Ctrl と ＋ / −、Ctrl+ドラッグ。Ctrl+0 で全体表示 |
-| 区間リピート | I で A、O で B を設定。A から B の直前までを繰り返す。L でオン・オフ、U で解除 |
-| マーカーを記録 | K。レビューから名前の入力、移動、削除ができる。チャプターのある動画では章も選べる |
-| 現在のコマを保存・コピー | F8 で PNG 保存、Ctrl+C でクリップボードにコピー |
-
-PNG は動画と同じ場所の `vcat-frames` フォルダに保存する。画像は元の画素数の SDR で、字幕・拡大・比較線を含まない。比較と縮小プレビューは HDR10 出力中は使えない。
-
-### 2本の動画を同期して比べる
-
-F4 →「コマ比較」→「動画を開く」で参照動画を選ぶ。右が再生中の動画、左が参照動画。音声は再生中の動画だけから出る。左の動画が遅れている場合は「コマ補正」をプラスにすると、参照側の後のコマを表示する。数値を押すと0に戻る。
-
-「差分」は同じ位置のRGBの絶対差を表示する。一致する部分は黒になる。「差分」を繰り返し押すと、等倍・4倍・16倍の順に切り替わる。圧縮による小さな違いを探すときに使える。両映像の解像度が違っても画面内の相対位置で照合する。比較の × で参照動画を解放する。「現在」や C は比較表示を一時的に隠す。
-
-マーカーを付けると、動画のパス、表示時刻、同一時刻での出現順と名前を設定の隣の `config.markers.toml` に記録する。再生位置の自動記録とは独立している。
-
-## 視聴中に調整する
-
-**F2** で「環境設定」を開く。Tab / Shift+Tab または矢印キーでタブを切り替え、長いページではホイールや PageDown / PageUp でスクロールする。変更はその場で試せる。次回も使うには「保存」、Ctrl+S または `vcat ctl save-settings` を使う。保存時には TOML のコメント、キー割り当て、プラグイン指定を保持する。
-
-| 設定ページ | できること |
-| --- | --- |
-| 再生 | 音程を保った0.25～4.00倍再生（数値を押すと候補を表示）、自動再生、自動送り、リピート、前回位置からの再開 |
-| 映像 | コマ履歴の上限、HDR 出力の設定。「映像情報」を開くと解像度や GPU 使用量を確認できる。デコーダーの変更は次に動画を開いたときに反映 |
-| 音声 | Windows の出力先、ステレオ・5.1・7.1・出力先に合わせる、トラック、音量、ミュート、遅延、ピーク表示 |
-| 字幕 | 内蔵・外付け字幕の選択と追加、表示時刻、下欄の文字サイズ |
-| 操作 | キー・マウスの割り当てを編集。修飾キーや Lua コマンドも使える |
-| プロファイル | 現在の設定を名前付きで保存、別の設定に切り替え、使わない設定を削除 |
-
-音声は WASAPI 共有モードで出力する。既定は48 kHzのステレオ。「出力先に合わせる」は Windows の共有ミックスのサンプルレートと最大8チャンネルの配置を使う。出力機器が外れたら映像を継続し、再接続したときに同期を取り直す。出力先を ID で指定した場合は、他の機器に切り替えない。
-
-動画と同じフォルダにある `第2話.srt`、`第2話.ja.vtt` などを自動検出する。音声と字幕の遅延は正の値で遅く、負の値で早くなる。
-
-- SRT・WebVTT は映像の下にテキストで表示する。
-- ASS・SSA は FFmpeg の libass でスタイル、配置、移動やカラオケ効果を描き、映像に合成する。MKV の添付フォントは合計16 MiBまで読み込む。
-- PGS（内蔵または `.sup`）、VobSub（内蔵または同名の `.idx` と `.sub`）の画像字幕は映像に重ねる。外付けのテキスト字幕は UTF-8。テキストと IDX は各4 MiBまで。
-
-HDR 映像（PQ・HLG）は既定で SDR に変換する。Windows で HDR が有効な対応画面では、映像設定で「対応画面で HDR10 出力」を有効にすると、10ビット PQ・BT.2020 の映像で HDR10 出力を試す。実際の出力は映像設定か `vcat ctl get output` で確認できる。
-
-## CLI から操作する
-
-`target\release` を PATH に追加した場合、別の端末で次のように操作できる。
-
-```powershell
-vcat ctl pause
-vcat ctl frame-seek 150
-vcat ctl compare pin
-vcat ctl frame-step -1
-vcat ctl get frame
-vcat ctl seek 12.50
-vcat ctl speed 1.25
-vcat ctl settings subtitle
-vcat ctl status
-```
-
-`status` は照合を待たずに状態を返し、コマ番号が未確定なら `frame=?` を表示する。`get frame` と `frame-seek` は必要な範囲の表示順を調べ、結果を待って終了する。処理に失敗した場合は非ゼロで終了する。`get position` は表示中の映像の時刻を秒で返す。[全コマンド、複数起動、Neovim・Emacs・Yazi の設定例](docs/CLI.md)
-
-## 設定と Lua
-
-設定は [config.toml の例](examples/config.toml) を参考に `%APPDATA%\vcat\config.toml` に置く。省略時は既定値で起動する。`VCAT_CONFIG` で別の TOML を指定できる。F1で変更したキーとマウス操作は「保存」で同じ TOML に残る。環境設定の「プロファイル」で名前を付けて保存すると、再生用と編集用で切り替えられる。プラグインの有効化は全プロファイルで共通。
-
-**再生位置の記録は既定でオン。** 一時停止、動画の切り替え、終了時にファイルパスと位置などを設定と同じ場所の `config.positions.toml` に平文で最大200件記録する。記録を止めるには `playback.resume = false` にする。最後まで再生するとその動画の記録を削除する。手動で開き直すときに復元し、自動送りでは先頭から再生する。
-
-コマ番号の照合が必要なときだけ、読み取った時刻の索引を設定と同じ場所の `config.frame-index` に保存する。上限は4 MiB×16枠。動画のパスや画素は含まない。`resume = false` は索引のディスク読み書きも止める。既存のファイルは削除しない。
-
-- `playback.repeat` は `"off"`、`"one"`、`"all"`。1本のリピートは `auto_next` より優先する。リスト末尾から先頭に戻るには `auto_next = true` と `repeat = "all"` を指定する。
-- `video.hwdec = "no"` で CPU デコードを選べる。この場合も表示には D3D11 を使用する。
-- `cache.frame_limit_mib` は表示中の1枚を除く GPU 履歴の予算。既定は128 MiB。通常再生では直前の2～3コマ、F4 のレビューでは最大24コマを予算内で残す。長い GOP の動画で D3D11VA の出力面を使える場合は、直前の1コマだけをコピーで残し、より古いコマはデコーダーの出力を再利用する。比較は1枚分を差し引く。0 なら固定を解除し、戻るたびに再デコードする。デコーダーの出力面や表示バッファは別枠。
-- **逆送り**は押した瞬間に1コマ戻り、通常は約0.5秒で毎秒30コマを目標に連続で戻る。長い GOP を復元中で履歴が少ないときは、連続動作の開始目安を押し始めから最長1秒まで延ばす。1枚ずつ順番に描画し、処理が間に合わなければ速度を落とす。離すと連続動作が止まる。前進の長押しは OS のキーリピートと `frame.step_rate` に従う。
-- F2 → 映像 →「逆送りの速さ」で毎秒24コマなどに変更できる。CLI なら `vcat ctl backstep-rate 24` で変更し、`vcat ctl save-settings` で保存する。既存の TOML に `frame.backstep_rate = 15` があればその値が優先される。長い GOP の動画は再生前に F4 を開くと、より多くのコマを履歴に残せる。
-- CLI で連続逆送りを始めるには `vcat ctl rewind on`、停止は `vcat ctl rewind off`。`vcat ctl get rewinding` で動作中か確認できる。
-
-[review.lua](examples/review.lua) を設定ファイルと同じ場所の `plugins\review.lua` にコピーし、次の内容を既存の各節に反映すると、B で再生位置を記録し J で戻れる。CLI でも `vcat ctl plugin mark` と `vcat ctl plugin jump` が使える。
-
-```toml
-[plugins]
-enabled = ["review"]
-
-[keybinds]
-b = "plugin mark"
-j = "plugin jump"
-```
-
-[compare.lua](examples/compare.lua) を同様に配置し、`enabled = ["review", "compare"]` とすると、`vcat ctl plugin diffnext -2` で次の動画を2コマ戻して差分を表示できる。スクリプトを更新したら `vcat ctl plugins reload` を実行する。読み込みに失敗した場合は直前のプラグインが動き続ける。
-
-独自コマンドは引数を1つ受け取り、組み込み操作を最大16個まで順番に実行できる。再生リスト、マーカー、チャプターの参照、比較状態、イベントの詳細は [Lua API](docs/LUA.md) を参照。
-
-指定されたプラグインごとに Lua 5.4 を初期化する。未使用時は VM を作らない。メモリ上限は各8 MiB。長いループを抑えるため、2,000命令ごとに10 ms の目安を超えたか確認する。信頼できるローカルスクリプトのみを有効にする。
-
-## ソースからビルドする
-
-Windows x64、Rust stable の MSVC 版、Visual Studio の C++ ビルドツール、Windows SDK（`fxc.exe` を含む）を使用する。確認環境は Rust 1.101.0。プロジェクトでツールチェインは固定していない。
-
-[FFmpeg-Builds のリリース](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases) から `ffmpeg-master-latest-win64-lgpl-shared.zip` 相当の共有 SDK を展開し、`bin`・`lib`・`include` の親を `FFMPEG_DIR` に指定する。`.local\ffmpeg-master-latest-win64-lgpl-shared` に置いた場合は自動検出する。確認した FFmpeg は `N-130976-g4bb3912254-20261227`。
-
-```powershell
-$env:FFMPEG_DIR = 'C:\sdk\ffmpeg-master-latest-win64-lgpl-shared'
-.\build.ps1 -Test
-```
-
-`build.ps1` は Release ビルドと実行用 DLL 6本（avformat、avcodec、avfilter、avutil、swscale、swresample）の配置を行う。`-DebugBuild` で Debug に切り替わる。`-Test` は追加で通常のテストを実行する。SDK とコンパイル済みバイナリは Git 管理外。
-
-GPU の実機テストと GUI を起動する結合テストは明示的に実行する。結合テストは一時ファイルを生成し、専用の `VCAT_INSTANCE` で CLI と画面の接続を確認する。
-
-```powershell
-$env:PATH = "$env:FFMPEG_DIR\bin;$env:PATH"
-cargo test --workspace --locked -- --test-threads=1
-cargo test --locked -p vcat-decode --test hdr --test decode -- --ignored --test-threads=1
-cargo test --locked --bin vcat -- --ignored --test-threads=1 vp9_pressure forward_decode
-cargo test --locked --test playback --test captions --test features --test instances -- --ignored --test-threads=1
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-```
-
-コーデックとキーフレーム間隔を指定する試験は、[再測定の手順](docs/VERIFICATION.md#再測定)に従って素材を用意する。
-
-## 現時点の制約
-
-逆送りではコマを飛ばさず、復元に時間がかかるときは速度を落とす。特にキーフレームの間隔が長い動画をシークした直後は、前の区間まで戻るのに時間がかかる。実測値は[4K・GOP 240～960の逆送り](docs/VERIFICATION.md#複数窓の調整後に単独で逆送りした結果)と[複数窓での再生](docs/VERIFICATION.md#複数窓の通常再生と逆送り)にまとめた。
-
-シーク可能なローカル動画が対象。時刻索引がない入力では先頭からの再デコードが必要になる。ASS の描画面は最大1920×1080相当。音声出力は共有モードで、接続先によってはチャンネル変換が入る。動画表示用の D3D11 デバイス喪失時には表示位置を保って最大3回再生成する。物理機器の抜き差し、ドライバーリセット、HDR10 モニターでの色の目視確認は未実施。[検証結果と限界](docs/VERIFICATION.md) と [設計](DESIGN.md) に詳細をまとめている。
+[windows]: https://github.com/siroio/vcat/releases/download/v0.1.0-beta.3/vcat-0.1.0-beta.3-windows-x64-setup.exe
+[mac]: https://github.com/siroio/vcat/releases/download/v0.1.0-beta.3/vcat-0.1.0-beta.3-macos-arm64.dmg
+[release]: https://github.com/siroio/vcat/releases/tag/v0.1.0-beta.3
+[install]: https://github.com/siroio/vcat/blob/v0.1.0-beta.3/docs/INSTALL.md
+[decoders]: https://github.com/siroio/vcat/blob/v0.1.0-beta.3/docs/DECODERS.md
+[cli]: https://github.com/siroio/vcat/blob/v0.1.0-beta.3/docs/CLI.md
+[lua]: https://github.com/siroio/vcat/blob/v0.1.0-beta.3/docs/LUA.md
